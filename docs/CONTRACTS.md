@@ -22,7 +22,7 @@ else:
 | `validate_structure(contract: type[T], document: object) -> Diagnostics` | 校验解码后的 JSON 结构、版本、字段和有限值；无业务判断。 |
 | `validate_business(record: object) -> Diagnostics` | 对结构有效的领域对象检查字段之间的一致性与阻断条件；不执行物理计算。 |
 | `from_document(contract: type[T], document: object, *, check_business: bool = True) -> T` | 默认通过两层校验后才返回领域对象；失败抛出带 `.diagnostics` 的 `ContractError`。 |
-| `loads(contract: type[T], text: str \| bytes, *, check_business: bool = True) -> T` | 接收 UTF-8 JSON；另拒绝重复对象成员。 |
+| `loads(contract: type[T], text: str \| bytes, *, check_business: bool = True) -> T` | 接收 UTF-8 JSON；另拒绝重复对象成员和会在解码时下溢为零的非零字面值。 |
 | `to_document(record: object) -> dict` / `dumps(record: object, *, indent: int \| None = 2) -> str` | 校验输出结构，不筛掉需留证的业务失败。写盘使用 UTF-8。 |
 
 `Diagnostic.path` 是相对于输入 JSON 根的 JSON Pointer（空字符串表示根）。例如 `MISSING_FIELD` 指向 `/stack/er`，`SAME_NET` 指向 `/pair/n/net`；`primitive_ids` 可回查图元。`blocking=true` 意味着不能给出该范围的成功结论。`check_business=False` 只用于保留或检查原始失败证据，不能把这样读回的快照直接传给求解器。直接构造对象时传不可变标量、元组和冻结记录；跨模块交付前检查 `to_document()` 和 `validate_business()`。`Diagnostics`、`FAILED`、`NOT_CONVERGED` 等记录可以是有效文档，但并不表示计算成功。
@@ -32,7 +32,7 @@ else:
 - 文档均为 `version: "1.0"`；未知版本、未知字段、NaN 和 Infinity 不接受。新类型可省略有 Python 默认值的字段，通过 `to_document` 输出时这些字段会展开（如缺省 `null`、`[]`）。现有 [Snapshot v1 Schema](../schemas/snapshot-v1.schema.json) 原样保留，快照可选字段缺失时仍省略，不改成 `null`。其余类型用 [v1 Schema](../schemas/contracts-v1.schema.json) 或 `schema_for`；外部校验器可用总 Schema 或 `#/$defs/RawBoard` 等单一入口。Schema 不能代替业务校验。
 - `p` 后 `n` 是导体顺序；每腿 `from_pad → to_pad` 是 TX 到 RX，使用稳定焊盘名（位号及引脚号），不替换为图元 ID。两网和四端点必须各自不同。`segments` 按 TX→RX，`ids` 的顺序不变；同一腿图元可映射到多个区段，不能跨 P/N 复用。同一 `segments[]` 的 `id` 不可重复。
 - `RawBoard` 是未经归一化的证据。板坐标、线宽、钻孔、铺铜使用 `coordinates_unit`；层厚使用 `stack_unit`。二者可分别为 `mm`、`mil`，坐标正方向显式给出。保留图元 ID、稳定端点、层序、父覆铜与包含洞的实铺轮廓。多边形环至少三个点、末点不必重复首点；外轮廓与洞分开。`fill_status: unknown`、缺材料值或零厚介质是原始证据，不是有效参考面或已补齐叠层。实采需要编辑器版本和采集内容摘要。
-- `Snapshot` 的 JSON 一律使用 `*_mm`，无论 `source.original_unit` 是 `mm` 还是 `mil`。解码只对已定义的长度字段进行 mm↔m 转换；领域对象以 `*_m` 表示，量化受 float64 精度限制。缩颈样本往返后 JSON 值相同，不承诺文件字节（格式及哈希）不变。微带 `coat_mm=0` 合法，不能携带上参考面；带状线上下参考面必填，不能带 `coat_mm`。参考面标识用 `层 ID[:参考网名]`，不能复用信号层或同一物理层；如果上下两面都携带网名，两者要一致。段方向与连续性、投影对齐和边距按 TDD §3.2 的 0.001 mm 坐标容差检查；真实端点接触及实铜覆盖仍由 D03/D04 验证。`gap`/`unknown` 参考面和非空 `issues` 阻止整条所选路径的分析；重选局部边界由几何层明确执行。
+- `Snapshot` 的 JSON 一律使用 `*_mm`，无论 `source.original_unit` 是 `mm` 还是 `mil`。解码只对已定义的长度字段进行 mm↔m 转换；领域对象以 `*_m` 表示，量化受 float64 精度限制，不受调用者 `Decimal` 精度影响。缩颈样本往返后 JSON 值相同，不承诺文件字节（格式及哈希）不变。微带 `coat_mm=0` 合法，不能携带上参考面；带状线上下参考面必填，不能带 `coat_mm`。参考面标识用 `层 ID[:参考网名]`，不能复用信号层或同一物理层；如果上下两面都携带网名，两者要一致。段连续性、投影对齐和边距按 TDD §3.2 的 0.001 mm 坐标容差检查；沿 TX→RX 的 P/N 相对侧不得翻转。真实端点接触、完整拓扑及实铜覆盖仍由 D03/D04 验证。`gap`/`unknown` 参考面和非空 `issues` 阻止整条所选路径的分析；重选局部边界由几何层明确执行。
 - 归一化数值用 m、s、Hz、Ω、V、F/m、H/m 和 s/m；分数不使用百分数（`0.1` 表示 10%）。`Limits`/`Candidate` 的 `*_nm` 是明确的整数 nm 搜索网格，进入求解前转换成 m。`Section` 不含走线长度或工程路径；其参考面距离和铜厚定义同快照。
 
 ## 数据与状态约定
@@ -40,10 +40,10 @@ else:
 | 对象 | 下游使用约定 |
 |---|---|
 | `Selection`、`RawBoard`、`Snapshot` | D01 接显式会话和 `Selection`；D03/D04 保留原始单位、身份、方向和覆盖问题，再生成适用的 `Snapshot` 或 `Diagnostics`。 |
-| `Section`、`MeshPolicy`、`SectionResult` | N03/N04 的 `c_f_per_m`、`c0_f_per_m`、`l_h_per_m` 是 `[2][2]` 实阵，行和列均 P、N。`CONVERGED` 才有最终 `values`，包含 `zdiff_ohm` 和奇模 `delay_s_per_m`；`NOT_CONVERGED`/`FAILED` 将可用的中间值留在 `levels`，并给阻断原因。矩阵物理性质、误差与收敛仍由求解器验证。 |
+| `Section`、`MeshPolicy`、`SectionResult` | N03/N04 的 `c_f_per_m`、`c0_f_per_m`、`l_h_per_m` 是 `[2][2]` 实阵，行和列均 P、N。`CONVERGED` 才有最终 `values`；最后两级基准网格须记录残差、`zdiff_ohm` 和奇模 `delay_s_per_m`，记录须符合声明的 `MeshPolicy`。`NOT_CONVERGED`/`FAILED` 将可用的中间值留在 `levels`，并给阻断原因。此处只核对记录一致性，矩阵物理性质、远边界和正式验收仍需另行验证。 |
 | `Setup`、`Response` | C01–C03 使用显式差分参考/源/负载阻抗；`open_peak_v` 指开路差分电压峰值，`edge_s` 为线性全幅边沿。PRBS7 的 `seed` 是 1–127：MSB 先发，递推沿用 TDD。`lossless-mismatch` 是唯一 v1 损耗模型；`model.version` 标识实现版本。 |
 | `Limits`、`Decision` | O01/O02 使用 `segment_ids` 指定一个连续可改区间，段连续性由快照上下文检查。尺寸集合允许含被工艺界限淘汰的候选。`KEEP` / `CHANGE` / `INFEASIBLE` / `INSUFFICIENT` 与 TDD 一致；候选 `feasible` / `rejected` / `unknown`。`complete` 表示遍历完毕，不表示每个结果已知；有 unknown 时不得声称全局最优。`preferred_index` 是 `CHANGE` 的零基候选索引。未知或截断不能证明无解。 |
-| `Diff` | R01 持有原版、预测和实改三个独立 `RunRef` 及多对多段映射。`COMPARABLE` / `PLAN_MISMATCH` 可并列比较（后者指出实际未照方案改）；`INCOMPARABLE` 不报改善率。零基线时两改善率留空，写 `improvement_unavailable_reason`。 |
+| `Diff` | R01 持有原版、预测和实改三个独立 `RunRef` 及多对多段映射。`COMPARABLE` / `PLAN_MISMATCH` 可并列比较（后者指出实际未照方案改）；改善率按未展示舍入的 `(原偏差 − 新偏差) / 原偏差` 记录，变差为负。`INCOMPARABLE` 不报改善率。零基线时两改善率留空，写 `improvement_unavailable_reason`。 |
 | `Run`、`Diagnostics` | K03/K04/K05/H01 拿到程序/适配器版本、范围、产物指针和诊断。`COMPLETE` 是运行完成，不等于电气合格；`PARTIAL`/`FAILED` 不能给定论。`Run` 是 `run.json`，不是 K03 最后写入的 `manifest.json`。`Artifact.path` 是相对运行目录的 POSIX 路径；K03 另做真实路径约束和文件字节 SHA-256 校验。比较键、缓存键和原始文件哈希不互换。 |
 
 `Response.frequency` 的频率轴是严格递增的 `[N]`，每个通道同长。复数量在 Python 是 `complex`，在线格式上每个样本是 `[实部, 虚部]`，即整列 `[N][2]`；包括 SDD11/21、开路到负载电压传递与输入反射。零 SDD11 使用 `[0, 0]`、回损 `null` 和 `infinite_return_loss: true`，不是裁剪后的 dB。无法用有限 dB 表示的插损留 `null`。

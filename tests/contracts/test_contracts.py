@@ -1,4 +1,6 @@
+from copy import deepcopy
 from dataclasses import FrozenInstanceError
+from decimal import Inexact, localcontext
 import json
 from math import dist
 from pathlib import Path
@@ -81,6 +83,16 @@ def test_snapshot_keeps_v1_wire_and_uses_si_only_inside(original_unit):
     assert record.segments[1].p.ids == ("P2",)
     with pytest.raises(FrozenInstanceError):
         record.stack.lower_m = 123
+
+
+def test_snapshot_scale_is_independent_of_callers_decimal_context():
+    text = NECK.read_bytes()
+    with localcontext() as ctx:
+        ctx.prec = 2
+        ctx.traps[Inexact] = True
+        record = loads(Snapshot, text)
+        assert record.stack.trace_m == 0.00003556
+        assert to_document(record) == json.loads(text)
 
 
 def test_stripline_and_one_to_many_primitive_identity():
@@ -195,6 +207,20 @@ def test_structure_does_not_mask_business_errors(path, value, expected, code):
     claim(caught.value.diagnostics, Stage.BUSINESS, expected, code)
 
 
+def test_snapshot_blocks_a_retrace_even_when_both_legs_remain_aligned():
+    doc = json.loads(NECK.read_bytes())
+    first = doc["segments"][0]
+    back = deepcopy(first)
+    back["id"] = "back"
+    for leg in ("p", "n"):
+        back[leg]["start_mm"], back[leg]["end_mm"] = back[leg]["end_mm"], back[leg]["start_mm"]
+    doc["segments"] = [first, back]
+    assert not validate_structure(Snapshot, doc).blocking
+    with pytest.raises(ContractError) as caught:
+        from_document(Snapshot, doc)
+    claim(caught.value.diagnostics, Stage.BUSINESS, "/segments/1/n/end_mm", "PAIR_SIDE_REVERSAL")
+
+
 def test_without_required_dk_reports_the_missing_key():
     with pytest.raises(ContractError) as caught:
         loads(Snapshot, example("snapshot.missing-dk.invalid"))
@@ -209,6 +235,14 @@ def test_strict_json_reports_duplicate_keys_and_exponent_overflow():
     with pytest.raises(ContractError) as overflow:
         loads(Section, text)
     claim(overflow.value.diagnostics, Stage.STRUCTURE, "/width_m", "NON_FINITE")
+
+
+@pytest.mark.parametrize("literal", [b"1e-999", b"-1e-999"])
+def test_strict_json_does_not_round_nonzero_lengths_to_a_legal_zero(literal):
+    text = NECK.read_bytes().replace(b"0.02032", literal)
+    with pytest.raises(ContractError) as caught:
+        loads(Snapshot, text, check_business=False)
+    claim(caught.value.diagnostics, Stage.STRUCTURE, "/stack/coat_mm", "UNREPRESENTABLE_NUMBER")
 
 
 def test_unpaired_surrogate_is_rejected_at_the_utf8_field_boundary():
@@ -272,7 +306,8 @@ def test_matrices_are_fixed_size_and_prbs_seed_is_nonzero():
     claim(validate_structure(Setup, setup), Stage.STRUCTURE, "/stimulus/seed", "INVALID_FIELD")
 
 
-def test_converged_result_shape_does_not_run_a_solver():
+@pytest.fixture
+def converged_document():
     doc = json.loads(example("section-result.not-converged"))
     # Synthetic values for testing representation only.
     doc.update(
@@ -285,14 +320,39 @@ def test_converged_result_shape_does_not_run_a_solver():
         },
         levels=[
             {"level": 0, "boundary": "base", "min_step_m": 2e-6, "dof": 16,
-             "iterations": 1, "elapsed_s": 0, "residual": 0},
+             "iterations": 1, "elapsed_s": 0, "residual": 0, "zdiff_ohm": 100.4,
+             "delay_s_per_m": 6.01e-9},
             {"level": 1, "boundary": "base", "min_step_m": 1e-6, "dof": 32,
-             "iterations": 1, "elapsed_s": 0, "residual": 0},
+             "iterations": 1, "elapsed_s": 0, "residual": 0, "zdiff_ohm": 100,
+             "delay_s_per_m": 6e-9},
         ],
     )
-    record = from_document(SectionResult, doc)
+    return doc
+
+
+def test_converged_result_shape_does_not_run_a_solver(converged_document):
+    record = from_document(SectionResult, converged_document)
     assert record.values.c_f_per_m[0][1] == -1e-11
     assert loads(SectionResult, dumps(record)) == record
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "code"),
+    [
+        ("residual", None, "MISSING_FIELD"),
+        ("zdiff_ohm", None, "MISSING_FIELD"),
+        ("delay_s_per_m", None, "MISSING_FIELD"),
+        ("residual", 1e-8, "RESIDUAL_OUT_OF_POLICY"),
+        ("zdiff_ohm", 80, "REFINEMENT_OUT_OF_POLICY"),
+        ("delay_s_per_m", 5e-9, "REFINEMENT_OUT_OF_POLICY"),
+    ],
+)
+def test_converged_requires_recorded_evidence_consistent_with_policy(converged_document, name, value, code):
+    converged_document["levels"][1][name] = value
+    assert not validate_structure(SectionResult, converged_document).blocking
+    with pytest.raises(ContractError) as caught:
+        from_document(SectionResult, converged_document)
+    claim(caught.value.diagnostics, Stage.BUSINESS, f"/levels/1/{name}", code)
 
 
 def test_can_recommend_a_feasible_candidate_but_not_an_unknown_one():
@@ -321,6 +381,21 @@ def test_comparable_zero_baseline_requires_a_reason_not_an_improvement():
     doc["actual_improvement_frac"] = 0.3
     value = from_document(Diff, doc, check_business=False)
     claim(validate_business(value), Stage.BUSINESS, "/actual_improvement_frac", "UNDEFINED_IMPROVEMENT")
+
+
+def test_comparable_worse_redesign_cannot_report_positive_improvement():
+    doc = json.loads(example("diff.incomparable"))
+    doc["after"]["comparison_key"] = doc["before"]["comparison_key"]
+    doc.update(
+        status="PLAN_MISMATCH", matches=[{"before_ids": ["neck"], "after_ids": ["neck-b"]}],
+        baseline_worst_rel_error=0.1, predicted_worst_rel_error=0.05, actual_worst_rel_error=0.15,
+        predicted_improvement_frac=0.5, actual_improvement_frac=-0.5, diagnostics={"version": "1.0"},
+    )
+    assert from_document(Diff, doc).actual_improvement_frac == -0.5
+    doc["actual_improvement_frac"] = 0.5
+    with pytest.raises(ContractError) as caught:
+        from_document(Diff, doc)
+    claim(caught.value.diagnostics, Stage.BUSINESS, "/actual_improvement_frac", "IMPROVEMENT_MISMATCH")
 
 
 def test_complete_local_run_can_record_a_decision_without_a_globally_qualified_status():

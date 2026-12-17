@@ -1,6 +1,6 @@
 """Cross-field checks, separate from the v1 wire schema and from physical solvers."""
 
-from math import dist, hypot, isfinite
+from math import dist, hypot, isclose, isfinite, ulp
 from ntpath import isreserved
 
 from .models import (
@@ -149,6 +149,8 @@ def _segment_geometry(segment, c, at):
             abs(abs(o) - segment.width_m - segment.gap_m) > POSITION_TOLERANCE_M for o in offsets)
             or (offsets[0] > 0) != (offsets[1] > 0)):
         c.add((*at, "gap_mm"), "GAP_MISMATCH", "Legs must keep the declared positive edge-to-edge gap")
+        return None
+    return offsets[0] > 0
 
 
 def _snapshot(value, c, path):
@@ -159,9 +161,16 @@ def _snapshot(value, c, path):
     c.unique((*path, "segments"), value.segments, "id")
     sides = {}
     previous = None
+    pair_side = None
     for i, segment in enumerate(value.segments):
         at = (*path, "segments", i)
-        _segment_geometry(segment, c, at)
+        side = _segment_geometry(segment, c, at)
+        if pair_side is None:
+            pair_side = side
+        elif side is not None and side != pair_side:
+            c.add((*at, "n", "end_mm"), "PAIR_SIDE_REVERSAL",
+                  "The directed path reverses the P/N side; reselect a continuous route",
+                  segment.p.ids + segment.n.ids)
         for side in ("p", "n"):
             trace = getattr(segment, side)
             if previous is not None and dist(getattr(previous, side).end_m, trace.start_m) > POSITION_TOLERANCE_M:
@@ -191,14 +200,33 @@ def _mesh(value, c, path):
         c.add((*path, "max_expansion_ratio"), "MESH_RATIO", "Neighbor expansion ratio must be in [1, 1.25]")
 
 
+def _check_refinement(levels, mesh, c, path):
+    base = {row.level: (i, row) for i, row in enumerate(levels) if row.boundary == "base"}
+    if len(base) < 2:
+        c.add(path, "MISSING_REFINEMENT", "A converged result needs at least two base levels")
+    final = [base[level] for level in sorted(base)[-2:]]
+    for i, row in final:
+        for name in ("residual", "zdiff_ohm", "delay_s_per_m"):
+            if getattr(row, name) is None:
+                c.add((*path, i, name), "MISSING_FIELD", "Record the convergence evidence for this level")
+        if row.residual is not None and row.residual > mesh.residual_tolerance:
+            c.add((*path, i, "residual"), "RESIDUAL_OUT_OF_POLICY", "Residual exceeds the declared mesh tolerance")
+    if len(final) == 2:
+        (_, coarse), (fine_index, fine) = final
+        for name in ("zdiff_ohm", "delay_s_per_m"):
+            older, newer = getattr(coarse, name), getattr(fine, name)
+            if older is not None and newer is not None and abs(newer - older) / newer > mesh.refinement_rtol:
+                c.add((*path, fine_index, name), "REFINEMENT_OUT_OF_POLICY",
+                      "Last two mesh levels differ more than the declared relative tolerance")
+
+
 def _section_result(value, c, path):
     _section(value.section, c, (*path, "section"))
     _mesh(value.mesh, c, (*path, "mesh"))
     if value.status == SectionStatus.CONVERGED:
         if value.values is None:
             c.add((*path, "values"), "MISSING_FIELD", "A converged result needs final values")
-        if len({level.level for level in value.levels if level.boundary == "base"}) < 2:
-            c.add((*path, "levels"), "MISSING_REFINEMENT", "A converged result needs at least two base levels")
+        _check_refinement(value.levels, value.mesh, c, (*path, "levels"))
         if value.diagnostics.blocking:
             c.add((*path, "status"), "BLOCKED_SUCCESS", "Blocking diagnostics forbid CONVERGED")
         c.nonempty((*path, "assumptions"), value.assumptions)
@@ -328,13 +356,22 @@ def _diff(value, c, path):
         for field in ("before_ids", "after_ids"):
             c.nonempty((*path, "matches", i, field), getattr(match, field))
             c.unique((*path, "matches", i, field), getattr(match, field))
-    for name in ("predicted_improvement_frac", "actual_improvement_frac"):
+    for role in ("predicted", "actual"):
+        name = f"{role}_improvement_frac"
+        baseline = value.baseline_worst_rel_error
+        observed = getattr(value, f"{role}_worst_rel_error")
         improvement = getattr(value, name)
-        defined = value.status != DiffStatus.INCOMPARABLE and bool(value.baseline_worst_rel_error)
+        defined = value.status != DiffStatus.INCOMPARABLE and baseline is not None and baseline > 0
         if improvement is not None and not defined:
             c.add((*path, name), "UNDEFINED_IMPROVEMENT", "No improvement rate for incomparable or zero/missing baseline")
         elif improvement is None and defined:
             c.add((*path, name), "MISSING_FIELD", "Report the improvement when the baseline is nonzero")
+        elif defined and observed is not None:
+            expected = (baseline - observed) / baseline
+            rounding_tol = 8 * ulp(1.0)
+            if not isclose(improvement, expected, rel_tol=rounding_tol, abs_tol=rounding_tol):
+                c.add((*path, name), "IMPROVEMENT_MISMATCH",
+                      "Improvement must equal (baseline worst error − new worst error) / baseline worst error")
 
 
 def _run(value, c, path):

@@ -18,6 +18,7 @@ from .models import Diagnostic, Diagnostics, Snapshot, Stage
 
 T = TypeVar("T")
 _LENGTH_KEYS = frozenset({"lower", "upper", "trace", "coat", "width", "gap", "start", "end"})
+_FLOAT_UNDERFLOW = object()
 
 
 class ContractError(ValueError):
@@ -37,6 +38,14 @@ def _issue(code, path, message):
 
 class _ObjectPairs(list):
     pass
+
+
+def _parse_float(literal):
+    value = float(literal)
+    # The stdlib decoder otherwise turns a nonzero JSON literal into a legal 0.0.
+    if value == 0.0 and any(digit in "123456789" for digit in literal.lower().partition("e")[0]):
+        return _FLOAT_UNDERFLOW
+    return value
 
 
 def _unpack_json(value, path, problems):
@@ -63,7 +72,9 @@ def _utf8(value):
 
 def _check_json(value, path=()):
     value_type = type(value)
-    if value_type is dict:
+    if value is _FLOAT_UNDERFLOW:
+        yield _issue("UNREPRESENTABLE_NUMBER", path, "Nonzero number rounds to zero in float64")
+    elif value_type is dict:
         for key, child in value.items():
             if not isinstance(key, str):
                 yield _issue("INVALID_KEY", path, "JSON object keys must be strings")
@@ -159,7 +170,13 @@ def _snapshot_units(value, *, reading, path=()):
             def scale(number, at):
                 if type(number) not in (int, float):
                     return number  # report invalid input at the schema boundary
-                converted = float(Decimal(str(number)).scaleb(shift))
+                length = Decimal(str(number))
+                if length.is_finite():
+                    sign, digits, exponent = length.as_tuple()
+                    # Unlike Decimal.scaleb(), constructing the shifted decimal is
+                    # independent of the caller's arithmetic precision and traps.
+                    length = Decimal((sign, digits, exponent + shift))
+                converted = float(length)
                 if not math.isfinite(converted) or (converted == 0 and number != 0):
                     raise ContractError(Diagnostics((
                         _issue("UNREPRESENTABLE_UNIT", at, "Length cannot be represented after mm/SI conversion"),
@@ -232,7 +249,11 @@ def from_document(contract: type[T], document: object, *, check_business: bool =
 def loads(contract: type[T], text: str | bytes, *, check_business: bool = True) -> T:
     """Read UTF-8 JSON, rejecting duplicate keys and nonfinite numbers with field paths."""
     try:
-        decoded = json.loads(text.decode("utf-8") if isinstance(text, bytes) else text, object_pairs_hook=_ObjectPairs)
+        decoded = json.loads(
+            text.decode("utf-8") if isinstance(text, bytes) else text,
+            object_pairs_hook=_ObjectPairs,
+            parse_float=_parse_float,
+        )
     except (UnicodeError, ValueError, RecursionError) as exc:
         raise ContractError(Diagnostics((_issue("INVALID_JSON", (), str(exc)),))) from exc
     problems = []
