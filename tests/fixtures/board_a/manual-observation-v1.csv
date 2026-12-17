@@ -1,0 +1,45 @@
+id,unit,design_nominal,editor_observed,raw_value,raw_unit,read_from
+BOARD_X,mm,70.000,,,,板框 X 跨度
+BOARD_Y,mm,10.000,,,,板框 Y 跨度
+SIGNAL_LAYER,layer,L1,,,,信号实际层名
+REFERENCE_LAYER,layer,L2,,,,参考实际层名
+REFERENCE_NET,net,GND,,,,L2 实铺归属
+P_NET,net,TX_P,,,,P 路网络名称
+P_TX_PAD,pad,J1.1,,,,P 源端位号.引脚与实际图元 ID
+P_RX_PAD,pad,J2.1,,,,P 负载端位号.引脚与实际图元 ID
+N_NET,net,TX_N,,,,N 路网络名称
+N_TX_PAD,pad,J1.2,,,,N 源端位号.引脚与实际图元 ID
+N_RX_PAD,pad,J2.2,,,,N 负载端位号.引脚与实际图元 ID
+P_TX_X,mm,5.000,,,,P 源端中心 X
+P_TX_Y,mm,5.127,,,,P 源端中心 Y
+P_RX_X,mm,65.000,,,,P 负载端中心 X
+P_RX_Y,mm,5.127,,,,P 负载端中心 Y
+N_TX_X,mm,5.000,,,,N 源端中心 X
+N_TX_Y,mm,4.873,,,,N 源端中心 Y
+N_RX_X,mm,65.000,,,,N 负载端中心 X
+N_RX_Y,mm,4.873,,,,N 负载端中心 Y
+P_LENGTH,mm,60.000,,,,选择 L1 实际 P 线图元
+N_LENGTH,mm,60.000,,,,选择 L1 实际 N 线图元
+P_WIDTH,mm,0.127,,,,P 线属性中的宽度
+N_WIDTH,mm,0.127,,,,N 线属性中的宽度
+P_LINES,count,1,,,,P 线路图元数（不含焊盘）
+N_LINES,count,1,,,,N 线路图元数（不含焊盘）
+PAD_X,mm,0.500,,,,端点焊盘的 X 向长度
+PAD_Y,mm,0.150,,,,端点焊盘的 Y 向宽度
+PITCH,mm,0.254,,,,同站位的两条中心线间距
+GAP,mm,0.127,,,,两铜边之间的间距
+PAIR_WIDTH,mm,0.381,,,,两条铜线外边到外边
+L1_COPPER,mm,0.03556,,,,叠层编辑器 L1 铜厚
+LOWER_DIELECTRIC,mm,0.10160,,,,两个铜内表面之间的基材厚度
+L2_COPPER,mm,0.03556,,,,叠层编辑器 L2 铜厚
+COAT,mm,0.02032,,,,显式等效涂层的来源和厚度
+ER,ratio,3.4,,,,基材项目设定及来源
+FILL_X_MIN,mm,0.500,,,,L2 实铺范围 X 最小值
+FILL_X_MAX,mm,69.500,,,,L2 实铺范围 X 最大值
+FILL_Y_MIN,mm,0.500,,,,L2 实铺范围 Y 最小值
+FILL_Y_MAX,mm,9.500,,,,L2 实铺范围 Y 最大值
+CHECK_X_MIN,mm,4.000,,,,回流检查带 X 最小值
+CHECK_X_MAX,mm,66.000,,,,回流检查带 X 最大值
+CHECK_Y_MIN,mm,4.000,,,,回流检查带 Y 最小值
+CHECK_Y_MAX,mm,6.000,,,,回流检查带 Y 最大值
+FILL_CONTINUITY,state,continuous,,,,在检查带内核查实际填充是否连续
