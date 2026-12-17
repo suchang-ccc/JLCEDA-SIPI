@@ -1,0 +1,47 @@
+{
+  "version": "1.0",
+  "source": {
+    "kind": "synthetic",
+    "board_id": "design-fixture",
+    "revision": "neck-v1",
+    "original_unit": "mm"
+  },
+  "pair": {
+    "p": {"net": "TX_P", "from_pad": "J1.1", "to_pad": "J2.1"},
+    "n": {"net": "TX_N", "from_pad": "J1.2", "to_pad": "J2.2"}
+  },
+  "stack": {
+    "kind": "microstrip",
+    "signal": "L1",
+    "lower_plane": "L2:GND",
+    "trace_mm": 0.03556,
+    "lower_mm": 0.1016,
+    "coat_mm": 0.02032,
+    "er": 3.4,
+    "provenance": "Synthetic M01 stack; uniform top coating with substrate Dk"
+  },
+  "segments": [
+    {
+      "id": "in",
+      "p": {"ids": ["P1"], "start_mm": [0, 0.127], "end_mm": [20, 0.127]},
+      "n": {"ids": ["N1"], "start_mm": [0, -0.127], "end_mm": [20, -0.127]},
+      "width_mm": 0.127, "gap_mm": 0.127, "locked": true,
+      "plane": "verified", "evidence": "Synthetic solid plane over the entire fixture"
+    },
+    {
+      "id": "neck",
+      "p": {"ids": ["P2"], "start_mm": [20, 0.127], "end_mm": [30, 0.127]},
+      "n": {"ids": ["N2"], "start_mm": [20, -0.127], "end_mm": [30, -0.127]},
+      "width_mm": 0.085, "gap_mm": 0.169, "locked": false,
+      "plane": "verified", "evidence": "Synthetic solid plane over the entire fixture"
+    },
+    {
+      "id": "out",
+      "p": {"ids": ["P3"], "start_mm": [30, 0.127], "end_mm": [60, 0.127]},
+      "n": {"ids": ["N3"], "start_mm": [30, -0.127], "end_mm": [60, -0.127]},
+      "width_mm": 0.127, "gap_mm": 0.127, "locked": true,
+      "plane": "verified", "evidence": "Synthetic solid plane over the entire fixture"
+    }
+  ],
+  "issues": []
+}

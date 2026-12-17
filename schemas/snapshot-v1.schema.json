@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JLCEDA-SIPI normalized differential channel snapshot v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "source", "pair", "stack", "segments", "issues"],
+  "properties": {
+    "version": {"const": "1.0"},
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "board_id", "revision", "original_unit"],
+      "properties": {
+        "kind": {"enum": ["synthetic", "jlceda-cli"]},
+        "board_id": {"$ref": "#/$defs/id"},
+        "revision": {"$ref": "#/$defs/id"},
+        "original_unit": {"enum": ["mm", "mil"]},
+        "editor_version": {"$ref": "#/$defs/id"},
+        "input_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      },
+      "if": {"properties": {"kind": {"const": "jlceda-cli"}}},
+      "then": {"required": ["editor_version", "input_sha256"]}
+    },
+    "pair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["p", "n"],
+      "properties": {"p": {"$ref": "#/$defs/leg"}, "n": {"$ref": "#/$defs/leg"}}
+    },
+    "stack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "signal", "lower_plane", "lower_mm", "trace_mm", "er", "provenance"],
+      "properties": {
+        "kind": {"enum": ["microstrip", "stripline"]},
+        "signal": {"$ref": "#/$defs/id"},
+        "lower_plane": {"$ref": "#/$defs/id"},
+        "upper_plane": {"$ref": "#/$defs/id"},
+        "lower_mm": {"$ref": "#/$defs/positive"},
+        "upper_mm": {"$ref": "#/$defs/positive"},
+        "trace_mm": {"$ref": "#/$defs/positive"},
+        "coat_mm": {"type": "number", "minimum": 0},
+        "er": {"type": "number", "minimum": 1},
+        "provenance": {"$ref": "#/$defs/id"}
+      },
+      "if": {"properties": {"kind": {"const": "stripline"}}},
+      "then": {"required": ["upper_plane", "upper_mm"], "not": {"required": ["coat_mm"]}},
+      "else": {"required": ["coat_mm"], "not": {"anyOf": [{"required": ["upper_plane"]}, {"required": ["upper_mm"]}]}}
+    },
+    "segments": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/segment"}},
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "primitive_ids", "message"],
+        "properties": {
+          "code": {"enum": ["BRANCH", "ARC", "VIA", "GAP", "UNKNOWN_PLANE", "UNPAIRED", "UNSUPPORTED", "AMBIGUOUS"]},
+          "primitive_ids": {"$ref": "#/$defs/ids"},
+          "message": {"$ref": "#/$defs/id"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "\\S"},
+    "ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+    "positive": {"type": "number", "exclusiveMinimum": 0},
+    "xy": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}},
+    "leg": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["net", "from_pad", "to_pad"],
+      "properties": {
+        "net": {"$ref": "#/$defs/id"},
+        "from_pad": {"$ref": "#/$defs/id"},
+        "to_pad": {"$ref": "#/$defs/id"}
+      }
+    },
+    "trace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ids", "start_mm", "end_mm"],
+      "properties": {
+        "ids": {"$ref": "#/$defs/ids"},
+        "start_mm": {"$ref": "#/$defs/xy"},
+        "end_mm": {"$ref": "#/$defs/xy"}
+      }
+    },
+    "segment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "p", "n", "width_mm", "gap_mm", "locked", "plane", "evidence"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "p": {"$ref": "#/$defs/trace"},
+        "n": {"$ref": "#/$defs/trace"},
+        "width_mm": {"$ref": "#/$defs/positive"},
+        "gap_mm": {"$ref": "#/$defs/positive"},
+        "locked": {"type": "boolean"},
+        "plane": {"enum": ["verified", "user-confirmed", "gap", "unknown"]},
+        "evidence": {"$ref": "#/$defs/id"}
+      }
+    }
+  }
+}
