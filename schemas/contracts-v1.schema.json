@@ -1,0 +1,2161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JLCEDA-SIPI cross-module documents v1 (Snapshot has its own schema)",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/RawBoard"
+    },
+    {
+      "$ref": "#/$defs/Selection"
+    },
+    {
+      "$ref": "#/$defs/Section"
+    },
+    {
+      "$ref": "#/$defs/MeshPolicy"
+    },
+    {
+      "$ref": "#/$defs/SectionResult"
+    },
+    {
+      "$ref": "#/$defs/Setup"
+    },
+    {
+      "$ref": "#/$defs/Limits"
+    },
+    {
+      "$ref": "#/$defs/Response"
+    },
+    {
+      "$ref": "#/$defs/Decision"
+    },
+    {
+      "$ref": "#/$defs/Diff"
+    },
+    {
+      "$ref": "#/$defs/Diagnostics"
+    },
+    {
+      "$ref": "#/$defs/Run"
+    }
+  ],
+  "$defs": {
+    "PortLeg": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "net",
+        "from_pad",
+        "to_pad"
+      ],
+      "properties": {
+        "net": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "from_pad": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "to_pad": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "Pair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "p",
+        "n"
+      ],
+      "properties": {
+        "p": {
+          "$ref": "#/$defs/PortLeg"
+        },
+        "n": {
+          "$ref": "#/$defs/PortLeg"
+        }
+      }
+    },
+    "Selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "pair"
+      ],
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "pair": {
+          "$ref": "#/$defs/Pair"
+        }
+      }
+    },
+    "RawLayer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "kind": {
+          "enum": [
+            "copper",
+            "dielectric"
+          ]
+        },
+        "thickness": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "material": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "er": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "df": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "Polygon": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "outline"
+      ],
+      "properties": {
+        "outline": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "items": false
+          },
+          "minItems": 3
+        },
+        "holes": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "items": false
+            },
+            "minItems": 3
+          }
+        }
+      }
+    },
+    "RawPad": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "endpoint",
+        "net",
+        "layers",
+        "center"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "endpoint": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "net": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "center": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "items": false
+        },
+        "copper": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Polygon"
+          }
+        }
+      }
+    },
+    "RawLine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "net",
+        "layer",
+        "start",
+        "end",
+        "width",
+        "locked"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "net": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "layer": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "start": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "items": false
+        },
+        "end": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "items": false
+        },
+        "width": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "locked": {
+          "type": "boolean"
+        }
+      }
+    },
+    "RawArc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "net",
+        "layer",
+        "start",
+        "end",
+        "center",
+        "clockwise",
+        "width",
+        "locked"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "net": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "layer": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "start": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "items": false
+        },
+        "end": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "items": false
+        },
+        "center": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "items": false
+        },
+        "clockwise": {
+          "type": "boolean"
+        },
+        "width": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "locked": {
+          "type": "boolean"
+        }
+      }
+    },
+    "RawVia": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "net",
+        "start_layer",
+        "end_layer",
+        "center",
+        "drill",
+        "diameter",
+        "locked"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "net": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "start_layer": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "end_layer": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "center": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "items": false
+        },
+        "drill": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "diameter": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "locked": {
+          "type": "boolean"
+        }
+      }
+    },
+    "RawPour": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "parent_id",
+        "layer",
+        "net",
+        "fill_status",
+        "fills"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "parent_id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "layer": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "net": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "fill_status": {
+          "enum": [
+            "known",
+            "unknown"
+          ]
+        },
+        "fills": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Polygon"
+          }
+        },
+        "outline": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "items": false
+          }
+        }
+      }
+    },
+    "Diagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stage",
+        "code",
+        "path",
+        "message"
+      ],
+      "properties": {
+        "stage": {
+          "enum": [
+            "structure",
+            "business",
+            "capture",
+            "normalize",
+            "field",
+            "channel",
+            "optimize",
+            "compare",
+            "storage",
+            "report"
+          ]
+        },
+        "code": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^(?:/(?:[^~/]|~[01])*)*$"
+        },
+        "message": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "blocking": {
+          "type": "boolean"
+        },
+        "primitive_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "hint": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "Diagnostics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version"
+      ],
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Diagnostic"
+          }
+        }
+      }
+    },
+    "RawBoard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "kind",
+        "board_id",
+        "revision",
+        "coordinates_unit",
+        "stack_unit",
+        "x_positive",
+        "y_positive",
+        "selection",
+        "layers",
+        "pads",
+        "lines",
+        "arcs",
+        "vias",
+        "pours"
+      ],
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "kind": {
+          "enum": [
+            "synthetic",
+            "jlceda-cli"
+          ]
+        },
+        "board_id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "revision": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "coordinates_unit": {
+          "enum": [
+            "mm",
+            "mil"
+          ]
+        },
+        "stack_unit": {
+          "enum": [
+            "mm",
+            "mil"
+          ]
+        },
+        "x_positive": {
+          "enum": [
+            "right",
+            "left"
+          ]
+        },
+        "y_positive": {
+          "enum": [
+            "up",
+            "down"
+          ]
+        },
+        "selection": {
+          "$ref": "#/$defs/Selection"
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RawLayer"
+          }
+        },
+        "pads": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RawPad"
+          }
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RawLine"
+          }
+        },
+        "arcs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RawArc"
+          }
+        },
+        "vias": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RawVia"
+          }
+        },
+        "pours": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RawPour"
+          }
+        },
+        "editor_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input_sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostics": {
+          "$ref": "#/$defs/Diagnostics"
+        }
+      }
+    },
+    "Section": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "kind",
+        "width_m",
+        "gap_m",
+        "trace_m",
+        "lower_m",
+        "er"
+      ],
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "kind": {
+          "enum": [
+            "microstrip",
+            "stripline"
+          ]
+        },
+        "width_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "gap_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "trace_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "lower_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "er": {
+          "type": "number",
+          "minimum": 1
+        },
+        "upper_m": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "coat_m": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "MeshPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "initial_step_m",
+        "far_extent_factor",
+        "max_expansion_ratio",
+        "max_levels",
+        "max_dof",
+        "max_memory_bytes",
+        "max_elapsed_s",
+        "residual_tolerance",
+        "refinement_rtol",
+        "far_boundary_rtol"
+      ],
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "initial_step_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "far_extent_factor": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_expansion_ratio": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_levels": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 4
+        },
+        "max_dof": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_memory_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_elapsed_s": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "residual_tolerance": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "refinement_rtol": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "far_boundary_rtol": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "MeshLevel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "level",
+        "boundary",
+        "min_step_m",
+        "dof",
+        "iterations",
+        "elapsed_s"
+      ],
+      "properties": {
+        "level": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "boundary": {
+          "enum": [
+            "base",
+            "expanded"
+          ]
+        },
+        "min_step_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "dof": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "iterations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "elapsed_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "residual": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "zdiff_ohm": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "delay_s_per_m": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "SectionValues": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "c_f_per_m",
+        "c0_f_per_m",
+        "l_h_per_m",
+        "zdiff_ohm",
+        "delay_s_per_m"
+      ],
+      "properties": {
+        "c_f_per_m": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "items": false
+            },
+            {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "items": false
+            }
+          ],
+          "items": false
+        },
+        "c0_f_per_m": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "items": false
+            },
+            {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "items": false
+            }
+          ],
+          "items": false
+        },
+        "l_h_per_m": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "items": false
+            },
+            {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "items": false
+            }
+          ],
+          "items": false
+        },
+        "zdiff_ohm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "delay_s_per_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "SectionResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "section_key",
+        "solver_version",
+        "section",
+        "mesh",
+        "status",
+        "levels",
+        "assumptions"
+      ],
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "section_key": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "solver_version": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "section": {
+          "$ref": "#/$defs/Section"
+        },
+        "mesh": {
+          "$ref": "#/$defs/MeshPolicy"
+        },
+        "status": {
+          "enum": [
+            "CONVERGED",
+            "NOT_CONVERGED",
+            "FAILED"
+          ]
+        },
+        "levels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MeshLevel"
+          }
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "values": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SectionValues"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostics": {
+          "$ref": "#/$defs/Diagnostics"
+        }
+      }
+    },
+    "FrequencySweep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start_hz",
+        "stop_hz",
+        "step_hz"
+      ],
+      "properties": {
+        "start_hz": {
+          "type": "number",
+          "minimum": 0
+        },
+        "stop_hz": {
+          "type": "number",
+          "minimum": 0
+        },
+        "step_hz": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "Stimulus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bit_rate_bps",
+        "pattern",
+        "seed",
+        "edge",
+        "edge_s",
+        "open_peak_v"
+      ],
+      "properties": {
+        "bit_rate_bps": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "pattern": {
+          "const": "prbs7"
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 127
+        },
+        "edge": {
+          "const": "linear-full-swing"
+        },
+        "edge_s": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "open_peak_v": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "Sampling": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "samples_per_ui",
+        "retained_ui",
+        "guard_s"
+      ],
+      "properties": {
+        "samples_per_ui": {
+          "type": "integer",
+          "minimum": 128
+        },
+        "retained_ui": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "guard_s": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "ChannelModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "version"
+      ],
+      "properties": {
+        "kind": {
+          "const": "lossless-mismatch"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "Setup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "selection",
+        "reference_ohm",
+        "source_ohm",
+        "load_ohm",
+        "frequency",
+        "stimulus",
+        "sampling",
+        "model"
+      ],
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "selection": {
+          "$ref": "#/$defs/Selection"
+        },
+        "reference_ohm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "source_ohm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "load_ohm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "frequency": {
+          "$ref": "#/$defs/FrequencySweep"
+        },
+        "stimulus": {
+          "$ref": "#/$defs/Stimulus"
+        },
+        "sampling": {
+          "$ref": "#/$defs/Sampling"
+        },
+        "model": {
+          "$ref": "#/$defs/ChannelModel"
+        }
+      }
+    },
+    "BandLimit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start_hz",
+        "stop_hz"
+      ],
+      "properties": {
+        "start_hz": {
+          "type": "number",
+          "minimum": 0
+        },
+        "stop_hz": {
+          "type": "number",
+          "minimum": 0
+        },
+        "min_return_loss_db": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_insertion_loss_db": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "Limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "segment_ids",
+        "width_nm",
+        "gap_nm",
+        "min_width_nm",
+        "max_width_nm",
+        "min_gap_nm",
+        "max_gap_nm",
+        "max_total_width_nm",
+        "target_ohm",
+        "max_impedance_rel_error",
+        "move_centerlines",
+        "max_candidates"
+      ],
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "segment_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "width_nm": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "gap_nm": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "min_width_nm": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_width_nm": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_gap_nm": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_gap_nm": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_total_width_nm": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "target_ohm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_impedance_rel_error": {
+          "type": "number",
+          "minimum": 0
+        },
+        "move_centerlines": {
+          "type": "boolean"
+        },
+        "max_candidates": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "band": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BandLimit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "FrequencyResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "frequency_hz",
+        "sdd11",
+        "sdd21",
+        "load_over_open",
+        "gamma_in",
+        "insertion_loss_db",
+        "return_loss_db",
+        "infinite_return_loss"
+      ],
+      "properties": {
+        "frequency_hz": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "sdd11": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "items": false
+          }
+        },
+        "sdd21": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "items": false
+          }
+        },
+        "load_over_open": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "items": false
+          }
+        },
+        "gamma_in": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "items": false
+          }
+        },
+        "insertion_loss_db": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "return_loss_db": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "infinite_return_loss": {
+          "type": "array",
+          "items": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "Timebase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "step_s",
+        "fft_size"
+      ],
+      "properties": {
+        "step_s": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "fft_size": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "ReflectionWindow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start_s",
+        "end_s",
+        "segment_ids"
+      ],
+      "properties": {
+        "start_s": {
+          "type": "number"
+        },
+        "end_s": {
+          "type": "number"
+        },
+        "segment_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        }
+      }
+    },
+    "Tdr": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "time_s",
+        "rho",
+        "impedance_ohm",
+        "windows"
+      ],
+      "properties": {
+        "time_s": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "rho": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "impedance_ohm": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "windows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReflectionWindow"
+          }
+        }
+      }
+    },
+    "Eye": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "phase_s",
+        "traces_v",
+        "threshold_v",
+        "height_v",
+        "width_s",
+        "phase_reference_s"
+      ],
+      "properties": {
+        "phase_s": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "traces_v": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          }
+        },
+        "threshold_v": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "height_v": {
+          "type": "number"
+        },
+        "width_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "phase_reference_s": {
+          "type": "number"
+        },
+        "closed_reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "Response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "model",
+        "frequency"
+      ],
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "model": {
+          "$ref": "#/$defs/ChannelModel"
+        },
+        "frequency": {
+          "$ref": "#/$defs/FrequencyResponse"
+        },
+        "timebase": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timebase"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tdr": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tdr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "eye": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Eye"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostics": {
+          "$ref": "#/$defs/Diagnostics"
+        }
+      }
+    },
+    "Score": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "worst_impedance_rel_error",
+        "worst_sdd11_abs",
+        "changed_segments",
+        "total_delta_nm"
+      ],
+      "properties": {
+        "worst_impedance_rel_error": {
+          "type": "number",
+          "minimum": 0
+        },
+        "worst_sdd11_abs": {
+          "type": "number",
+          "minimum": 0
+        },
+        "changed_segments": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_delta_nm": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "Candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "width_nm",
+        "gap_nm",
+        "status",
+        "reasons"
+      ],
+      "properties": {
+        "width_nm": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "gap_nm": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "status": {
+          "enum": [
+            "feasible",
+            "rejected",
+            "unknown"
+          ]
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "score": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Score"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "Decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "status",
+        "candidates",
+        "complete"
+      ],
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "status": {
+          "enum": [
+            "KEEP",
+            "CHANGE",
+            "INFEASIBLE",
+            "INSUFFICIENT"
+          ]
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Candidate"
+          }
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "preferred_index": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostics": {
+          "$ref": "#/$defs/Diagnostics"
+        }
+      }
+    },
+    "RunRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "manifest_sha256",
+        "comparison_key"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "manifest_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "comparison_key": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      }
+    },
+    "SegmentMatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "before_ids",
+        "after_ids"
+      ],
+      "properties": {
+        "before_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "after_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        }
+      }
+    },
+    "Diff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "status",
+        "before",
+        "prediction",
+        "after",
+        "matches"
+      ],
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "status": {
+          "enum": [
+            "COMPARABLE",
+            "PLAN_MISMATCH",
+            "INCOMPARABLE"
+          ]
+        },
+        "before": {
+          "$ref": "#/$defs/RunRef"
+        },
+        "prediction": {
+          "$ref": "#/$defs/RunRef"
+        },
+        "after": {
+          "$ref": "#/$defs/RunRef"
+        },
+        "matches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SegmentMatch"
+          }
+        },
+        "baseline_worst_rel_error": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "predicted_worst_rel_error": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actual_worst_rel_error": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "predicted_improvement_frac": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actual_improvement_frac": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "improvement_unavailable_reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostics": {
+          "$ref": "#/$defs/Diagnostics"
+        }
+      }
+    },
+    "Artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      }
+    },
+    "WorstPoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "segment_id",
+        "primitive_ids",
+        "impedance_ohm",
+        "deviation_rel"
+      ],
+      "properties": {
+        "segment_id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "primitive_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "impedance_ohm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "deviation_rel": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "Run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "id",
+        "status",
+        "scope",
+        "program_version",
+        "artifacts"
+      ],
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "status": {
+          "enum": [
+            "COMPLETE",
+            "PARTIAL",
+            "FAILED"
+          ]
+        },
+        "scope": {
+          "enum": [
+            "selected-path",
+            "local-segment"
+          ]
+        },
+        "program_version": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          }
+        },
+        "parents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RunRef"
+          }
+        },
+        "adapter_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "comparison_key": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "selection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Selection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "worst_point": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorstPoint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Decision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostics": {
+          "$ref": "#/$defs/Diagnostics"
+        }
+      }
+    }
+  }
+}

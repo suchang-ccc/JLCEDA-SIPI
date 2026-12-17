@@ -1,0 +1,16 @@
+{
+  "version": "1.0",
+  "source": {"kind": "synthetic", "board_id": "contract-fixture", "revision": "v1", "original_unit": "mil"},
+  "pair": {
+    "p": {"net": "TX_P", "from_pad": "J1.1", "to_pad": "J2.1"},
+    "n": {"net": "TX_N", "from_pad": "J1.2", "to_pad": "J2.2"}
+  },
+  "stack": {"kind": "microstrip", "signal": "L1", "lower_plane": "L2:GND",
+            "lower_mm": 0.1016, "trace_mm": 0.03556, "coat_mm": 0, "provenance": "synthetic"},
+  "segments": [
+    {"id": "s0", "p": {"ids": ["P1"], "start_mm": [0, 0.127], "end_mm": [1, 0.127]},
+     "n": {"ids": ["N1"], "start_mm": [0, -0.127], "end_mm": [1, -0.127]},
+     "width_mm": 0.127, "gap_mm": 0.127, "locked": false, "plane": "verified", "evidence": "synthetic"}
+  ],
+  "issues": []
+}

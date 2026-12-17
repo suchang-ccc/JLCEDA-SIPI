@@ -1,0 +1,13 @@
+{
+  "version": "1.0",
+  "id": "failed-contract-fixture",
+  "status": "FAILED",
+  "scope": "selected-path",
+  "program_version": "fixture-only",
+  "artifacts": [
+    {"path": "diagnostics.json", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}
+  ],
+  "diagnostics": {"version": "1.0", "items": [
+    {"stage": "normalize", "code": "MISSING_DK", "path": "/stack/er", "message": "示例：缺少 Dk，不生成分析结论"}
+  ]}
+}

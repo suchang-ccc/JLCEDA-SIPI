@@ -1,0 +1,34 @@
+{
+  "version": "1.0",
+  "section_key": "0000000000000000000000000000000000000000000000000000000000000000",
+  "solver_version": "fixture-only",
+  "section": {
+    "version": "1.0",
+    "kind": "microstrip",
+    "width_m": 0.000127,
+    "gap_m": 0.000127,
+    "trace_m": 0.00003556,
+    "lower_m": 0.0001016,
+    "coat_m": 0.00002032,
+    "er": 3.4
+  },
+  "mesh": {
+    "version": "1.0",
+    "initial_step_m": 0.00000889,
+    "far_extent_factor": 8,
+    "max_expansion_ratio": 1.25,
+    "max_levels": 4,
+    "max_dof": 100000,
+    "max_memory_bytes": 536870912,
+    "max_elapsed_s": 30,
+    "residual_tolerance": 1e-9,
+    "refinement_rtol": 0.01,
+    "far_boundary_rtol": 0.005
+  },
+  "status": "NOT_CONVERGED",
+  "levels": [],
+  "assumptions": ["synthetic contract fixture, not solver output"],
+  "diagnostics": {"version": "1.0", "items": [
+    {"stage": "field", "code": "BUDGET_EXHAUSTED", "path": "/mesh/max_dof", "message": "示例：网格预算耗尽"}
+  ]}
+}

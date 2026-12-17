@@ -1,0 +1,13 @@
+{
+  "version": "1.0",
+  "initial_step_m": 0.00000889,
+  "far_extent_factor": 8,
+  "max_expansion_ratio": 1.25,
+  "max_levels": 4,
+  "max_dof": 100000,
+  "max_memory_bytes": 536870912,
+  "max_elapsed_s": 30,
+  "residual_tolerance": 1e-9,
+  "refinement_rtol": 0.01,
+  "far_boundary_rtol": 0.005
+}

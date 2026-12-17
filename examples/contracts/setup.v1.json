@@ -1,0 +1,18 @@
+{
+  "version": "1.0",
+  "selection": {
+    "version": "1.0",
+    "pair": {
+      "p": {"net": "TX_P", "from_pad": "J1.1", "to_pad": "J2.1"},
+      "n": {"net": "TX_N", "from_pad": "J1.2", "to_pad": "J2.2"}
+    }
+  },
+  "reference_ohm": 100,
+  "source_ohm": 100,
+  "load_ohm": 100,
+  "frequency": {"start_hz": 100000000, "stop_hz": 12000000000, "step_hz": 10000000},
+  "stimulus": {"bit_rate_bps": 8000000000, "pattern": "prbs7", "seed": 127,
+               "edge": "linear-full-swing", "edge_s": 2e-11, "open_peak_v": 1},
+  "sampling": {"samples_per_ui": 128, "retained_ui": 254, "guard_s": 2e-9},
+  "model": {"kind": "lossless-mismatch", "version": "v1"}
+}

@@ -1,0 +1,14 @@
+{
+  "version": "1.0",
+  "model": {"kind": "lossless-mismatch", "version": "fixture-only"},
+  "frequency": {
+    "frequency_hz": [0, 1000000000],
+    "sdd11": [[0, 0], [0, 0]],
+    "sdd21": [[1, 0], [0, -1]],
+    "load_over_open": [[0.5, 0], [0, -0.5]],
+    "gamma_in": [[0, 0], [0, 0]],
+    "insertion_loss_db": [0, 0],
+    "return_loss_db": [null, null],
+    "infinite_return_loss": [true, true]
+  }
+}

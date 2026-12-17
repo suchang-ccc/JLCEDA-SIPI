@@ -1,0 +1,49 @@
+{
+  "version": "1.0",
+  "kind": "synthetic",
+  "board_id": "contract-fixture",
+  "revision": "v1",
+  "coordinates_unit": "mil",
+  "stack_unit": "mm",
+  "x_positive": "right",
+  "y_positive": "down",
+  "selection": {
+    "version": "1.0",
+    "pair": {
+      "p": {"net": "TX_P", "from_pad": "J1.1", "to_pad": "J2.1"},
+      "n": {"net": "TX_N", "from_pad": "J1.2", "to_pad": "J2.2"}
+    }
+  },
+  "layers": [
+    {"id": "L1", "kind": "copper", "thickness": 0.03556},
+    {"id": "D1", "kind": "dielectric", "thickness": 0.1016, "er": 3.4},
+    {"id": "L2", "kind": "copper", "thickness": 0.03556}
+  ],
+  "pads": [
+    {"id": "pad-1p", "endpoint": "J1.1", "net": "TX_P", "layers": ["L1"], "center": [0, 5]},
+    {"id": "pad-2p", "endpoint": "J2.1", "net": "TX_P", "layers": ["L1"], "center": [100, 5]},
+    {"id": "pad-1n", "endpoint": "J1.2", "net": "TX_N", "layers": ["L1"], "center": [0, -5]},
+    {"id": "pad-2n", "endpoint": "J2.2", "net": "TX_N", "layers": ["L1"], "center": [100, -5]}
+  ],
+  "lines": [
+    {"id": "P1", "net": "TX_P", "layer": "L1", "start": [0, 5], "end": [100, 5], "width": 5, "locked": false},
+    {"id": "N1", "net": "TX_N", "layer": "L1", "start": [0, -5], "end": [100, -5], "width": 5, "locked": false}
+  ],
+  "arcs": [],
+  "vias": [],
+  "pours": [
+    {
+      "id": "fill-1",
+      "parent_id": "pour-1",
+      "layer": "L2",
+      "net": "GND",
+      "fill_status": "known",
+      "fills": [
+        {
+          "outline": [[-20, -20], [120, -20], [120, 20], [-20, 20]],
+          "holes": [[[105, 10], [110, 10], [110, 15], [105, 15]]]
+        }
+      ]
+    }
+  ]
+}
