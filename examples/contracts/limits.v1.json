@@ -1,0 +1,15 @@
+{
+  "version": "1.0",
+  "segment_ids": ["neck"],
+  "width_nm": [85000, 100000, 127000],
+  "gap_nm": [127000, 154000, 169000],
+  "min_width_nm": 85000,
+  "max_width_nm": 127000,
+  "min_gap_nm": 127000,
+  "max_gap_nm": 169000,
+  "max_total_width_nm": 381000,
+  "target_ohm": 100,
+  "max_impedance_rel_error": 0.1,
+  "move_centerlines": false,
+  "max_candidates": 9
+}

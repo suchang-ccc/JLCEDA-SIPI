@@ -1,0 +1,11 @@
+{
+  "version": "1.0",
+  "status": "INSUFFICIENT",
+  "candidates": [
+    {"width_nm": 85000, "gap_nm": 169000, "status": "unknown", "reasons": ["NOT_CONVERGED"]}
+  ],
+  "complete": true,
+  "diagnostics": {"version": "1.0", "items": [
+    {"stage": "optimize", "code": "NOT_CONVERGED", "path": "/candidates/0/status", "message": "示例：不能把未知项计为无解"}
+  ]}
+}
