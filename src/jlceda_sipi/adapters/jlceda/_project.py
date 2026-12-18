@@ -11,8 +11,9 @@ from typing import NoReturn
 from jlceda_sipi.contracts import ContractError, Diagnostic, Diagnostics, Stage
 
 
-def reject(code: str, message: str, path: str = "") -> NoReturn:
-    raise ContractError(Diagnostics((Diagnostic(Stage.CAPTURE, code, path, message),)))
+def reject(code: str, message: str, path: str = "", ids: tuple[str, ...] = ()) -> NoReturn:
+    item = Diagnostic(Stage.CAPTURE, code, path, message, primitive_ids=ids)
+    raise ContractError(Diagnostics((item,))) from None
 
 
 def _object(pairs):
@@ -66,7 +67,7 @@ def _required(obj, key):
     return value
 
 
-def documents(records: Iterable[bytes], label: str) -> tuple[Document, ...]:
+def documents(records: Iterable[bytes], label: str, *, live_fills=None, live_routes=None) -> tuple[Document, ...]:
     # Logical state is keyed by (type, id), not by ticket or file position.
     # Only retain a digest per live atom, including objects unknown to v1.
     found = []
@@ -116,6 +117,18 @@ def documents(records: Iterable[bytes], label: str) -> tuple[Document, ...]:
                     if key != "META" or (payload and not isinstance(data, dict)):
                         raise ValueError("invalid META")
                     title = _required(data, "title") if payload else None
+                if kind == "LAYER_FILL" and live_fills is not None:
+                    if payload:
+                        live_fills[uuid, key] = data
+                    else:
+                        live_fills.pop((uuid, key), None)
+                if kind in {"LINE", "ARC", "VIA"} and live_routes is not None:
+                    if payload:
+                        if not isinstance(data, dict) or not isinstance(data.get("netName"), str):
+                            raise ValueError("missing route net")
+                        live_routes[uuid, kind, key] = data["netName"]
+                    else:
+                        live_routes.pop((uuid, kind, key), None)
                 if payload:
                     if data is None:
                         raise ValueError("null is not a deletion")

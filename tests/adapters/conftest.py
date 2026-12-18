@@ -16,10 +16,10 @@ def project(tmp_path):
             '{"type":"LINE","id":"lib-line"}||{"x":123}|\n'
             '{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"doc-' + name + '"}|\n'
             '{"type":"META","id":"META"}||{"title":"PCB-' + name + '||v1"}|\n'
-            '{"type":"LINE","id":"P1"}||{"width":42}|\n'
+            '{"type":"LINE","id":"P1"}||{"netName":"TX_P","width":42}|\n'
             '{"type":"LINE","id":"P1"}|||\n'
-            '{"type":"LINE","id":"N1"}||{"width":5}|\n'
-            '{"type":"LINE","id":"P1"}||{"width":5}',
+            '{"type":"LINE","id":"N1"}||{"netName":"TX_N","width":5}|\n'
+            '{"type":"LINE","id":"P1"}||{"netName":"TX_P","width":5}',
             encoding="utf-8",
         )
     return index

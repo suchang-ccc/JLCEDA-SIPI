@@ -47,7 +47,7 @@ def test_bad_record_not_a_deletion(project, record):
     ("doc-b", "doc-a", "AMBIGUOUS_BOARD"),
     ("PCB-b", "PCB-a", "AMBIGUOUS_BOARD"),
     ('{"title":"PCB-b||v1"}', "", "MISSING_META"),
-    ('{"width":5}', "", "EMPTY_BOARD"),
+    ('"type":"LINE"', '"type":"RULE"', "EMPTY_BOARD"),
     ('"PCB"', '"DEVICE"', "NO_PCB"),
 ])
 def test_invalid_directory(project, old, new, code):
