@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import accumulate
 from math import ceil, isfinite
 from numbers import Real
 
@@ -144,6 +145,46 @@ def _far_end(start: float, clearance: float, field: str) -> float:
     return stop
 
 
+def _graded_steps(count: int, first: float, growth: float):
+    step = first
+    for _ in range(count):
+        yield step
+        step *= growth
+
+
+def _plan_open_tail(length: float, first: float, budget: int, max_dof: int) -> tuple[float, ...]:
+    # Anchor the first exterior width to the last interior width. Pick the
+    # fewest whole cells that reach the boundary at the maximum growth, then
+    # reduce the growth to land there without shrinking the first cell.
+    count = 0
+    total, step = 0.0, first
+    while total < length:
+        if count >= budget:
+            raise MeshBudgetError(max_dof, max_dof + 1)
+        next_total = total + step
+        if next_total <= total:
+            raise MeshError("PRECISION_LOSS", "far_factor", "cannot represent open-tail steps")
+        total = next_total
+        count += 1
+        step *= _GROWTH
+
+    # The step cap leaves >=5 initial steps in the open span. With _GROWTH
+    # this ensures the minimum count above also fits with no growth.
+    if count * first > length:
+        raise MeshError("PRECISION_LOSS", "far_factor", "cannot fit nondecreasing open-tail steps")
+    lo, hi = 1.0, _GROWTH
+    for _ in range(48):
+        mid = (lo + hi) / 2
+        if sum(_graded_steps(count, first, mid)) < length:
+            lo = mid
+        else:
+            hi = mid
+    tail = tuple(accumulate(_graded_steps(count, first, (lo + hi) / 2)))
+    if not isfinite(tail[-1]):
+        raise MeshError("PRECISION_LOSS", "far_factor", "cannot represent open-tail steps")
+    return tail
+
+
 def _plan_axis(
     anchors: tuple[float, ...],
     tail_stop: float | None,
@@ -162,23 +203,13 @@ def _plan_axis(
         spans.append(_Span(start, stop, count))
         remaining -= count
 
-    tail = []
+    tail = ()
     if tail_stop is not None:
         span = spans[-1]
         length = tail_stop - span.stop
         width = (span.stop - span.start) / span.count
-        total = 0.0
-        while total < length:
-            if len(tail) >= remaining:
-                raise MeshBudgetError(max_dof, max_dof + 1)
-            width *= _GROWTH
-            # Normalization preserves the geometric ratio and fixes the outer
-            # boundary exactly, instead of leaving a tiny clipped last cell.
-            total += width
-            if not isfinite(total) or (tail and total <= tail[-1]) or total <= 0:
-                raise MeshError("PRECISION_LOSS", "far_factor", "cannot represent open-tail steps")
-            tail.append(total)
-    return _AxisPlan(tuple(spans), tuple(tail), tail_stop)
+        tail = _plan_open_tail(length, width, remaining, max_dof)
+    return _AxisPlan(tuple(spans), tail, tail_stop)
 
 
 def _widths(edges: tuple[float, ...], axis: str) -> tuple[float, ...]:

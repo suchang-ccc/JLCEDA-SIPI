@@ -154,6 +154,14 @@ def test_step_and_open_clearance_are_independent_of_reference_planes(dev_rows, s
     assert wide.far_clearance_m == 2 * base.far_clearance_m
     assert wide.x_edges_m[-1] > base.x_edges_m[-1]
     assert wide.y_edges_m[0] == base.y_edges_m[0] == geometry.lower_plane_m
+    for (original, expanded), (start, end) in (
+        ((base.x_edges_m, wide.x_edges_m), (geometry.p.x_min_m, geometry.n.x_max_m)),
+        ((base.y_edges_m, wide.y_edges_m), (geometry.lower_plane_m,
+         geometry.upper_plane_m if sample == "S01" else geometry.air_interface_m)),
+    ):
+        assert original[original.index(start):original.index(end) + 1] == (
+            expanded[expanded.index(start):expanded.index(end) + 1]
+        )
     if sample == "S01":
         assert wide.y_edges_m[-1] == base.y_edges_m[-1] == geometry.upper_plane_m
     else:
@@ -161,9 +169,18 @@ def test_step_and_open_clearance_are_independent_of_reference_planes(dev_rows, s
         assert geometry.air_interface_m in wide.y_edges_m
 
 
-def test_short_open_tail_does_not_leave_a_tiny_clipped_cell(dev_rows):
-    grid = build_mesh(from_row(dev_rows["M01"]), far_factor=0.03)
+@pytest.mark.parametrize("far_factor", [0.03, 0.08, 1, 8, 16])
+def test_open_tail_grows_outward_from_the_adjacent_cell(dev_rows, far_factor):
+    geometry = from_row(dev_rows["M01"])
+    grid = build_mesh(geometry, far_factor=far_factor)
     assert max(max_ratio(grid.dx_m), max_ratio(grid.dy_m)) <= 1.25
+    for edges, widths, seam in (
+        (grid.x_edges_m, grid.dx_m, geometry.n.x_max_m),
+        (grid.y_edges_m, grid.dy_m, geometry.air_interface_m),
+    ):
+        # Start with the last interior cell; allow only floating-point rounding.
+        tail = widths[edges.index(seam) - 1:]
+        assert all(b >= a * (1 - 1e-12) for a, b in zip(tail, tail[1:]))
 
 
 @pytest.mark.parametrize(
