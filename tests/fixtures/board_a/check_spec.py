@@ -101,8 +101,9 @@ def main():
     check_spec(rows)
     reject_mutation(rows, "GAP", "design_nominal", "0.254", "GAP")
     reject_mutation(rows, "FILL_X_MIN", "design_nominal", "4.5", "FILL_X")
+    reject_mutation(rows, "N_TX_PAD", "design_nominal", "J1.1", "pads")
     reject_mutation(rows, "P_WIDTH", "editor_observed", "0.127", "P_WIDTH.editor_observed")
-    print("PASS: B01 design dimensions and blank observation template; three negative checks. No EDA acceptance.")
+    print("PASS: B01 design dimensions and blank observation template; four negative checks. No EDA acceptance.")
 
 
 if __name__ == "__main__":
