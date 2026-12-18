@@ -47,7 +47,9 @@ def _compile_path(
         _fail("CHANNEL_PORT_MISMATCH", "/selection/pair", "Use the same directed P/N ports as the snapshot")
 
     compiled = []
-    checked_results = set()
+    # A lazy Mapping may return a fresh object on every lookup. Keep validated
+    # instances alive so a later result cannot inherit a recycled object ID.
+    checked_results: dict[int, SectionResult] = {}
     stack = path.stack
     for i, segment in enumerate(path.segments):
         at = f"/segments/{i}"
@@ -57,13 +59,13 @@ def _compile_path(
         if result.status != SectionStatus.CONVERGED or result.values is None:
             _fail("CHANNEL_SECTION_NOT_CONVERGED", at, f"Section for {segment.id} has no converged values",
                   segment=segment)
-        if id(result) not in checked_results:
+        if checked_results.get(id(result)) is not result:
             try:
                 _validate(result)
             except ContractError as exc:
                 _fail("INVALID_CHANNEL_SECTION", at, f"Invalid section result for {segment.id}: {exc}",
                       segment=segment)
-            checked_results.add(id(result))
+            checked_results[id(result)] = result
 
         expected = Section(kind=stack.kind, width_m=segment.width_m, gap_m=segment.gap_m,
                            trace_m=stack.trace_m, lower_m=stack.lower_m, er=stack.er,

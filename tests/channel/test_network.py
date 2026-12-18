@@ -1,5 +1,6 @@
 """C01 checks with synthetic section-result doubles and the independent V01 T1 oracle."""
 
+from collections.abc import Mapping
 from dataclasses import replace
 import json
 from math import log10, nextafter
@@ -242,6 +243,42 @@ def test_section_failure_reports_the_problem_segment(make_path_test_double, prob
     assert (diagnostic.stage, diagnostic.code, diagnostic.path) == (Stage.CHANNEL, code, "/segments/1")
     assert diagnostic.blocking and diagnostic.primitive_ids == segment.p.ids + segment.n.ids
     loads(Diagnostics, dumps(error.value.diagnostics))
+
+
+def test_lazy_mapping_validates_each_distinct_section_result(make_path_test_double):
+    path, sections, setup = make_path_test_double([88.0])
+    template, = path.segments
+    valid = sections[template.id]
+
+    def piece(trace, i):
+        y = trace.start_m[1]
+        return replace(trace, start_m=(i / 1000, y), end_m=((i + 1) / 1000, y))
+
+    path = replace(path, segments=tuple(
+        replace(template, id=str(i), p=piece(template.p, i), n=piece(template.n, i))
+        for i in range(32)
+    ))
+    last = path.segments[-1]
+    records = dict.fromkeys((s.id for s in path.segments), valid)
+    records[last.id] = replace(valid, levels=())
+
+    class LazySectionTestDouble(Mapping):
+        def __iter__(self):
+            return iter(records)
+
+        def __len__(self):
+            return len(records)
+
+        def __getitem__(self, key):
+            # A loader need not keep its previously returned instances alive.
+            return replace(records[key])
+
+    for source in (records, LazySectionTestDouble()):
+        with pytest.raises(ContractError) as error:
+            evaluate_frequency(path, source, setup, [0.0, 5e9])
+        diagnostic, = error.value.diagnostics.items
+        assert (diagnostic.code, diagnostic.path) == ("INVALID_CHANNEL_SECTION", "/segments/31")
+        assert diagnostic.primitive_ids == last.p.ids + last.n.ids
 
 
 def test_blocks_unverified_geometry_model_version_and_direction(make_path_test_double):
