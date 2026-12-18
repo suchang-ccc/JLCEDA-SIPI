@@ -89,6 +89,12 @@ def publish_synthetic(directory, *, failure=False, converged=True, with_time=Tru
         invalid = sample_document("snapshot.missing-dk.invalid.v1.json")
         writer.write_json("inputs/snapshot.json", invalid)
     else:
+        # The two outer segments share sections.json; the neck has a distinct
+        # cross-section. Both are synthetic display fixtures, not field solves.
+        ready["sections/neck.json"] = {
+            **section, "section_key": "1" * 64,
+            "section": {**section["section"], "width_m": 0.000085, "gap_m": 0.000169},
+        }
         writer.write_json("inputs/snapshot.json", snapshot)
         writer.write_csv("sdd.csv", ("frequency_hz", "sdd11_re", "sdd11_im"), ((0, 0, 0),))
     if artifacts_override:

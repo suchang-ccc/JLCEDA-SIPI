@@ -4,7 +4,7 @@ from html import escape
 
 from jlceda_sipi.contracts import (
     ContractError, Decision, DecisionStatus, Diff, DiffStatus, Limits, Response, RunStatus,
-    SectionResult, SectionStatus, Setup, Snapshot, loads, validate_business,
+    Section, SectionResult, SectionStatus, Setup, Snapshot, loads, validate_business,
 )
 from jlceda_sipi.storage import LoadedRun, StorageError, load_run
 
@@ -188,6 +188,33 @@ def _worst(point, links, blocked):
             ("相对目标偏差（比例）", _text(point.deviation_rel) + " · " + _src("run.json", "/worst_point/deviation_rel")),
         ))
     )
+
+
+def _check_geometry(evidence, snapshot, records, limits):
+    """Check SI input identity only. One section can cover several equal segments."""
+    stack = snapshot.stack
+    expected = {}
+    for i, segment in enumerate(snapshot.segments):
+        key = Section(kind=stack.kind, width_m=segment.width_m, gap_m=segment.gap_m,
+                      trace_m=stack.trace_m, lower_m=stack.lower_m, upper_m=stack.upper_m,
+                      coat_m=stack.coat_m, er=stack.er)
+        expected.setdefault(key, []).append(i)
+    seen = set()
+    for path, result in records:
+        if result.section not in expected:
+            evidence.note(_src(path, "/section"), "截面的尺寸或叠层与本次快照不匹配。")
+        seen.add(result.section)
+    for key, indices in expected.items():
+        if key not in seen:
+            for i in indices:
+                evidence.note(_src("snapshot.json", f"/segments/{i}"),
+                              f"区段 {_text(snapshot.segments[i].id)} 缺少对应截面证据。")
+    if limits:
+        segment_ids = {s.id for s in snapshot.segments}
+        for i, name in enumerate(limits.segment_ids):
+            if name not in segment_ids:
+                evidence.note(_src("limits.json", f"/segment_ids/{i}"),
+                              f"约束区段 {_text(name)} 不在本次快照中。")
 
 
 def _sections(records):
@@ -404,6 +431,8 @@ def render(run: LoadedRun) -> str:
                 sections.append((path, section))
 
     links = _BoardLinks(snapshot)
+    if snapshot:
+        _check_geometry(evidence, snapshot, sections, limits)
     evidence.blocked |= record.status != RunStatus.COMPLETE
     _diagnostics(evidence, record.diagnostics, links, "diagnostics.json")
     if decision:

@@ -1,5 +1,6 @@
 from html import escape
 from html.parser import HTMLParser
+import json
 from pathlib import Path
 import runpy
 
@@ -79,6 +80,29 @@ def test_completed_storage_is_not_equivalent_to_qualified_report(tmp_path, optio
     report = render(PUBLISH(tmp_path / "run", **options))
     assert "COMPLETE" in report and "证据不足" in report
     assert expected in report and "建议修改" not in report and "上游首选" not in report
+
+
+@pytest.mark.parametrize(("case", "source"), [
+    ("stack", "sections.json#/section"),
+    ("missing_geometry", "snapshot.json#/segments/1"),
+    ("unknown_segment", "limits.json#/segment_ids/0"),
+])
+def test_rejects_well_formed_evidence_for_other_geometry(tmp_path, case, source):
+    baseline = PUBLISH(tmp_path / "baseline")
+    if case == "stack":
+        section = json.loads(baseline.read_bytes("sections.json"))
+        section["section"]["er"] = 9.0
+        overrides = {"sections.json": section}
+    elif case == "missing_geometry":
+        overrides = {"sections/neck.json": None}
+    else:
+        limits = json.loads(baseline.read_bytes("limits.json"))
+        limits["segment_ids"] = ["missing-from-this-board"]
+        overrides = {"limits.json": limits}
+
+    html = render(PUBLISH(tmp_path / "mismatch", artifacts_override=overrides))
+    assert "证据不足" in html and source in html
+    assert "建议修改" not in html and "上游首选" not in html
 
 
 def test_incomparable_diff_names_roles_without_improvement(tmp_path):

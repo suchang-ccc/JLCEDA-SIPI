@@ -18,12 +18,14 @@ html = render(run)  # str，调用方以 UTF-8 存入新路径
 |---|---|
 | `run.json`、`diagnostics.json` | 由 K03 校验，含范围、状态、最坏点、诊断及可选内嵌决策 |
 | `snapshot.json`、`setup.json`、`limits.json` | K02 单个 v1 对象；快照有业务阻断时仅展示结构可读的几何与诊断 |
-| `sections.json` 或单级 `sections/*.json` | 每个文件一个 K02 `SectionResult`；尚不接受未冻结的批量封装 |
+| `sections.json` 和单级 `sections/*.json` | 每个已提供的文件一个 K02 `SectionResult`；尚不接受未冻结的批量封装 |
 | `response.json` | K02 `Response`，预览记录复数的实部/虚部和有限损耗；TDR 保留空值间隔，眼图只预览前八条 UI |
 | `candidates.json`、`diff.json` | 单个 K02 `Decision`、`Diff`；候选与内嵌决策同时存在须一致 |
 | `sdd.csv`、`tdr.csv`、`eye.csv` 等 | 清单登记的相对路径和 SHA-256；不尝试猜测尚未冻结的序列表头，图形读取 K02 `Response` |
 
-未提供、未收敛、条件不一致、缺少关键曲线或输入不能给整链合格结论。图元定位覆盖快照内的中心线；未进入快照的图元显示 ID 和“未绘制”，不伪造坐标或标记近邻走线。不读父目录，也不独立验证 `Diff` 引用的三次运行；界面明确将身份和指标标成上游记录。K04/K05 须核对正式产物路径及序列化落盘格式，实板报告等后续集成。
+未提供、未收敛、条件不一致、缺少关键曲线或输入不能给整链合格结论。按快照中的线宽、边距与有效叠层逐项比对 SI 截面输入，等截面允许复用；缺少对应截面、混入无关截面或工艺约束引用未知段 ID 时只展示证据。合成样本的 `in`、`out` 共用 `sections.json`，`neck` 对应 `sections/neck.json`。这只核对几何覆盖，不校验求解缓存键或替代 K04/K05 的段 ID 索引。
+
+图元定位覆盖快照内的中心线；未进入快照的图元显示 ID 和“未绘制”，不伪造坐标或标记近邻走线。不读父目录，也不独立验证 `Diff` 引用的三次运行；界面明确将身份和指标标成上游记录。K04/K05 须核对正式产物路径及序列化落盘格式，实板报告等后续集成。
 
 ### 离线复跑
 
@@ -41,6 +43,7 @@ uv run --offline --locked --no-sync python tests/fixtures/report/build_synthetic
 | 页面显示 | 本次运行相对路径与字段 | 单位／判据 | 应如何复核 |
 |---|---|---|---|
 | `neck` / `120.0 Ω` / `0.2` | `run.json#/worst_point` | Ω／无量纲比例；限值见 `limits.json#/max_impedance_rel_error` | 点击 P、N 图元；坐标追到 `snapshot.json#/segments/1/p`、`/n`（原始 mm，表中明确为 m） |
+| `neck` 截面 | `sections/neck.json#/section` | 线宽、边距单位 m | 与 `snapshot.json#/segments/1` 的 `width_mm`、`gap_mm` 和快照叠层对照；不是外段的 `sections.json` |
 | `120.0 Ω` / `5e-09 s/m` | `sections.json#/values/zdiff_ohm`、`/delay_s_per_m` | Ω／s/m；收敛条件与样本见 `/mesh`、`/levels` | 核对最细基准级，不使用未收敛记录的最终值 |
 | SDD11 `[0.0, 0.0]`、无限回损 | `response.json#/frequency/sdd11/0`、`/frequency/return_loss_db/0`、`/frequency/infinite_return_loss/0` | 无量纲复数／dB；线性数值恰为零 | 查 `null` 与 `true`，不能用有限截断值替代 |
 | TDR 候选 `neck`、`out` | `response.json#/tdr/windows/0` | 时间窗 s；非唯一定位 | 比较两个图元，查 `/tdr/impedance_ohm` 的 `null` 缺样 |

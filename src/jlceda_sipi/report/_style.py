@@ -28,6 +28,7 @@ figcaption{font-weight:650;margin-bottom:5px}
 svg{display:block;width:100%;max-height:380px}svg text{font:11px system-ui}
 .axis{stroke:#708897;fill:none}polyline{stroke-width:2}
 .board{margin:10px 0;background:#142637;border-radius:8px;scroll-margin:15vh}
+.board .segment,.board .trace{scroll-margin-block-start:40vh}
 .board rect{fill:#142637}.board line{stroke-width:2.2;vector-effect:non-scaling-stroke;stroke-linecap:round}
 .board .p line{stroke:#71dddb}.board .n line{stroke:#c3b2ff}
 .board .trace:target line,.board .segment:target line{stroke:#ffb458;stroke-width:3.3}
