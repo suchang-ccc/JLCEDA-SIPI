@@ -1,0 +1,49 @@
+{
+  "format_version": 1,
+  "G02": {
+    "source": "TARGET_ACCEPTANCE.md §1 G02, §2 X",
+    "per_case_zdiff_relative_error_max": 0.05,
+    "per_case_odd_delay_relative_error_max": 0.05,
+    "last_two_grids_relative_change_max": 0.01
+  },
+  "N02": {
+    "source": "docs/TASKS.md N02",
+    "each_plate_capacitance_relative_error_max": 0.01,
+    "residual_l2_relative_max": 1e-9
+  },
+  "N04": {
+    "source": "docs/TDD.md §4.2; docs/TASKS.md N04",
+    "open_boundary_doubling_relative_change_max": 0.005
+  },
+  "T1": {
+    "source": "TARGET_ACCEPTANCE.md §2 T1",
+    "frequency_points": 1191,
+    "sdd21_abs_deviation_from_zero_db_max": 0.05,
+    "sdd11_linear_magnitude_max": 0.001,
+    "fitted_delay_target_ps": 600,
+    "fitted_delay_abs_error_ps_max": 6
+  },
+  "T2": {
+    "source": "TARGET_ACCEPTANCE.md §2 T2",
+    "first_reflection_sign": "positive",
+    "ideal_reflection_coefficient": {"numerator": 1, "denominator": 11},
+    "first_reflection_half_amplitude_target_ps": 600,
+    "first_reflection_half_amplitude_abs_error_ps_max": 25,
+    "plateau_window_ps": [800, 1000],
+    "plateau_average_target_ohm": 120,
+    "plateau_average_abs_error_ohm_max": 3
+  },
+  "T3": {
+    "source": "TARGET_ACCEPTANCE.md §2 T3; docs/TDD.md §5.2",
+    "ui_ps": 125,
+    "prbs_period_ui": 127,
+    "samples_per_ui_min": 128,
+    "discard_complete_periods": 1,
+    "retained_complete_periods_min": 2,
+    "eye_height_target_v": 1.0,
+    "eye_height_abs_error_v_max": 0.02,
+    "rail_thresholds_v": [-0.25, 0.25],
+    "eye_width_target_ps": 115,
+    "eye_width_abs_error_ps_max": 3
+  }
+}
