@@ -9,11 +9,13 @@ import sys
 import pytest
 
 from jlceda_sipi.contracts import (
-    Diagnostic, Diagnostics, Pair, Polygon, PortLeg, RawArc, RawBoard, RawLayer,
-    RawLine, RawPad, RawVia, Selection, Stage, loads, to_document,
+    CandidateStatus, ContractError, Diagnostic, Diagnostics, Limits, Pair, Polygon, PortLeg,
+    RawArc, RawBoard, RawLayer, RawLine, RawPad, RawVia, Segment, Selection, Snapshot,
+    SnapshotSource, Stack, Stage, loads, to_document,
 )
 from jlceda_sipi.geometry.pairing import pair_routes
 from jlceda_sipi.geometry.topology import board_coordinates, reconstruct
+from jlceda_sipi.optimize.enumerate import enumerate_candidates
 
 
 needs_geometry = pytest.mark.skipif(
@@ -63,6 +65,110 @@ def _diagnoses(result, code, *ids):
 def _only_segment(result):
     (section,), = result.runs
     return section
+
+
+def _optimizer_snapshot_stub(result, *, original_unit="mm"):
+    """Put synthetic D03 geometry into the v1 O01 input, without running D04."""
+    assert result.full_geometry_supported
+    sections, = result.runs
+    return Snapshot(
+        SnapshotSource("synthetic", "d03-nm-grid", "test", original_unit),
+        result.pair,
+        Stack("microstrip", sections[0].layer, "inner:GND", 1e-4, 3.5e-5, 3.4,
+              "synthetic optimizer fixture", coat_m=0),
+        tuple(Segment(s.id, s.p, s.n, s.width_m, s.gap_m, s.locked,
+                      "verified", "synthetic plane stub") for s in sections),
+        (),
+    )
+
+
+def _optimizer_limits(snapshot):
+    example = Path(__file__).resolve().parents[2] / "examples/contracts/limits.v1.json"
+    return replace(loads(Limits, example.read_bytes()), segment_ids=tuple(s.id for s in snapshot.segments))
+
+
+def _horizontal_pair(p_y, n_y, width=0.127):
+    p_endpoints, n_endpoints = ((5, p_y), (65, p_y)), ((5, n_y), (65, n_y))
+    return _board(p=tuple((xy, "top") for xy in p_endpoints),
+                  n=tuple((xy, "top") for xy in n_endpoints),
+                  lines=(_line("p-nm", "P", *p_endpoints, width=width),
+                         _line("n-nm", "N", *reversed(n_endpoints), width=width)))
+
+
+@pytest.mark.parametrize("origin_y", [0, 5, 50, -50])
+@needs_geometry
+def test_translated_routes_feed_exact_nanometre_grid_to_optimizer(origin_y):
+    result = pair_routes(_horizontal_pair(origin_y + 0.127, origin_y - 0.127))
+    snapshot = _optimizer_snapshot_stub(result)
+    limits = _optimizer_limits(snapshot)
+    for total, expected in ((381_000, [(85_000, 169_000), (100_000, 154_000), (127_000, 127_000)]),
+                            (290_000, [])):
+        candidates = enumerate_candidates(snapshot, replace(limits, max_total_width_nm=total))
+        assert len(candidates) == 9
+        assert [(c.width_nm, c.gap_nm) for c in candidates if c.status == CandidateStatus.UNKNOWN] == expected
+    assert _only_segment(result).width_m == _only_segment(result).gap_m == 0.000127
+
+
+@pytest.mark.parametrize(("p_y", "width", "field"), [
+    (5.1270005, 0.127, "gap"),
+    (5.127, 0.1270005, "width"),
+])
+@needs_geometry
+def test_captured_half_nanometre_dimensions_are_not_rounded_onto_grid(p_y, width, field):
+    result = pair_routes(_horizontal_pair(p_y, 4.873, width=width))
+    snapshot = _optimizer_snapshot_stub(result)
+    with pytest.raises(ContractError, match="OFF_NM_GRID") as exc:
+        enumerate_candidates(snapshot, _optimizer_limits(snapshot))
+    assert exc.value.diagnostics.items[0].path == f"/segments/0/{field}_mm"
+    assert getattr(_only_segment(result), f"{field}_m") == 0.0001270005
+
+
+@needs_geometry
+def test_noninteger_mil_vertical_dimensions_survive_reflection_and_opposite_raw_orientations():
+    p, n, w = -10, -20.25, 5.125
+    raw = _board(p=(((p, 60), "top"), ((p, 0), "top")),
+                 n=(((n, 60), "top"), ((n, 0), "top")),
+                 lines=(
+                     _line("p-long", "P", (p, 0), (p, 60), width=w),
+                     _line("n-first", "N", (n, 30.25), (n, 60), width=w),
+                     _line("n-last", "N", (n, 30.25), (n, 0), width=w),
+                 ), x_positive="left", y_positive="down")
+    result = pair_routes(replace(raw, coordinates_unit="mil"))
+    snapshot = _optimizer_snapshot_stub(result, original_unit="mil")
+    first, last = result.runs[0]
+    assert first.p.ids == last.p.ids == ("p-long",)
+    assert (first.n.ids, last.n.ids) == (("n-first",), ("n-last",))
+    # Width and gap both independently equal 5.125 mil × 25400 nm/mil.
+    assert first.gap_m == last.gap_m == first.width_m == last.width_m == 0.000130175
+    # Deliberately choose synthetic limits for these dimensions, not the
+    # public neck case's 127000 nm maximum width.
+    limits = replace(_optimizer_limits(snapshot), width_nm=(130_175,), gap_nm=(130_175,),
+                     max_width_nm=130_175, max_total_width_nm=390_525)
+    candidate, = enumerate_candidates(snapshot, limits)
+    assert candidate.status == CandidateStatus.UNKNOWN
+
+
+@needs_geometry
+def test_only_provably_rational_diagonal_pitch_is_emitted_exactly():
+    def diagonal(p, n):
+        return pair_routes(_board(p=tuple((xy, "top") for xy in p),
+                                  n=tuple((xy, "top") for xy in n),
+                                  lines=(_line("p", "P", *p, width=0.127),
+                                         _line("n", "N", *n, width=0.127))))
+
+    # 30-40-50 triangle; N is shifted 0.254 mm along (-4/5, 3/5).
+    rational = diagonal(((8, 11), (38, 51)), ((7.7968, 11.1524), (37.7968, 51.1524)))
+    assert rational.full_geometry_supported
+    assert _only_segment(rational).gap_m == 0.000127
+    # Normal distance is sqrt(2) * 0.3 mm, not an integer number of nm.
+    irrational = diagonal(((5, 5), (65, 65)), ((4.7, 5.3), (64.7, 65.3)))
+    assert _only_segment(irrational).gap_m == pytest.approx(
+        (math.sqrt(2) * 0.3 - 0.127) * 1e-3, rel=0, abs=1e-16,
+    )
+    snapshot = _optimizer_snapshot_stub(irrational)
+    with pytest.raises(ContractError, match="OFF_NM_GRID") as exc:
+        enumerate_candidates(snapshot, _optimizer_limits(snapshot))
+    assert exc.value.diagnostics.items[0].path == "/segments/0/gap_mm"
 
 
 @needs_geometry

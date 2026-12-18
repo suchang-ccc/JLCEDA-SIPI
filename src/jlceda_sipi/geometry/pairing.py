@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from fractions import Fraction
 import math
 
-from jlceda_sipi.contracts import Diagnostics, Pair, RawBoard, Trace
+from jlceda_sipi.contracts import Diagnostics, Pair, RawBoard, RawLine, Trace
 
 from .topology import (
     POSITION_TOLERANCE_M, _LegTopology, _Piece, _Point, _add, _cross, _dot, _issue,
-    _mul, _sub, reconstruct,
+    _mul, _sub, board_coordinates, reconstruct,
 )
 
 
@@ -151,9 +152,27 @@ def _ambiguous(overlaps, issues):
     return conflicts
 
 
-def _section(overlap, id_, issues):
+def _rational_pitch(p: RawLine, n: RawLine) -> Fraction | None:
+    """Return centerline separation in raw units only when exactly provable."""
+    (px, py), (qx, qy), (nx, ny), (mx, my) = (
+        tuple(Fraction(str(value)) for value in xy)
+        for xy in (p.start, p.end, n.start, n.end)
+    )
+    dx, dy = qx - px, qy - py
+    if dx * (my - ny) != dy * (mx - nx):
+        return None
+    square = dx * dx + dy * dy
+    root_num, root_den = math.isqrt(square.numerator), math.isqrt(square.denominator)
+    if not root_num or root_num**2 != square.numerator or root_den**2 != square.denominator:
+        return None
+    # Reflections of either coordinate axis preserve the absolute separation.
+    return abs(dx * (ny - py) - dy * (nx - px)) / Fraction(root_num, root_den)
+
+
+def _section(overlap, id_, issues, originals, scale):
     p, n = overlap.p, overlap.n
-    if p.piece.width_m != n.piece.width_m:
+    p_raw, n_raw = (originals[primitive_id] for primitive_id in overlap.ids)
+    if p_raw.width != n_raw.width:
         issues.append(_issue("ASYMMETRIC_WIDTH", p.piece.path + "/width",
                              "The selected symmetric model requires equal P/N widths", *overlap.ids))
         return None
@@ -161,10 +180,16 @@ def _section(overlap, id_, issues):
     sides = tuple(_cross(p.axis, _sub(n_xy, p_xy)) for p_xy, n_xy in (
         (a.start_m, b.start_m), (a.end_m, b.end_m),
     ))
-    # Width is already checked equal; leave the actual edges, not pitch alone.
-    gap = (abs(sides[0]) + abs(sides[1])) / 2 - (p.piece.width_m + n.piece.width_m) / 2
+    # Form dimensions from captured decimals, not by subtracting translated
+    # SI floats. A cut of a straight has the same pitch as its original line.
+    # Convert once to the contract's float; never round to a manufacturing grid.
+    width_raw = Fraction(str(p_raw.width))
+    width = float(width_raw * scale)
+    pitch = _rational_pitch(p_raw, n_raw)
+    gap = (float((pitch - width_raw) * scale) if pitch is not None
+           else (abs(sides[0]) + abs(sides[1])) / 2 - width)
     precision = max(p.precision, n.precision)
-    if (sides[0] > 0) != (sides[1] > 0) or gap <= precision or min(map(abs, sides)) <= p.piece.width_m:
+    if (sides[0] > 0) != (sides[1] > 0) or gap <= precision or min(map(abs, sides)) <= width:
         issues.append(_issue("NONPOSITIVE_GAP", p.piece.path,
                              "P/N copper has no positive edge-to-edge separation", *overlap.ids))
         return None
@@ -172,7 +197,7 @@ def _section(overlap, id_, issues):
         issues.append(_issue("NON_PARALLEL", p.piece.path, "Projected edge spacing is not constant", *overlap.ids))
         return None
     section = _PairedSegment(
-        id_, p.piece.layer, a, b, p.piece.width_m, gap, overlap.p_hi - overlap.p_lo,
+        id_, p.piece.layer, a, b, width, gap, overlap.p_hi - overlap.p_lo,
         p.piece.locked or n.piece.locked,
     )
     return section, sides[0] > 0
@@ -262,10 +287,14 @@ def pair_routes(raw: RawBoard) -> _Pairing:
             break
 
     records = []
-    for overlap in ordered:
-        section = _section(overlap, f"s{len(records) + 1}", issues)
-        if section is not None:
-            records.append((overlap, *section))
+    if ordered:
+        originals = {line.id: line for line in raw.lines}
+        # Both calibrated unit factors (mm and mil) are terminating decimals.
+        scale = Fraction(str(board_coordinates(raw).scale))
+        for overlap in ordered:
+            section = _section(overlap, f"s{len(records) + 1}", issues, originals, scale)
+            if section is not None:
+                records.append((overlap, *section))
     supported = [overlap for overlap, _, _ in records]
     _coverage(p_lines, supported, "p", mismatches, issues)
     _coverage(n_lines, supported, "n", mismatches, issues)
