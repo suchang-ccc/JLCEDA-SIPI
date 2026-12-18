@@ -1,0 +1,345 @@
+"""Synthetic CLI envelopes; the jlceda-cli branch below is not field evidence."""
+
+from dataclasses import replace
+import json
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from jlceda_sipi.adapters.jlceda import Session, capture, discover
+from jlceda_sipi.contracts import (
+    ContractError, RawBoard, Selection, dumps, loads, to_document,
+)
+from jlceda_sipi.contracts._validation import validate_normalization_dk
+
+
+class FakeCLI:
+    def __init__(self, index, selection):
+        self.path = index.parent / "pcb/a.epcb2"
+        self.session = {"id": "2", "projectPath": str(index)}
+        self.calls = []
+        sample = Path("examples/contracts/raw-board.v1.json")
+        raw = json.loads(sample.read_bytes())
+        layers = [
+            {"layerId": i, "kind": layer["kind"], "permittivity": layer.get("er"),
+             "thickness": layer["thickness"], "zIndex": j}
+            for j, (i, layer) in enumerate(zip((1, 10, 2), raw["layers"], strict=True))
+        ]
+        for pad in raw["pads"]:
+            del pad["layers"]
+            pad.update(layer=1, rotation=0, shape=["RECT", 8, 4, 0], special=[], hole=None)
+        for line in raw["lines"]:
+            line["layer"] = 1
+        self.value = {
+            "before": ["project-1", "doc-a", "tab"],
+            "after": ["project-1", "doc-a", "tab"],
+            "source": '{"type":"DOCHEAD"}||{"docType":"PCB"' + self.path.read_text(
+                encoding="utf-8").split('{"type":"DOCHEAD"}||{"docType":"PCB"', 1)[1],
+            "pair": to_document(selection)["pair"], "version": "4.1.test",
+            "coordinates_unit": "mil", "x_positive": "right", "y_positive": "up",
+            "stack": {"unit": "mm", "layers": layers},
+            "pads": raw["pads"], "lines": raw["lines"], "arcs": [], "vias": [],
+            "pours": [{"id": "filled", "layer": 2, "net": "GND", "parent_id": "parent",
+                       "fills": [{"id": "part", "solid": True, "width": 0,
+                                  "paths": [["R", -20, -10, 140, 20, 0, 0],
+                                            [2, 1, "L", 3, 1, 3, 2, 2, 2]]}]}],
+            "errors": [],
+        }
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(argv)
+        assert not kwargs.get("shell")
+        assert argv[0] == "lceda-pro"
+        if argv[1:] == ["session", "list"]:
+            value = [self.session]
+        else:
+            assert argv[1:5] == ["invoke", "--session", "2", "--code-file"]
+            assert Path(argv[5]).name == "read.js"
+            assert Path(argv[5]).is_file()
+            value = {"source_after": self.value.get("source"), **self.value} if self.value else self.value
+        output = json.dumps({"ok": True, "value": value}).encode()
+        return subprocess.CompletedProcess(argv, 0, output)
+
+
+@pytest.fixture
+def sample(project, monkeypatch):
+    selection = loads(Selection, Path("examples/contracts/selection.v1.json").read_bytes())
+    cli = FakeCLI(project, selection)
+    monkeypatch.setattr(subprocess, "run", cli)
+    return Session("2", discover(project)[0]), selection, cli
+
+
+def test_read_only_reproducible_and_typed(sample):
+    session, selection, cli = sample
+    before = cli.path.read_bytes()
+    raw = capture(session, selection)
+    assert cli.path.read_bytes() == before
+    assert raw.selection == selection and raw.editor_version == "4.1.test"
+    assert raw.layers[0].er == 0 and raw.layers[1].er == 3.4
+    assert raw.stack_unit == "mm" and raw.coordinates_unit == "mil"
+    p_start = next(pad for pad in raw.pads if pad.endpoint == selection.pair.p.from_pad)
+    assert p_start.copper[0].outline[0] == (-4, 3)
+    assert raw.pours[0].fill_status == "unknown" and not raw.pours[0].fills
+    assert any(i.code == "UNKNOWN_PLANE" for i in raw.diagnostics.items)
+    assert loads(RawBoard, dumps(raw)) == raw
+    assert "sample.eprj3" not in dumps(raw)
+    assert cli.calls[0] == cli.calls[2] == ["lceda-pro", "session", "list"]
+    assert json.loads(cli.calls[1][7]) == {"uuid": "doc-a", "pair": cli.value["pair"]}
+    cli.value["lines"].reverse()
+    assert capture(session, selection) == raw
+
+
+def test_arc_via_and_inner_layer(sample):
+    session, selection, cli = sample
+    cli.value["arcs"] = [
+        dict(cli.value["lines"][0], id=str(angle), angle=angle, start=[0, 0], end=[10, 0])
+        for angle in (-90, 90)
+    ]
+    cli.value["vias"] = [dict(id="v", net="TX_N", center=[1, 2], drill=2, diameter=4,
+                              type=0, locked=True)]
+    for kind, items in (("ARC", cli.value["arcs"]), ("VIA", cli.value["vias"])):
+        for item in items:
+            header = {"type": kind, "id": item["id"]}
+            data = dict(netName=item["net"], locked=item["locked"])
+            if kind == "ARC":
+                data.update(layerId=item["layer"], width=item["width"], angle=item["angle"], arcType="DOT",
+                            startX=item["start"][0], startY=item["start"][1],
+                            endX=item["end"][0], endY=item["end"][1])
+            else:
+                data.update(centerX=item["center"][0], centerY=item["center"][1],
+                            holeDiameter=item["drill"], viaDiameter=item["diameter"], viaType="NORMAL")
+            cli.value["source"] += "|\n" + json.dumps(header) + "||" + json.dumps(data)
+    header = {"type": "LAYER_FILL", "id": '["LAYER_FILL",2]'}
+    region = {"id": "region", "netName": "GND", "width": 0, "path": [["R", 1, 2, 3, 4, 0, 0]]}
+    cli.value["source"] += "\n" + json.dumps(header) + "||" + json.dumps({"fill": [region]})
+    cli.path.write_text(cli.value["source"], encoding="utf-8")
+    session = Session("2", discover(session.board.index)[0])
+    raw = capture(session, selection)
+    assert tuple(a.clockwise for a in raw.arcs) == (True, False)
+    assert raw.arcs[0].center == pytest.approx((5, -5))
+    assert raw.arcs[1].center == pytest.approx((5, 5))
+    assert (raw.vias[0].start_layer, raw.vias[0].end_layer) == ("1", "2")
+    assert raw.pours[1].parent_id == header["id"] and raw.pours[1].fill_status == "unknown"
+    assert not raw.pours[1].fills
+    assert raw.pours[1].net == "GND"
+    cli.value["arcs"].pop()
+    with pytest.raises(ContractError, match="INCOMPLETE_ROUTES"):
+        capture(session, selection)
+
+
+@pytest.mark.parametrize(("mutation", "code"), [
+    (lambda v: v.update(before=["other", "doc-b", "tab"]), "WRONG_BOARD"),
+    (lambda v: v.update(after=["project-1", "doc-b", "tab2"]), "BOARD_CHANGED"),
+    (lambda v: v.update(source=v["source"].replace('"width":5', '"width":6')), "SOURCE_CHANGED"),
+    (lambda v: v.update(source_after=v["source"].replace('"width":5', '"width":6')), "SOURCE_CHANGED"),
+    (lambda v: v["lines"][0].update(width=5.00003), "SOURCE_CHANGED"),
+    (lambda v: v["pair"]["n"].update(to_pad="J3.2"), "SELECTION_MISMATCH"),
+    (lambda v: v["pads"].pop(), "INVALID_ENDPOINT"),
+    (lambda v: v.update(lines=[]), "INCOMPLETE_ROUTES"),
+    (lambda v: v.update(coordinates_unit="px"), "UNKNOWN_UNITS"),
+    (lambda v: v["stack"].update(unit="px"), "INVALID"),
+    (lambda v: v["stack"].update(layers=[]), "EMPTY_RESULT"),
+    (lambda v: v.update(errors=[{"code": "MISSING_API", "method": "pcb_Layer.getStackup"}]),
+     "MISSING_API.*4.1.test.*getStackup"),
+    (lambda v: v.clear(), "EMPTY_RESULT"),
+])
+def test_ok_is_not_enough(sample, mutation, code):
+    session, selection, cli = sample
+    mutation(cli.value)
+    with pytest.raises(ContractError, match=code):
+        capture(session, selection)
+
+
+def test_no_fallback_to_first_board_or_different_project(sample):
+    session, selection, cli = sample
+    with pytest.raises(ContractError, match="BOARD_REQUIRED"):
+        capture(Session("2"), selection)
+    with pytest.raises(ContractError, match="STALE_BOARD"):
+        capture(replace(session, board=replace(session.board, relative_path="pcb/b.epcb2")), selection)
+    assert not cli.calls
+    cli.session["projectPath"] = str(session.board.index.parent / "other" / "sample.eprj3")
+    with pytest.raises(ContractError, match="PROJECT_MISMATCH"):
+        capture(session, selection)
+    assert len(cli.calls) == 1
+
+
+def test_timeout_or_disk_mutation_invalidates_capture(sample, monkeypatch):
+    session, selection, cli = sample
+
+    def change_file(argv, **kwargs):
+        if argv[1] == "invoke":
+            cli.path.write_bytes(cli.path.read_bytes() + b"|")
+        return cli(argv, **kwargs)
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired("sensitive", 1)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(ContractError, match="TIMEOUT"):
+        capture(session, selection)
+    monkeypatch.setattr(subprocess, "run", change_file)
+    with pytest.raises(ContractError, match="SOURCE_CHANGED"):
+        capture(session, selection)
+
+
+def records(*rows):
+    return "".join(f"{json.dumps(header, separators=(',', ':'))}||"
+                   f"{json.dumps(data, separators=(',', ':'))}|\n" for header, data in rows)
+
+
+def record(kind, record_id, **fields):
+    return {"type": kind, "id": record_id}, fields
+
+
+@pytest.fixture
+def native_sample(sample):
+    """4.1.128 transport shapes with invented IDs, geometry and materials."""
+    session, selection, cli = sample
+    source = cli.value["source"]
+    head, meta, *state = source.splitlines()
+    disk = "\n".join([head, meta, *state]).replace('"startX":0,"startY":5', '"startX":0.1234567,"startY":5')
+    live = "\n".join(state).replace('"startX":0,"startY":5', '"startX":0.1235,"startY":5')
+    stmt = record("POLY", "board-edge", polyType="BOARD_OUTLINE",
+                  path=[-9, -8, "L", 109.8765432, -8, 109.8765432, 8, -9, 8, -9, -8])
+    ring = record("POLY", "board-edge", polyType="BOARD_OUTLINE",
+                  path=[109.8765, 8, "L", 109.8765, -8, -9, -8, -9, 8, 109.8765, 8])
+    disk += "|\n" + records(stmt)
+    live += "|\n" + records(ring)
+    cli.value["lines"][0]["start"][0] = 0.1234567
+    shared = []
+    for ref in ("J1", "J2"):
+        part = "component-" + ref
+        shared += [record("COMPONENT", part, x=0, y=0),
+                   record("ATTR", "ref-" + ref, key="Designator", parentId=part, value=ref)]
+    for pad in cli.value["pads"]:
+        ref, number = pad["endpoint"].split(".")
+        part, local = "component-" + ref, "land-" + number
+        pad["id"] = part + local
+        key = json.dumps(["PAD_NET", part, number, local], separators=(",", ":"))
+        shared.append(record("PAD_NET", key, padNet=pad["net"]))
+    pour = cli.value["pours"][0]
+    pour["fills"][0]["paths"] = [[-20, -10, "L", -20, 10, 120, 10, 120, -10, -20, -10]]
+    shared += [record("POUR", "parent", netName=pour["net"], layerId=pour["layer"]),
+               record("POURED", '["POURED","parent"]', pourFill=[
+                   {"id": part["id"], "path": part["paths"], "fill": part["solid"], "strokeWidth": part["width"]}
+                   for part in pour["fills"]
+               ])]
+    coat = dict(layerId=501, kind="other", layerType="TOP_SOLDER_MASK", zIndex=-1,
+                thickness=0.63, permittivity=3.1, lossTangent=0, material="invented coat")
+    silk = dict(layerId=502, kind="other", layerType="TOP_SILK", zIndex=-2, thickness=0,
+                permittivity=None, lossTangent=None, material=None)
+    cli.value["stack"]["layers"][0]["layerType"] = "TOP"
+    cli.value["stack"]["layers"][1]["layerType"] = "SUBSTRATE"
+    cli.value["stack"]["layers"][2]["layerType"] = "BOTTOM"
+    cli.value["stack"]["layers"][:0] = [silk, coat]
+    cli.value["stack"]["unit"] = "mil"
+    for row in cli.value["stack"]["layers"]:
+        layer, role = row["layerId"], row["layerType"]
+        layer_rows = [
+            record("LAYER", f'["LAYER",{layer}]', layerId=layer, layerType=role, use=True),
+            record("LAYER_PHYS", f'["LAYER_PHYS",{layer}]',
+                   **{key: val for key, val in row.items() if key not in ("layerId", "layerType", "kind")}),
+        ]
+        if row is silk:
+            live += records(*layer_rows)
+        else:
+            shared.extend(layer_rows)
+    live += records(record("RULE", '["RULE","TRACK","trackWidth"]', ruleState="DEFAULT", ruleContext={}))
+    cli.path.write_text(disk + records(*shared), encoding="utf-8")
+    live = live + records(*shared)
+    header = {"type": "DOCHEAD"}
+
+    def export(tag, **metadata):
+        return records((header, dict(docType="PCB", uuid="doc-a", client=tag, version=tag,
+                                     updateTime=len(tag), **metadata))) + live
+
+    cli.value.update(version="4.1.128", source=export("one"), source_after=export("four"))
+    return replace(session, board=discover(session.board.index)[0]), selection, cli
+
+
+def test_native_serialization_preserves_routes_and_coating(native_sample):
+    session, selection, cli = native_sample
+    raw = capture(session, selection)
+    assert [(layer.id, layer.kind) for layer in raw.layers] == [
+        ("501", "dielectric"), ("1", "copper"), ("10", "dielectric"), ("2", "copper"),
+    ]
+    assert (raw.layers[0].thickness, raw.layers[0].er) == (0.63, 3.1)
+    assert next(line.start[0] for line in raw.lines if line.id == "P1") == 0.1234567
+    assert raw.pours[0].fill_status == "unknown" and not raw.pours[0].fills
+    assert any(x.code == "UNVERIFIED_FILL_GEOMETRY" for x in raw.diagnostics.items)
+    assert raw.revision == session.board.document.state_sha256
+    assert raw == capture(session, selection)
+
+
+@pytest.mark.parametrize(("old", "new", "code"), [
+    ('"client":"four"', '"client":"new","user":{"role":"unexpected"}', "SOURCE_CHANGED"),
+    ('"uuid":"doc-a"', '"uuid":"doc-b"', "WRONG_BOARD"),
+    ('"version":"four"', '"version":"four","version":"invalid"', "INVALID_RESPONSE"),
+    ('"startX":0.1235', '"startX":0.1236', "SOURCE_CHANGED"),
+    ('"width":5,"layerId"', '"width":6,"layerId"', "SOURCE_CHANGED"),
+])
+def test_active_source_change_rejected(native_sample, old, new, code):
+    session, selection, cli = native_sample
+    assert old in cli.value["source_after"]
+    cli.value["source_after"] = cli.value["source_after"].replace(old, new)
+    with pytest.raises(ContractError, match=code):
+        capture(session, selection)
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ('"startX":0.1235', '"startX":0.1236'),
+    ('"ruleState":"DEFAULT"', '"ruleState":"CUSTOM"'),
+    ('"polyType":"BOARD_OUTLINE"', '"polyType":"OTHER"'),
+    ('"permittivity":3.1', '"permittivity":3.2'),
+    ('"padNet":"TX_P"', '"padNet":"STALE"'),
+])
+def test_same_export_but_unsaved_data_rejected(native_sample, old, new):
+    session, selection, cli = native_sample
+    for key in ("source", "source_after"):
+        assert old in cli.value[key]
+        cli.value[key] = cli.value[key].replace(old, new)
+    with pytest.raises(ContractError, match="SOURCE_CHANGED"):
+        capture(session, selection)
+
+
+@pytest.mark.parametrize(("mutation", "code"), [
+    (lambda v: v["pads"][0].update(id="unbound"), "INVALID_ENDPOINT"),
+    (lambda v: v["stack"]["layers"][1].update(thickness=0), "STACKUP_MISMATCH"),
+    (lambda v: v["stack"]["layers"][1].update(kind="copper"), "UNKNOWN_LAYER"),
+    (lambda v: v["stack"]["layers"].reverse(), "INVALID_STACK_ORDER"),
+    (lambda v: v["pours"].clear(), "FILL_MISMATCH"),
+])
+def test_native_projection_must_match_validated_source(native_sample, mutation, code):
+    session, selection, cli = native_sample
+    mutation(cli.value)
+    with pytest.raises(ContractError, match=code):
+        capture(session, selection)
+
+
+def test_stale_token_and_missing_coating_dk(native_sample):
+    session, selection, cli = native_sample
+    old, new = '"permittivity":3.1', '"permittivity":null'
+    cli.path.write_text(cli.path.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+    for key in ("source", "source_after"):
+        cli.value[key] = cli.value[key].replace(old, new)
+    cli.value["stack"]["layers"][1]["permittivity"] = None
+    with pytest.raises(ContractError, match="STALE_BOARD"):
+        capture(session, selection)
+    session = replace(session, board=discover(session.board.index)[0])
+    raw = capture(session, selection)
+    assert raw.layers[0].er is None
+    assert any(x.code == "MISSING_DK" for x in raw.diagnostics.items)
+    assert validate_normalization_dk(raw, layer_indices=[0]).blocking
+
+
+def test_unknown_physical_layer_is_not_filtered_out(native_sample):
+    session, selection, cli = native_sample
+    old, new = "TOP_SOLDER_MASK", "OTHER"
+    cli.path.write_text(cli.path.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+    for key in ("source", "source_after"):
+        cli.value[key] = cli.value[key].replace(old, new)
+    cli.value["stack"]["layers"][1]["layerType"] = new
+    session = replace(session, board=discover(session.board.index)[0])
+    with pytest.raises(ContractError, match="UNKNOWN_LAYER"):
+        capture(session, selection)
