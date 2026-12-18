@@ -14,6 +14,9 @@ htmlcov/
 node_modules/
 
 # Private design inputs, solver output and per-machine settings
+# Local imports include project metadata, PCB/schematic files and embedded assets.
+/examples/design/*
+!/examples/design/neck.snapshot.json
 /private/
 /reference/
 /runs/
