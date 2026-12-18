@@ -171,6 +171,35 @@ def test_only_provably_rational_diagonal_pitch_is_emitted_exactly():
     assert exc.value.diagnostics.items[0].path == "/segments/0/gap_mm"
 
 
+def _short_diagonal(x, *, n_end_y=0.73):
+    p = ((x, 0), (x + 0.23, 0.23))
+    n = ((x - 0.5, 0.5), (x - 0.27, n_end_y))
+    return _board(p=tuple((xy, "top") for xy in p),
+                  n=tuple((xy, "top") for xy in n),
+                  lines=(_line("p-diagonal", "P", *p, width=0.127),
+                         _line("n-diagonal", "N", *reversed(n), width=0.127)))
+
+
+@pytest.mark.parametrize("x", [0, 300, -300])
+@needs_geometry
+def test_short_diagonal_pair_keeps_its_direction_far_from_board_origin(x):
+    result = pair_routes(_short_diagonal(x))
+    assert result.full_geometry_supported
+    section = _only_segment(result)
+    assert section.p.ids == ("p-diagonal",)
+    assert section.n.ids == ("n-diagonal",)
+    assert section.length_m == pytest.approx(0.23e-3 * math.sqrt(2), rel=0, abs=1e-16)
+    assert section.gap_m == pytest.approx((math.sqrt(0.5) - 0.127) * 1e-3, rel=0, abs=1e-16)
+
+
+@needs_geometry
+def test_translated_short_diagonal_with_real_spacing_change_is_not_parallel():
+    result = pair_routes(_short_diagonal(300, n_end_y=0.7300000001))
+    assert not result.full_geometry_supported
+    assert _diagnoses(result, "UNPAIRED", "p-diagonal")
+    assert not result.runs
+
+
 @needs_geometry
 def test_tx_to_rx_projection_splits_at_both_legs_edges_preserves_identity_and_union_of_locks():
     raw = _board(lines=(
@@ -572,6 +601,78 @@ def test_pad_multiple_distinct_contacts_are_diagnostic_with_real_ids():
     result = pair_routes(replace(raw, pads=(pad, *raw.pads[1:]), lines=(*raw.lines, spur)))
     assert _diagnoses(result, "AMBIGUOUS_PAD_CONTACT", pad.id, "p-line", spur.id)
     assert not result.full_geometry_supported
+
+
+@needs_geometry
+def test_concave_pad_touching_the_same_trace_twice_blocks_the_pad_bypass():
+    raw = _board()
+    # The pad remains connected along y=0.2..0.3, outside the track copper
+    # at y=-0.1..0.1, leaving two separate contacts around x=0 and x=4.
+    copper = Polygon(((-0.2, -0.2), (0.2, -0.2), (0.2, 0.2), (3.8, 0.2),
+                      (3.8, -0.2), (4.2, -0.2), (4.2, 0.3), (-0.2, 0.3)))
+    pad = replace(raw.pads[0], copper=(copper,))
+    result = pair_routes(replace(raw, pads=(pad, *raw.pads[1:])))
+    assert _diagnoses(result, "AMBIGUOUS_PAD_CONTACT", pad.id, "p-line")
+    assert _diagnoses(result, "LOOP", pad.id, "p-line")
+    assert result.p.path_lengths is None
+    assert not result.full_geometry_supported
+
+
+@pytest.mark.parametrize(("hole_center_y", "hole_height", "separated"), [(0, 0.4, True), (0.07, 0.10, False)])
+@needs_geometry
+def test_pad_hole_only_splits_contacts_when_it_separates_the_actual_copper(hole_center_y, hole_height, separated):
+    raw = _board()
+    outline = _rect(2, 0, w=4.4, h=0.8)
+    hole = _rect(2, hole_center_y, w=3.4, h=hole_height)
+    pad = replace(raw.pads[0], copper=(replace(outline, holes=(hole.outline,)),))
+    result = pair_routes(replace(raw, pads=(pad, *raw.pads[1:])))
+    assert _diagnoses(result, "AMBIGUOUS_PAD_CONTACT", pad.id, "p-line") is separated
+    assert result.full_geometry_supported is not separated
+
+
+@needs_geometry
+def test_two_disconnected_pad_contacts_can_share_their_longitudinal_projection():
+    raw = _board()
+    # Both fingers touch the round TX end, but the bridge connecting the
+    # fingers lies entirely outside the trace capsule.
+    copper = Polygon(((-0.4, -0.22), (0.24, -0.22), (0.24, -0.075), (-0.22, -0.075),
+                      (-0.22, 0.075), (0.24, 0.075), (0.24, 0.22), (-0.4, 0.22)))
+    pad = replace(raw.pads[0], copper=(copper,))
+    result = pair_routes(replace(raw, pads=(pad, *raw.pads[1:])))
+    assert _diagnoses(result, "AMBIGUOUS_PAD_CONTACT", pad.id, "p-line")
+    assert not result.full_geometry_supported
+
+
+@needs_geometry
+def test_one_continuous_pad_contact_spanning_both_ends_is_not_two_contacts():
+    raw = _board()
+    pad = replace(raw.pads[0], copper=(_rect(5, 0, w=10.4, h=0.25),))
+    result = pair_routes(replace(raw, pads=(pad, *raw.pads[1:])))
+    assert _diagnoses(result, "PAD_SPANS_TRACE", pad.id, "p-line")
+    assert not _diagnoses(result, "AMBIGUOUS_PAD_CONTACT", pad.id, "p-line")
+    assert not result.full_geometry_supported
+
+
+@pytest.mark.parametrize(("center", "connected"), [((-0.077, 0.06), True), ((-0.092, 0.092), False)])
+@needs_geometry
+def test_contact_at_track_tip_uses_round_copper_not_a_square_bound(center, connected):
+    raw = _board()
+    pad = replace(raw.pads[0], copper=(_rect(*center, w=0.006, h=0.006),))
+    result = pair_routes(replace(raw, pads=(pad, *raw.pads[1:])))
+    assert result.full_geometry_supported is connected
+    assert _diagnoses(result, "PAD_NOT_CONNECTED", pad.id) is not connected
+
+
+@needs_geometry
+def test_pad_on_arc_chord_does_not_touch_the_actual_swept_arc():
+    arc = RawArc("quarter", "P", "top", (2, 0), (0, 2), (0, 0), False, 0.2, False)
+    raw = _board(p=(((1, 1), "top"), ((0, 2), "top")),
+                 lines=(_line("n", "N", (0, 0.5), (10, 0.5)),), arcs=(arc,))
+    result = pair_routes(raw)
+    assert _diagnoses(result, "ARC", arc.id)
+    assert _diagnoses(result, "PAD_NOT_CONNECTED", "tx-P")
+    assert result.p.path_lengths is None
+    assert result.p.inventory.arc_length_m == pytest.approx(math.pi * 1e-3)
 
 
 @needs_geometry

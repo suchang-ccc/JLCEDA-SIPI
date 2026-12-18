@@ -241,21 +241,72 @@ def _joins(a, b, shp):
             yield t, u
 
 
-def _pad_fractions(curve, copper, shp):
+@dataclass(frozen=True, slots=True)
+class _StraightContact:
+    fraction: float
+    spans_ends: bool
+
+
+def _straight_pad_contacts(curve, triangles, shp):
+    """Connected components of the pad's intersection with the true trace capsule."""
+    from shapely.ops import nearest_points
+
+    line = shp.LineString((curve.start, curve.end))
+    radius = curve.width / 2
+    # Each triangle's intersection with a straight round-capped trace is
+    # convex. It is nonempty iff the centerline comes within one radius.
+    # Merge two such sets only if their shared edge or vertex also contacts
+    # the capsule. This keeps copper holes and needs no approximation of caps.
+    hits = [(triangle, d) for triangle in triangles if (d := triangle.distance(line)) <= radius]
+    shared = defaultdict(list)
+    for i, (triangle, _) in enumerate(hits):
+        ring = tuple(triangle.exterior.coords)
+        for a, b in pairwise(ring):
+            shared[(a,)].append(i)
+            shared[tuple(sorted((a, b)))].append(i)
+    adjacent = [set() for _ in hits]
+    for facet, owners in shared.items():
+        if len(owners) < 2:
+            continue
+        boundary = shp.Point(facet[0]) if len(facet) == 1 else shp.LineString(facet)
+        if boundary.distance(line) <= radius:
+            first, *rest = owners
+            adjacent[first].update(rest)
+            for other in rest:
+                adjacent[other].add(first)
+
+    endpoints = tuple(shp.Point(xy) for xy in (curve.start, curve.end))
+    seen = set()
+    for i in range(len(hits)):
+        if i in seen:
+            continue
+        connected = [i]
+        seen.add(i)
+        for node in connected:
+            for other in sorted(adjacent[node] - seen):
+                connected.append(other)
+                seen.add(other)
+        ends = [j for j, point in enumerate(endpoints)
+                if any(hits[k][0].distance(point) <= radius for k in connected)]
+        if ends:
+            # One continuous contact gets a single representative, even if
+            # it surrounds both original ends of this primitive.
+            t = min(ends, key=curve.point)
+        else:
+            nearest = min(connected, key=lambda k: (hits[k][1], k))
+            point, _ = nearest_points(line, hits[nearest][0])
+            t = curve.nearest((point.x, point.y))
+        yield _StraightContact(float(t), len(ends) == 2)
+
+
+def _arc_pad_fractions(curve, copper, shp):
     width = curve.width / 2
     endpoints = tuple(t for t in (0.0, 1.0) if copper.distance(shp.Point(curve.point(t))) <= width)
     if endpoints:
         return endpoints
-    if curve.center is None:
-        from shapely.ops import nearest_points
-
-        line = shp.LineString((curve.start, curve.end))
-        if copper.distance(line) > width:
-            return ()
-        point, _ = nearest_points(line, copper)
-        return (curve.nearest((point.x, point.y)),)
     # The minimum to a polygon boundary is at an edge crossing, a vertex, or a
-    # circle extremum along an edge normal. Evaluate on the true swept circle.
+    # circle extremum along an edge normal. This locates a landing on the
+    # actual swept arc; ARC already prevents modeling the transition.
     candidates = set()
     for ring in (copper.exterior, *copper.interiors):
         for a, b in pairwise(ring.coords):
@@ -530,7 +581,10 @@ def _connect_pad(graph, shp, indices, axes, pad, path, issues):
         copper = shp.union_all(polygons)
         if copper.geom_type != "Polygon":
             raise ValueError("Separate copper islands do not prove one pad contact")
-    except (ValueError, OverflowError, shp.errors.GEOSException) as exc:
+        triangles = tuple(shp.constrained_delaunay_triangles(copper).geoms)
+        if not triangles:
+            raise ValueError("Pad copper could not be decomposed into contact regions")
+    except (ValueError, OverflowError, shp.errors.ShapelyError) as exc:
         issues.append(_issue("INVALID_PAD_COPPER", path + "/copper", str(exc), pad.id))
         return None
     # The representative point is only a bookkeeping position for the pad
@@ -543,7 +597,18 @@ def _connect_pad(graph, shp, indices, axes, pad, path, issues):
         items, tree = group
         for i in sorted(items[k] for k in tree.query(shp.box(*copper.bounds))):
             curve = graph.curves[i]
-            for fraction in _pad_fractions(curve, copper, shp):
+            if curve.center is None:
+                contacts = tuple(_straight_pad_contacts(curve, triangles, shp))
+                if len(contacts) > 1:
+                    issues.append(_issue("AMBIGUOUS_PAD_CONTACT", path + "/copper",
+                                         "Separate copper contacts to the same trace", pad.id, curve.id))
+                if any(contact.spans_ends for contact in contacts):
+                    issues.append(_issue("PAD_SPANS_TRACE", path + "/copper",
+                                         "One pad contact spans both ends of the trace", pad.id, curve.id))
+                fractions = (contact.fraction for contact in contacts)
+            else:
+                fractions = _arc_pad_fractions(curve, copper, shp)
+            for fraction in fractions:
                 hits.append(curve.id)
                 _attachment(graph, hub, i, fraction, "pad", pad.id, path, (p.x, p.y), False)
     if not hits:

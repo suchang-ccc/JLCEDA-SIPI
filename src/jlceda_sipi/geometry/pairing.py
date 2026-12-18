@@ -75,13 +75,25 @@ class _Line:
         return Trace((self.piece.primitive_id,), point(lo), point(hi))
 
 
-def _lines(leg):
+def _lines(leg, originals, axes):
     for i, piece in enumerate(leg.pieces):
         if piece.kind == "line":
-            dx, dy = _sub(piece.end_m, piece.start_m)
-            length = math.hypot(dx, dy)
+            chord = _sub(piece.end_m, piece.start_m)
+            length = math.hypot(*chord)
             if length > 0:
-                yield _Line(i, piece, (dx / length, dy / length), length,
+                source = originals[piece.primitive_id]
+                dx, dy = (Fraction(str(end)) - Fraction(str(start))
+                          for start, end in zip(source.start, source.end, strict=True))
+                # Subtract in captured coordinates before converting to a
+                # unit vector; subtraction of global SI floats can corrupt
+                # the angle of a short line far from the board origin.
+                size = max(abs(dx), abs(dy))
+                direction = (axes.x_sign * float(dx / size), axes.y_sign * float(dy / size))
+                norm = math.hypot(*direction)
+                axis = (direction[0] / norm, direction[1] / norm)
+                if _dot(axis, chord) < 0:
+                    axis = _mul(axis, -1)
+                yield _Line(i, piece, axis, length,
                             _precision(piece.start_m, piece.end_m))
 
 
@@ -261,7 +273,11 @@ def pair_routes(raw: RawBoard) -> _Pairing:
     """
     topology = reconstruct(raw)
     issues = list(topology.diagnostics.items)
-    p_lines, n_lines = tuple(_lines(topology.p)), tuple(_lines(topology.n))
+    p_lines, n_lines = (), ()
+    if topology.p.pieces or topology.n.pieces:
+        originals = {line.id: line for line in raw.lines}
+        axes = board_coordinates(raw)
+        p_lines, n_lines = tuple(_lines(topology.p, originals, axes)), tuple(_lines(topology.n, originals, axes))
     overlaps = []
     mismatches = defaultdict(lambda: defaultdict(set))
     for p in p_lines:
@@ -288,9 +304,8 @@ def pair_routes(raw: RawBoard) -> _Pairing:
 
     records = []
     if ordered:
-        originals = {line.id: line for line in raw.lines}
         # Both calibrated unit factors (mm and mil) are terminating decimals.
-        scale = Fraction(str(board_coordinates(raw).scale))
+        scale = Fraction(str(axes.scale))
         for overlap in ordered:
             section = _section(overlap, f"s{len(records) + 1}", issues, originals, scale)
             if section is not None:
