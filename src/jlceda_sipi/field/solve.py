@@ -1,4 +1,4 @@
-"""Validate public v1 inputs and evaluate the initial cross-section grid."""
+"""Validate public v1 inputs and solve a cross-section."""
 
 from hashlib import sha256
 import json
@@ -10,6 +10,8 @@ from ..contracts import (
     SectionResult, SectionStatus, SectionValues, Stage, to_document, validate_business,
 )
 from .assembly import AssemblyError
+from .cache import SectionCache
+from .convergence import _grid_bounds, _solve_converged, _validate_tolerances
 from .electrostatic import ElectrostaticError, solve_electrostatic
 from .geometry import Geometry, GeometryError, make_geometry
 from .mesh import Grid, MeshBudgetError, MeshError, build_mesh
@@ -17,6 +19,7 @@ from .modes import ModeError, extract_modes
 
 
 _SOLVER_VERSION = "fv2d-n03-v1"
+_CONVERGENCE_VERSION = "fv2d-n04-v1"
 
 
 def _section_key(document: dict) -> str:
@@ -34,7 +37,7 @@ def _section_geometry(section: Section) -> Geometry:
     )
 
 
-def _assumptions(section: Section, grid: Grid | None) -> tuple[str, ...]:
+def _model_assumptions(section: Section) -> tuple[str, ...]:
     common = (
         "2-D quasi-static, lossless, nonmagnetic and nondispersive; equal rectangular P/N perfect conductors.",
         "External inductance only; the vacuum pass uses the same conductors, grid and boundaries.",
@@ -45,12 +48,12 @@ def _assumptions(section: Section, grid: Grid | None) -> tuple[str, ...]:
     else:
         medium = (f"Substrate, copper gap and equivalent coating use εr={section.er:g}; "
                   f"coating thickness {section.coat_m:g} m. Air above, with an open zero-flux top.")
-    boundary = () if grid is None else (
-        f"Grid bounds: x=[{grid.x_edges_m[0]:.9g}, {grid.x_edges_m[-1]:.9g}] m, "
-        f"y=[{grid.y_edges_m[0]:.9g}, {grid.y_edges_m[-1]:.9g}] m; "
-        f"open clearance {grid.far_clearance_m:.9g} m.",
-    )
-    return (*common, medium, *boundary,
+    return (*common, medium)
+
+
+def _assumptions(section: Section, grid: Grid | None) -> tuple[str, ...]:
+    boundary = () if grid is None else (_grid_bounds(grid),)
+    return (*_model_assumptions(section), *boundary,
             "Prototype: no refinement, expanded-boundary check, or time/memory budget enforcement.")
 
 
@@ -85,23 +88,51 @@ def _solve_level(
     return history, values
 
 
-def solve(section: Section, mesh: MeshPolicy) -> SectionResult:
-    """Solve one base grid, without publishing convergence-qualified values.
+def solve(
+    section: Section,
+    mesh: MeshPolicy,
+    *,
+    refine: bool = False,
+    cache: SectionCache | None = None,
+) -> SectionResult:
+    """Solve a v1 ``Section``; invalid inputs raise ``ContractError``.
 
-    Invalid v1 input raises ``ContractError``; a valid input with an unusable
-    field solution returns ``FAILED`` (or ``NOT_CONVERGED`` on a DOF budget
-    limit). A successful single level remains ``NOT_CONVERGED`` and records
-    impedance in Ω and odd-mode delay in s/m. N04 owns refinement, open
-    boundary verification, time/memory controls, and caching.
+    The original two-argument call solves one base grid and never publishes
+    final values. Use ``refine=True`` for production: the result exposes
+    ``values`` only after spatial/boundary checks and resource budgets pass.
+    Pass a caller-owned ``SectionCache`` only in this mode to reuse qualified
+    results. Both modes record impedance in Ω and odd-mode delay in s/m.
     """
     if type(section) is not Section or type(mesh) is not MeshPolicy:
         raise TypeError("solve expects a v1 Section and MeshPolicy")
+    if type(refine) is not bool:
+        raise TypeError("refine must be a bool")
+    if cache is not None:
+        if not isinstance(cache, SectionCache):
+            raise TypeError("cache must be a SectionCache")
+        if not refine:
+            raise ValueError("cache requires refine=True")
     document = to_document(section)
     to_document(mesh)
     for record in (section, mesh):
         diagnostics = validate_business(record)
         if diagnostics.blocking:
             raise ContractError(diagnostics)
+    if refine:
+        _validate_tolerances(mesh)
+        key = _section_key(document)
+        if cache is not None:
+            hit = cache._get(key, mesh, _CONVERGENCE_VERSION)
+            if hit is not None:
+                return hit
+        result = _solve_converged(
+            section, mesh, section_key=key, solver_version=_CONVERGENCE_VERSION,
+            assumptions=_model_assumptions(section), make_geometry=_section_geometry,
+            build_mesh=build_mesh, solve_level=_solve_level,
+        )
+        if cache is not None:
+            cache._store(result)
+        return result
 
     status = SectionStatus.NOT_CONVERGED
     levels = ()
