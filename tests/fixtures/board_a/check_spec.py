@@ -71,10 +71,13 @@ def check_spec(rows):
         check_min, check_max = (dimension(f"CHECK_{axis}_{end}") for end in ("MIN", "MAX"))
         fill_min, fill_max = (dimension(f"FILL_{axis}_{end}") for end in ("MIN", "MAX"))
         coordinates = [dimension(f"{leg}_{port}_{axis}") for leg in "PN" for port in ("TX", "RX")]
-        pad_extent = dimension(f"PAD_{axis}") / 2
-        require(0 <= fill_min <= check_min <= min(coordinates) - pad_extent
-                and max(coordinates) + pad_extent <= check_max <= fill_max <= dimension("BOARD_" + axis),
-                f"FILL_{axis}", "designed fill and check band must contain the route and pads")
+        envelope = dimension(f"PAD_{axis}")
+        if axis == "Y":
+            envelope = max(envelope, trace)
+        extent = envelope / 2
+        require(0 <= fill_min <= check_min <= min(coordinates) - extent
+                and max(coordinates) + extent <= check_max <= fill_max <= dimension("BOARD_" + axis),
+                f"FILL_{axis}", "designed fill and check band must contain the trace copper and pads")
     for layer in ("L1_COPPER", "LOWER_DIELECTRIC", "L2_COPPER"):
         require(dimension(layer) > 0, layer, "positive layer thickness required")
     require(dimension("COAT") >= 0, "COAT", "coat thickness cannot be negative")
@@ -103,7 +106,13 @@ def main():
     reject_mutation(rows, "FILL_X_MIN", "design_nominal", "4.5", "FILL_X")
     reject_mutation(rows, "N_TX_PAD", "design_nominal", "J1.1", "pads")
     reject_mutation(rows, "P_WIDTH", "editor_observed", "0.127", "P_WIDTH.editor_observed")
-    print("PASS: B01 design dimensions and blank observation template; four negative checks. No EDA acceptance.")
+    # With narrower pads, the check band must still contain the wider trace.
+    narrow_pads = [dict(row, design_nominal="0.050") if row["id"] == "PAD_Y" else row
+                   for row in rows]
+    check_spec(narrow_pads)
+    reject_mutation(narrow_pads, "CHECK_Y_MAX", "design_nominal", "5.170", "FILL_Y")
+    reject_mutation(narrow_pads, "CHECK_Y_MIN", "design_nominal", "4.830", "FILL_Y")
+    print("PASS: B01 design dimensions and blank observation template; six negative checks. No EDA acceptance.")
 
 
 if __name__ == "__main__":
