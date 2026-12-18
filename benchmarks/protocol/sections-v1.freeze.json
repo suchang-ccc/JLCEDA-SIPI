@@ -1,0 +1,16 @@
+{
+  "format_version": 1,
+  "matrix": "benchmarks/sections-v1.csv",
+  "sha256": "a8ddb710206ba6fc0b945d8ee4a491b7f3697c06c849c12c8799db7feecc7968",
+  "basis_commit": "b7f6e72e18305599dbcd3d940baac16368bf0bec",
+  "groups": {
+    "microstrip": {
+      "dev": ["M01", "M02", "M03", "M04"],
+      "holdout": ["M05", "M06"]
+    },
+    "stripline": {
+      "dev": ["S01", "S02", "S03", "S04"],
+      "holdout": ["S05", "S06"]
+    }
+  }
+}
