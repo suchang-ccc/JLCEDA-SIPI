@@ -3,6 +3,7 @@
 import csv
 from dataclasses import dataclass, replace
 import hashlib
+from io import StringIO
 import json
 import math
 from ntpath import isreserved
@@ -10,7 +11,9 @@ import os
 from pathlib import Path
 from typing import Iterable
 
-from jlceda_sipi.contracts import Artifact, Run, RunRef, RunStatus, dumps, loads, to_document
+from jlceda_sipi.contracts import (
+    Artifact, ContractError, Run, RunRef, RunStatus, dumps, loads, to_document,
+)
 
 from ._keys import file_sha256
 
@@ -24,7 +27,7 @@ class StorageError(ValueError):
 
 def _path(root: Path, name: str) -> Path:
     parts = name.split("/")
-    if "\\" in name or any(p in ("", ".", "..") or isreserved(p) for p in parts):
+    if "\\" in name or any(not p.strip() or p in (".", "..") or isreserved(p) for p in parts):
         raise StorageError(f"Invalid run-relative path: {name!r}")
     path = root
     for part in parts:
@@ -36,13 +39,21 @@ def _path(root: Path, name: str) -> Path:
     return path
 
 
+def _file(root: Path, name: str) -> Path:
+    path = _path(root, name)
+    if not path.is_file() or path.stat().st_nlink != 1:
+        raise StorageError(f"Missing, linked or irregular file: {name}")
+    return path
+
+
 def _verify(root: Path, artifacts: tuple[Artifact, ...], *, published: bool) -> None:
     expected = {"run.json"}
     if published:
         expected.add("manifest.json")
     for item in artifacts:
-        path = _path(root, item.path)
-        if not path.is_file() or file_sha256(path) != item.sha256:
+        if item.path.casefold() in _RESERVED and item.path != "diagnostics.json":
+            raise StorageError(f"Reserved evidence path: {item.path}")
+        if file_sha256(_file(root, item.path)) != item.sha256:
             raise StorageError(f"Missing or changed evidence: {item.path}")
         expected.add(item.path)
 
@@ -94,7 +105,7 @@ class LoadedRun:
     def read_bytes(self, name: str) -> bytes:
         for artifact in self.run.artifacts:
             if artifact.path == name:
-                data = _path(self.directory, name).read_bytes()
+                data = _file(self.directory, name).read_bytes()
                 if hashlib.sha256(data).hexdigest() != artifact.sha256:
                     raise StorageError(f"Changed evidence: {name}")
                 return data
@@ -111,8 +122,8 @@ def load_run(
     """
     root = Path(directory).resolve()
     try:
-        manifest = _path(root, "manifest.json").read_bytes()
-        data = _path(root, "run.json").read_bytes()
+        manifest = _file(root, "manifest.json").read_bytes()
+        data = _file(root, "run.json").read_bytes()
         run = loads(Run, data)
         # v1 manifests have a deterministic encoding. Rebuild from the validated
         # Run instead of trusting a second, potentially divergent list of paths.
@@ -122,6 +133,8 @@ def load_run(
         result = LoadedRun(root, run, hashlib.sha256(manifest).hexdigest())
         if result.read_bytes("diagnostics.json") != dumps(run.diagnostics).encode():
             raise StorageError("Inconsistent diagnostics")
+    except ContractError as exc:
+        raise StorageError("Invalid run.json") from exc
     except OSError as exc:
         raise StorageError("Missing or unreadable run evidence") from exc
     if not allow_incomplete and run.status != RunStatus.COMPLETE:
@@ -135,7 +148,10 @@ class RunWriter:
     """Reserve a fresh directory. Pass source project roots to guard against overlap."""
 
     def __init__(self, directory: str | Path, *, source_roots: Iterable[str | Path] = ()):
-        self.directory = Path(directory).resolve()
+        target = Path(directory)
+        if target.is_symlink() or target.is_junction():
+            raise StorageError("Output directory is a link")
+        self.directory = target.resolve()
         if any(self.directory.is_relative_to(Path(p).resolve()) for p in source_roots):
             raise StorageError("Output directory inside source project")
         self.directory.mkdir(parents=True, exist_ok=False)
@@ -146,7 +162,10 @@ class RunWriter:
         """Store literal bytes, reserving inputs/ for original input copies."""
         if self._closed:
             raise StorageError("Run already finalized")
-        if name.split("/")[0].casefold() in _RESERVED or name.casefold() in self._files:
+        first = name.split("/")[0].casefold()
+        if first == "inputs" and not name.startswith("inputs/"):
+            raise StorageError("Use inputs/ for input evidence")
+        if first in _RESERVED or name.casefold() in self._files:
             raise StorageError(f"Reserved or duplicate path: {name}")
         path = _path(self.directory, name)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -167,10 +186,9 @@ class RunWriter:
 
     def write_csv(self, name: str, header: Iterable[str], rows: Iterable[Iterable]) -> Artifact:
         """Use unit-bearing headers; None is an empty cell, never zero or a NaN."""
-        from io import StringIO
-
         columns = tuple(header)
-        if not columns or not all(columns) or len(set(columns)) != len(columns):
+        if (not columns or not all(isinstance(c, str) and c.strip() for c in columns)
+                or len(set(columns)) != len(columns)):
             raise StorageError("Expected nonempty unique CSV columns")
         buffer = StringIO(newline="")
         writer = csv.writer(buffer, lineterminator="\n")
@@ -202,6 +220,8 @@ class RunWriter:
             with _path(self.directory, name).open("xb") as stream:
                 stream.write(content)
         _verify(self.directory, files, published=False)
+        if _file(self.directory, "run.json").read_bytes() != data:
+            raise StorageError("Changed run.json before publication")
         manifest = _manifest(record, data)
         staging = _path(self.directory, ".manifest.tmp")
         with staging.open("xb") as stream:

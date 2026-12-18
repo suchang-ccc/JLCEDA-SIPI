@@ -152,3 +152,90 @@ def test_distinct_key_domains_and_explicit_nulls():
     for invalid in ({}, {"x": float("nan")}, {1: "ambiguous"}):
         with pytest.raises(ValueError):
             comparison_key(invalid)
+
+
+def test_changed_or_missing_input_blocks_reuse(tmp_path):
+    folder = tmp_path / "run"
+    writer = RunWriter(folder)
+    item = writer.copy_input("setup.json", SAMPLES / "setup.v1.json")
+    writer.write_bytes("output", b"result")
+    writer.finish(_run())
+    path = folder / item.path
+    path.write_bytes(path.read_bytes() + b"\n")  # same JSON, different input hash
+    with pytest.raises(StorageError, match="setup.json"):
+        load_run(folder)
+    path.unlink()
+    with pytest.raises(StorageError, match="setup.json"):
+        load_run(folder)
+
+
+@pytest.mark.parametrize("filename", ["old.html", "result.csv", "manifest.json"])
+def test_changes_before_publication(tmp_path, filename):
+    folder = tmp_path / "run"
+    writer = RunWriter(folder)
+    writer.write_csv("result.csv", ["time_s"], [(0,)])
+    (folder / filename).write_bytes(b"changed")
+    with pytest.raises(StorageError):
+        writer.finish(_run())
+    assert (folder / filename).read_bytes() == b"changed"
+    with pytest.raises(StorageError):
+        load_run(folder)
+
+
+def test_hardlinked_source_not_accepted_even_with_identical_content(tmp_path):
+    folder = tmp_path / "run"
+    saved = _publish(folder)
+    external = tmp_path / "source.json"
+    path = folder / "response.json"
+    path.rename(external)
+    path.hardlink_to(external)
+    with pytest.raises(StorageError, match="linked"):
+        load_run(folder)
+    with pytest.raises(StorageError, match="linked"):
+        saved.read_bytes("response.json")
+
+
+def test_directory_link_rejected(tmp_path):
+    source = tmp_path / "project"
+    source.mkdir()
+    writer = RunWriter(tmp_path / "run")
+    link = writer.directory / "redirect"
+    try:
+        link.symlink_to(source, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Directory junctions do not require the Windows symlink privilege.
+        import _winapi
+        _winapi.CreateJunction(str(source), str(link))
+    with pytest.raises(StorageError, match="Linked"):
+        writer.write_bytes("redirect/report.html", b"result")
+    with pytest.raises(StorageError, match="source project"):
+        RunWriter(link / "out", source_roots=[source])
+    assert not list(source.iterdir())
+
+
+def test_invalid_or_incomplete_output(tmp_path):
+    writer = RunWriter(tmp_path / "run")
+    for columns, rows in [
+        (["a", "a"], []), (["  "], []), (["a"], [(0, 1)]), (["a"], [(float("inf"),)]),
+    ]:
+        with pytest.raises(StorageError):
+            writer.write_csv("invalid.csv", columns, rows)
+    with pytest.raises(ValueError):
+        writer.write_json("invalid.json", {"x": float("nan")})
+    writer.copy_input("setup.json", SAMPLES / "setup.v1.json")
+    with pytest.raises(StorageError, match="require output"):
+        writer.finish(_run())
+    assert not (writer.directory / "manifest.json").exists()
+
+
+def test_valid_different_parent_with_same_id_fails_pin(tmp_path):
+    original = _publish(tmp_path / "base")
+    other = RunWriter(tmp_path / "other")
+    other.write_json("response.json", {"return_loss_db": 0})
+    different = other.finish(_run())
+    assert original.run.id == different.run.id
+    assert original.run.comparison_key == different.run.comparison_key
+    with pytest.raises(StorageError, match="Wrong parent"):
+        load_run(different.directory, expected=original.ref)
