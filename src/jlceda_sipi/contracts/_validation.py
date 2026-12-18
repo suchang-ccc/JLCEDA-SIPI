@@ -200,33 +200,67 @@ def _mesh(value, c, path):
         c.add((*path, "max_expansion_ratio"), "MESH_RATIO", "Neighbor expansion ratio must be in [1, 1.25]")
 
 
-def _check_refinement(levels, mesh, c, path):
-    base = {row.level: (i, row) for i, row in enumerate(levels) if row.boundary == "base"}
+_REFINEMENT_METRICS = ("zdiff_ohm", "delay_s_per_m")
+
+
+def _index_mesh_levels(levels, c, path):
+    indexed = {}
+    for i, row in enumerate(levels):
+        indexed.setdefault((row.boundary, row.level), []).append((i, row))
+    for (boundary, level), entries in indexed.items():
+        if len(entries) > 1:
+            for i, _ in entries:
+                c.add((*path, i, "level"), "DUPLICATE_MESH_LEVEL",
+                      f"Mesh level {level} occurs more than once for boundary {boundary}")
+    return indexed
+
+
+def _check_refinement(indexed, mesh, c, path):
+    # Level numbers establish refinement order. List positions locate errors.
+    base = [entries for (boundary, _), entries in sorted(indexed.items()) if boundary == "base"]
     if len(base) < 2:
         c.add(path, "MISSING_REFINEMENT", "A converged result needs at least two base levels")
-    final = [base[level] for level in sorted(base)[-2:]]
+    if any(len(entries) > 1 for entries in base):
+        return None  # Never pick a winner among ambiguous base records.
+    final = [entries[0] for entries in base[-2:]]
     for i, row in final:
-        for name in ("residual", "zdiff_ohm", "delay_s_per_m"):
+        for name in ("residual", *_REFINEMENT_METRICS):
             if getattr(row, name) is None:
                 c.add((*path, i, name), "MISSING_FIELD", "Record the convergence evidence for this level")
         if row.residual is not None and row.residual > mesh.residual_tolerance:
             c.add((*path, i, "residual"), "RESIDUAL_OUT_OF_POLICY", "Residual exceeds the declared mesh tolerance")
-    if len(final) == 2:
-        (_, coarse), (fine_index, fine) = final
-        for name in ("zdiff_ohm", "delay_s_per_m"):
-            older, newer = getattr(coarse, name), getattr(fine, name)
-            if older is not None and newer is not None and abs(newer - older) / newer > mesh.refinement_rtol:
-                c.add((*path, fine_index, name), "REFINEMENT_OUT_OF_POLICY",
-                      "Last two mesh levels differ more than the declared relative tolerance")
+    if len(final) != 2:
+        return None
+    (_, coarse), (fine_index, fine) = final
+    if fine.min_step_m >= coarse.min_step_m:
+        c.add((*path, fine_index, "min_step_m"), "MESH_NOT_REFINED",
+              "Finest base level must have a smaller minimum cell step")
+    if fine.dof <= coarse.dof:
+        c.add((*path, fine_index, "dof"), "MESH_NOT_REFINED",
+              "Finest base level must have more degrees of freedom")
+    for name in _REFINEMENT_METRICS:
+        older, newer = getattr(coarse, name), getattr(fine, name)
+        if older is not None and newer is not None and abs(newer - older) / newer > mesh.refinement_rtol:
+            c.add((*path, fine_index, name), "REFINEMENT_OUT_OF_POLICY",
+                  "Last two mesh levels differ more than the declared relative tolerance")
+    return fine
 
 
 def _section_result(value, c, path):
     _section(value.section, c, (*path, "section"))
     _mesh(value.mesh, c, (*path, "mesh"))
+    levels_path = (*path, "levels")
+    indexed = _index_mesh_levels(value.levels, c, levels_path)
     if value.status == SectionStatus.CONVERGED:
+        fine = _check_refinement(indexed, value.mesh, c, levels_path)
         if value.values is None:
             c.add((*path, "values"), "MISSING_FIELD", "A converged result needs final values")
-        _check_refinement(value.levels, value.mesh, c, (*path, "levels"))
+        elif fine is not None:
+            for name in _REFINEMENT_METRICS:
+                recorded = getattr(fine, name)
+                if recorded is not None and getattr(value.values, name) != recorded:
+                    c.add((*path, "values", name), "FINAL_VALUE_MISMATCH",
+                          f"Must equal the recorded {name} of finest base level {fine.level}")
         if value.diagnostics.blocking:
             c.add((*path, "status"), "BLOCKED_SUCCESS", "Blocking diagnostics forbid CONVERGED")
         c.nonempty((*path, "assumptions"), value.assumptions)

@@ -336,6 +336,61 @@ def test_converged_result_shape_does_not_run_a_solver(converged_document):
     assert loads(SectionResult, dumps(record)) == record
 
 
+@pytest.mark.parametrize(("name", "changed"), [("zdiff_ohm", 200), ("delay_s_per_m", 4e-9)])
+def test_converged_final_values_cannot_disagree_with_finest_base(converged_document, name, changed):
+    converged_document["values"][name] = changed
+    assert not validate_structure(SectionResult, converged_document).blocking
+    with pytest.raises(ContractError) as caught:
+        from_document(SectionResult, converged_document)
+    claim(caught.value.diagnostics, Stage.BUSINESS, f"/values/{name}", "FINAL_VALUE_MISMATCH")
+
+
+def test_finest_base_is_selected_by_level_not_wire_order_or_expanded_boundary(converged_document):
+    coarse, fine = converged_document["levels"]
+    same_level_expanded = dict(fine, boundary="expanded", zdiff_ohm=100.2, delay_s_per_m=6.01e-9)
+    higher_expanded = dict(same_level_expanded, level=2)
+    converged_document["levels"] = [fine, same_level_expanded, higher_expanded, coarse]
+    record = from_document(SectionResult, converged_document)
+    assert record.values.zdiff_ohm == fine["zdiff_ohm"]
+    assert record.values.delay_s_per_m == fine["delay_s_per_m"]
+    assert [row.level for row in record.levels] == [1, 1, 2, 0]
+
+
+@pytest.mark.parametrize("boundary", ["base", "expanded"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_mesh_level_cannot_hide_failed_evidence(converged_document, boundary, reverse):
+    levels = converged_document["levels"]
+    good = dict(levels[1], boundary=boundary)
+    levels.insert(1, dict(good, zdiff_ohm=220))
+    if boundary == "expanded":
+        levels.append(good)
+    if reverse:
+        levels.reverse()
+
+    assert not validate_structure(SectionResult, converged_document).blocking
+    with pytest.raises(ContractError) as caught:
+        from_document(SectionResult, converged_document)
+    paths = {f"/levels/{i}/level" for i, row in enumerate(levels)
+             if (row["boundary"], row["level"]) == (boundary, 1)}
+    assert len(paths) == 2
+    for path in paths:
+        claim(caught.value.diagnostics, Stage.BUSINESS, path, "DUPLICATE_MESH_LEVEL")
+
+
+@pytest.mark.parametrize("field", ["min_step_m", "dof"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_resolution_is_not_mesh_refinement(converged_document, field, reverse):
+    coarse, fine = converged_document["levels"]
+    fine[field] = coarse[field]
+    if reverse:
+        converged_document["levels"].reverse()
+
+    with pytest.raises(ContractError) as caught:
+        from_document(SectionResult, converged_document)
+    index = 0 if reverse else 1
+    claim(caught.value.diagnostics, Stage.BUSINESS, f"/levels/{index}/{field}", "MESH_NOT_REFINED")
+
+
 @pytest.mark.parametrize(
     ("name", "value", "code"),
     [

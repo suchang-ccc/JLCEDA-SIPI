@@ -40,11 +40,13 @@ else:
 | 对象 | 下游使用约定 |
 |---|---|
 | `Selection`、`RawBoard`、`Snapshot` | D01 接显式会话和 `Selection`；D03/D04 保留原始单位、身份、方向和覆盖问题，再生成适用的 `Snapshot` 或 `Diagnostics`。 |
-| `Section`、`MeshPolicy`、`SectionResult` | N03/N04 的 `c_f_per_m`、`c0_f_per_m`、`l_h_per_m` 是 `[2][2]` 实阵，行和列均 P、N。`CONVERGED` 才有最终 `values`；最后两级基准网格须记录残差、`zdiff_ohm` 和奇模 `delay_s_per_m`，记录须符合声明的 `MeshPolicy`。`NOT_CONVERGED`/`FAILED` 将可用的中间值留在 `levels`，并给阻断原因。此处只核对记录一致性，矩阵物理性质、远边界和正式验收仍需另行验证。 |
+| `Section`、`MeshPolicy`、`SectionResult` | N03/N04 的 `c_f_per_m`、`c0_f_per_m`、`l_h_per_m` 是 `[2][2]` 实阵，行和列均 P、N。`CONVERGED` 才有最终 `values`，其阻抗和时延取自最细基准网格。`NOT_CONVERGED`/`FAILED` 将可用的中间值留在 `levels`，并给阻断原因。此处只核对记录一致性，矩阵物理性质、远边界和正式验收仍需另行验证。 |
 | `Setup`、`Response` | C01–C03 使用显式差分参考/源/负载阻抗；`open_peak_v` 指开路差分电压峰值，`edge_s` 为线性全幅边沿。PRBS7 的 `seed` 是 1–127：MSB 先发，递推沿用 TDD。`lossless-mismatch` 是唯一 v1 损耗模型；`model.version` 标识实现版本。 |
 | `Limits`、`Decision` | O01/O02 使用 `segment_ids` 指定一个连续可改区间，段连续性由快照上下文检查。尺寸集合允许含被工艺界限淘汰的候选。`KEEP` / `CHANGE` / `INFEASIBLE` / `INSUFFICIENT` 与 TDD 一致；候选 `feasible` / `rejected` / `unknown`。`complete` 表示遍历完毕，不表示每个结果已知；有 unknown 时不得声称全局最优。`preferred_index` 是 `CHANGE` 的零基候选索引。未知或截断不能证明无解。 |
 | `Diff` | R01 持有原版、预测和实改三个独立 `RunRef` 及多对多段映射。`COMPARABLE` / `PLAN_MISMATCH` 可并列比较（后者指出实际未照方案改）；改善率按未展示舍入的 `(原偏差 − 新偏差) / 原偏差` 记录，变差为负。`INCOMPARABLE` 不报改善率。零基线时两改善率留空，写 `improvement_unavailable_reason`。 |
 | `Run`、`Diagnostics` | K03/K04/K05/H01 拿到程序/适配器版本、范围、产物指针和诊断。`COMPLETE` 是运行完成，不等于电气合格；`PARTIAL`/`FAILED` 不能给定论。`Run` 是 `run.json`，不是 K03 最后写入的 `manifest.json`。`Artifact.path` 是相对运行目录的 POSIX 路径；K03 另做真实路径约束和文件字节 SHA-256 校验。比较键、缓存键和原始文件哈希不互换。 |
+
+`SectionResult.levels` 中 `(boundary, level)` 必须唯一。按 `level` 数值选择最高的两条 `boundary: "base"` 记录，数组排列不影响判定；`expanded` 记录只作独立远边界验证。两条基准记录要有残差、`zdiff_ohm` 和 `delay_s_per_m` 且符合声明的 `MeshPolicy`。更高一级的实际 `min_step_m` 必须更小、`dof` 必须更多，重复网格不算加密。将最高基准级记录的 `zdiff_ohm`、`delay_s_per_m` 原样复制到 `values`；float64 解码后应相等，不使用收敛容差掩盖发布值不一致。
 
 `Response.frequency` 的频率轴是严格递增的 `[N]`，每个通道同长。复数量在 Python 是 `complex`，在线格式上每个样本是 `[实部, 虚部]`，即整列 `[N][2]`；包括 SDD11/21、开路到负载电压传递与输入反射。零 SDD11 使用 `[0, 0]`、回损 `null` 和 `infinite_return_loss: true`，不是裁剪后的 dB。无法用有限 dB 表示的插损留 `null`。
 
