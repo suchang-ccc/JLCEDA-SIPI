@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "jlceda-sipi"
+dynamic = ["version"]
+description = "Offline analysis and optimization of JLCEDA differential channels"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "jsonschema>=4.23,<5",
+    "numpy>=2.2,<3",
+    "scipy>=1.15,<2",
+]
+
+[project.optional-dependencies]
+geometry = ["shapely>=2.1,<3"]
+
+[project.scripts]
+jlcsipi = "jlceda_sipi.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.4,<10"]
+
+[tool.hatch.version]
+path = "src/jlceda_sipi/__init__.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/schemas", "/pyproject.toml"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jlceda_sipi"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"schemas" = "jlceda_sipi/_schemas"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib"]
