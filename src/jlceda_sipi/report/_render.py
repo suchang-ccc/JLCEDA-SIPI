@@ -1,5 +1,6 @@
 """Report projection from K02 records and a K03 published directory."""
 
+from fractions import Fraction
 from html import escape
 
 from jlceda_sipi.contracts import (
@@ -215,6 +216,49 @@ def _check_geometry(evidence, snapshot, records, limits):
             if name not in segment_ids:
                 evidence.note(_src("limits.json", f"/segment_ids/{i}"),
                               f"约束区段 {_text(name)} 不在本次快照中。")
+
+
+def _check_decision(evidence, decision, limits, links, worst):
+    """Reject contradictory recorded claims; never enumerate or score candidates."""
+    if decision.status == DecisionStatus.INSUFFICIENT:
+        return
+    if limits is None:
+        evidence.note(_src("limits.json"), "缺少可读取的判据，不能显示合格、无解或推荐结论。")
+        return
+    if decision.status in (DecisionStatus.KEEP, DecisionStatus.CHANGE) and worst is None:
+        evidence.note(_src("run.json", "/worst_point"), "缺少本次运行的最坏点证据。")
+    if (decision.status == DecisionStatus.KEEP and worst is not None
+            and worst.deviation_rel > limits.max_impedance_rel_error):
+        evidence.note(_src("run.json", "/worst_point/deviation_rel"),
+                      "本次最坏点偏差超出所列限值，不能确认保留设计。")
+    if decision.status != DecisionStatus.CHANGE:
+        return
+    preferred = decision.candidates[decision.preferred_index]
+    width, gap = preferred.width_nm, preferred.gap_nm
+    checks = (
+        (width in limits.width_nm, "width_nm"),
+        (gap in limits.gap_nm, "gap_nm"),
+        (width >= limits.min_width_nm, "min_width_nm"),
+        (width <= limits.max_width_nm, "max_width_nm"),
+        (gap >= limits.min_gap_nm, "min_gap_nm"),
+        (gap <= limits.max_gap_nm, "max_gap_nm"),
+        (2 * width + gap <= limits.max_total_width_nm, "max_total_width_nm"),
+        (preferred.score.worst_impedance_rel_error <= limits.max_impedance_rel_error,
+         "max_impedance_rel_error"),
+    )
+    for consistent, field in checks:
+        if not consistent:
+            evidence.note(_src("limits.json", "/" + field), "候选记录与本次约束矛盾，不能推荐。")
+    for i, name in enumerate(limits.segment_ids):
+        matches = links.segments.get(name, ())
+        if len(matches) != 1:
+            continue  # Missing or ambiguous segment already blocks the snapshot.
+        _, segment = matches[0]
+        original = tuple(Fraction(str(m)) * 10**9 for m in (segment.width_m, segment.gap_m))
+        if ((segment.locked and original != (width, gap))
+                or (not limits.move_centerlines and sum(original) != width + gap)):
+            evidence.note(_src("limits.json", f"/segment_ids/{i}"),
+                          "候选尺寸与锁定段或固定中心距不一致。")
 
 
 def _sections(records):
@@ -440,8 +484,7 @@ def render(run: LoadedRun) -> str:
         evidence.blocked |= decision.status == DecisionStatus.INSUFFICIENT
         if record.decision and candidate_file and record.decision != candidate_file:
             evidence.note(_src("candidates.json"), "候选文件与 run.json 嵌入决策不一致。")
-        if decision.status in (DecisionStatus.KEEP, DecisionStatus.CHANGE) and limits is None:
-            evidence.note(_src("limits.json"), "缺少可读取的判据，不能显示合格或推荐结论。")
+        _check_decision(evidence, decision, limits, links, record.worst_point)
     if diff:
         _diagnostics(evidence, diff.diagnostics, links, "diff.json", "/diagnostics")
         evidence.blocked |= diff.status == DiffStatus.INCOMPARABLE
@@ -449,6 +492,12 @@ def render(run: LoadedRun) -> str:
         _diagnostics(evidence, response.diagnostics, links, "response.json", "/diagnostics")
         if setup and response.model != setup.model:
             evidence.note(_src("response.json", "/model"), "响应与工况的模型标识不一致。")
+        if response.tdr and snapshot:
+            for i, window in enumerate(response.tdr.windows):
+                for j, name in enumerate(window.segment_ids):
+                    if len(links.segments.get(name, ())) != 1:
+                        evidence.note(_src("response.json", f"/tdr/windows/{i}/segment_ids/{j}"),
+                                      "反射窗口与本次快照的区段无法唯一对应。")
         for field, label in (("tdr", "TDR"), ("eye", "眼图")):
             if getattr(response, field) is None:
                 evidence.note(_src("response.json", "/" + field), f"缺少{label}，不能给出整链结论。")

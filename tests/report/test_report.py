@@ -1,3 +1,4 @@
+from dataclasses import replace
 from html import escape
 from html.parser import HTMLParser
 import json
@@ -6,8 +7,9 @@ import runpy
 
 import pytest
 
+from jlceda_sipi.contracts import Candidate, CandidateStatus, Decision, DecisionStatus
 from jlceda_sipi.report import render
-from jlceda_sipi.storage import StorageError, load_run
+from jlceda_sipi.storage import RunWriter, StorageError, load_run
 
 
 FIXTURES = runpy.run_path(str(Path(__file__).resolve().parents[1] / "fixtures" / "report"
@@ -102,6 +104,66 @@ def test_rejects_well_formed_evidence_for_other_geometry(tmp_path, case, source)
 
     html = render(PUBLISH(tmp_path / "mismatch", artifacts_override=overrides))
     assert "证据不足" in html and source in html
+    assert "建议修改" not in html and "上游首选" not in html
+
+
+@pytest.mark.parametrize(("update", "field"), [
+    ({"max_total_width_nm": 290_000}, "max_total_width_nm"),
+    ({"width_nm": [85_000, 127_000]}, "width_nm"),
+    ({"segment_ids": ["in"]}, "segment_ids/0"),
+    ({"max_impedance_rel_error": 0.09}, "max_impedance_rel_error"),
+])
+def test_inconsistent_preferred_dimensions_are_evidence_only(tmp_path, update, field):
+    limits = FIXTURES["sample_document"]("limits.v1.json") | update
+    html = render(PUBLISH(tmp_path / "run", artifacts_override={"limits.json": limits}))
+    assert "证据不足" in html and f"limits.json#/{field}" in html
+    assert "上游首选" not in html and "建议修改" not in html
+
+
+def test_conclusive_decisions_require_their_evidence(tmp_path):
+    baseline = PUBLISH(tmp_path / "baseline")
+    rejected = Candidate(100_000, 154_000, CandidateStatus.REJECTED, ("TOTAL_WIDTH_EXCEEDED",))
+    infeasible = Decision(DecisionStatus.INFEASIBLE, (rejected,), True)
+    keep = Decision(DecisionStatus.KEEP, (), True)
+    within_limit = replace(baseline.run.worst_point, impedance_ohm=105, deviation_rel=0.05)
+    for case, decision, worst in (
+        ("no-limits", infeasible, baseline.run.worst_point),
+        ("no-worst", baseline.run.decision, None),
+        ("over-limit-keep", keep, baseline.run.worst_point),
+        ("valid-keep", keep, within_limit),
+        ("valid-infeasible", infeasible, baseline.run.worst_point),
+    ):
+        writer = RunWriter(tmp_path / case)
+        for artifact in baseline.run.artifacts:
+            if artifact.path in ("diagnostics.json", "candidates.json"):
+                continue
+            if artifact.path == "limits.json" and case == "no-limits":
+                continue
+            if artifact.path == "limits.json" and case == "valid-infeasible":
+                limits = json.loads(baseline.read_bytes(artifact.path))
+                limits.update(width_nm=[100_000], gap_nm=[154_000], max_total_width_nm=290_000)
+                writer.write_json(artifact.path, limits)
+                continue
+            writer.write_bytes(artifact.path, baseline.read_bytes(artifact.path))
+        writer.write_json("candidates.json", decision)
+        html = render(writer.finish(replace(
+            baseline.run, artifacts=(), decision=decision, worst_point=worst,
+        )))
+        if case == "valid-keep":
+            assert "满足目标 · 保留设计" in html and "证据不足" not in html
+        elif case == "valid-infeasible":
+            assert "无可行解" in html and "证据不足" not in html
+        else:
+            assert "证据不足" in html and "满足目标 · 保留设计" not in html
+            assert "无可行解" not in html and "建议修改" not in html and "上游首选" not in html
+
+
+def test_foreign_reflection_window_does_not_support_recommendations(tmp_path):
+    original = PUBLISH(tmp_path / "original")
+    response = json.loads(original.read_bytes("response.json"))
+    response["tdr"]["windows"][0]["segment_ids"] = ["not-on-board"]
+    html = render(PUBLISH(tmp_path / "run", artifacts_override={"response.json": response}))
+    assert "证据不足" in html and "response.json#/tdr/windows/0/segment_ids/0" in html
     assert "建议修改" not in html and "上游首选" not in html
 
 
