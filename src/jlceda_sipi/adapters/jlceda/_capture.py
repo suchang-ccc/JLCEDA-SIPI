@@ -1,7 +1,6 @@
 """Explicit-session capture. CLI output and document source stay in memory only."""
 
 from dataclasses import dataclass
-from io import BytesIO
 import json
 from pathlib import Path
 import re
@@ -12,7 +11,8 @@ from jlceda_sipi.contracts import (
 )
 
 from ._geometry import project_geometry
-from ._project import Board, decode, digest, discover, documents, reject
+from ._project import Board, decode, digest, discover, reject
+from ._source import verify_sources
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,20 +89,7 @@ def _check_result(result, board, pair):
         reject("SELECTION_MISMATCH", "Returned selection differs from requested endpoints")
     if (result["coordinates_unit"], result["x_positive"], result["y_positive"]) != ("mil", "right", "up"):
         reject("UNKNOWN_UNITS", "Unexpected editor coordinates or axes")
-    live_fills, routes = {}, {}
-    live = documents(BytesIO(result["source"].encode("utf-8")), "session",
-                     live_fills=live_fills, live_routes=routes)
-    matching = [doc for doc in live if doc.uuid == board.document.uuid]
-    if matching != [board.document]:
-        reject("SOURCE_CHANGED", "Editor and selected PCB differ; verify unsaved edits")
-    nets = {leg["net"] for leg in pair.values()}
-    for group, kind in (("lines", "LINE"), ("arcs", "ARC"), ("vias", "VIA")):
-        expected = {(key, net) for (uuid, category, key), net in routes.items()
-                    if uuid == before[1] and category == kind and net in nets}
-        observed = {(row["id"], row["net"]) for row in result[group]}
-        if expected != observed or len(expected) != len(result[group]):
-            reject("INCOMPLETE_ROUTES", "Primitive IDs or nets differ from live source", "/" + group)
-    return {key: value for (uuid, key), value in live_fills.items() if uuid == before[1]}
+    return verify_sources(result, board, pair)
 
 
 def capture(session: Session, selection: Selection) -> RawBoard:

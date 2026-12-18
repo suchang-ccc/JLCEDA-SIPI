@@ -76,9 +76,17 @@ test("stop on change between primitive queries", async () => {
     assert.equal((await run(eda, request)).errors[0].code, "WRONG_BOARD");
 });
 
-test("a change to the active source invalidates the result", async () => {
+test("return both source observations for strict Python validation", async () => {
     const eda = fakeEditor();
     let n = 0;
     eda.sys_FileManager.getDocumentSource = async () => String(++n);
-    assert.equal((await run(eda, request)).errors[0].code, "SOURCE_CHANGED");
+    const value = await run(eda, request);
+    assert.deepEqual([value.source, value.source_after], ["1", "2"]);
+});
+
+test("discard a read that lost its final source", async () => {
+    const eda = fakeEditor();
+    let n = 0;
+    eda.sys_FileManager.getDocumentSource = async () => n++ ? undefined : "first";
+    assert.equal((await run(eda, request)).errors[0].code, "EMPTY_RESULT");
 });

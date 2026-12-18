@@ -18,8 +18,10 @@ def project(tmp_path):
             '{"type":"META","id":"META"}||{"title":"PCB-' + name + '||v1"}|\n'
             '{"type":"LINE","id":"P1"}||{"netName":"TX_P","width":42}|\n'
             '{"type":"LINE","id":"P1"}|||\n'
-            '{"type":"LINE","id":"N1"}||{"netName":"TX_N","width":5}|\n'
-            '{"type":"LINE","id":"P1"}||{"netName":"TX_P","width":5}',
+            '{"type":"LINE","id":"N1"}||{"netName":"TX_N","width":5,"layerId":1,'
+            '"startX":0,"startY":-5,"endX":100,"endY":-5,"locked":false}|\n'
+            '{"type":"LINE","id":"P1"}||{"netName":"TX_P","width":5,"layerId":1,'
+            '"startX":0,"startY":5,"endX":100,"endY":5,"locked":false}',
             encoding="utf-8",
         )
     return index

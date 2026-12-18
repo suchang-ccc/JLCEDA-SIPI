@@ -3,6 +3,7 @@
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from hashlib import sha256
+from io import BytesIO
 import json
 import math
 from pathlib import Path
@@ -67,25 +68,31 @@ def _required(obj, key):
     return value
 
 
-def documents(records: Iterable[bytes], label: str, *, live_fills=None, live_routes=None) -> tuple[Document, ...]:
+def documents(records: Iterable[bytes], label: str, *, state_records=None,
+              allow_missing_meta=False, single_document=False) -> tuple[Document, ...]:
     # Logical state is keyed by (type, id), not by ticket or file position.
     # Only retain a digest per live atom, including objects unknown to v1.
     found = []
     atoms = {}
+    payloads = {}
     uuid = title = None
     head_line = 0
 
     def finish():
         if uuid is None:
             return
-        if not title:
+        if not title and not allow_missing_meta:
             reject("MISSING_META", f"{label}:{head_line}: PCB has no live META")
         if not any(kind in {"LINE", "ARC", "VIA", "PAD", "COMPONENT", "POUR", "LAYER_FILL"}
                    for kind, _ in atoms):
             reject("EMPTY_BOARD", f"{label}:{head_line}: PCB has no layout primitives")
         state = digest(sorted(atoms.items()))
         fills = tuple(sorted(key for kind, key in atoms if kind == "LAYER_FILL"))
-        found.append(Document(uuid, title, state, fills))
+        found.append(Document(uuid, title or "", state, fills))
+        if state_records is not None:
+            if uuid in state_records:
+                reject("AMBIGUOUS_BOARD", f"{label}:{head_line}: duplicate PCB identity")
+            state_records[uuid] = payloads.copy()
 
     for number, line in enumerate(records, 1):
         try:
@@ -104,11 +111,14 @@ def documents(records: Iterable[bytes], label: str, *, live_fills=None, live_rou
             if kind == "DOCHEAD":
                 if not isinstance(data, dict):
                     raise ValueError("invalid DOCHEAD")
+                if single_document and head_line:
+                    reject("WRONG_BOARD", f"{label}:{number}: expected a single document")
                 finish()
                 head_line = number
                 uuid = _required(data, "uuid") if _required(data, "docType") == "PCB" else None
                 title = None
                 atoms.clear()
+                payloads.clear()
             elif not head_line:
                 raise ValueError("expected DOCHEAD")
             elif uuid is not None:
@@ -116,25 +126,18 @@ def documents(records: Iterable[bytes], label: str, *, live_fills=None, live_rou
                 if kind == "META":
                     if key != "META" or (payload and not isinstance(data, dict)):
                         raise ValueError("invalid META")
+                    if single_document and not payload:
+                        raise ValueError("deleted META in active source")
                     title = _required(data, "title") if payload else None
-                if kind == "LAYER_FILL" and live_fills is not None:
-                    if payload:
-                        live_fills[uuid, key] = data
-                    else:
-                        live_fills.pop((uuid, key), None)
-                if kind in {"LINE", "ARC", "VIA"} and live_routes is not None:
-                    if payload:
-                        if not isinstance(data, dict) or not isinstance(data.get("netName"), str):
-                            raise ValueError("missing route net")
-                        live_routes[uuid, kind, key] = data["netName"]
-                    else:
-                        live_routes.pop((uuid, kind, key), None)
                 if payload:
                     if data is None:
                         raise ValueError("null is not a deletion")
                     atoms[kind, key] = digest(data)
+                    if state_records is not None:
+                        payloads[kind, key] = data
                 else:
                     atoms.pop((kind, key), None)
+                    payloads.pop((kind, key), None)
         except ContractError:
             raise
         except (ValueError, RecursionError):
@@ -149,6 +152,18 @@ def _local(path: Path) -> Path:
     if path.is_symlink() or path.is_junction():
         reject("PROJECT_BOUNDARY", "Linked files and directories are not supported")
     return path
+
+
+def saved_state(board: Board):
+    """Read the selected disk records again, bound to the discovery byte hash."""
+    pcb = _local(board.index.parent / "pcb")
+    path = _local(pcb / Path(board.relative_path).name)
+    content = path.read_bytes()
+    if sha256(content).hexdigest() != board.file_sha256:
+        reject("SOURCE_CHANGED", "Selected PCB file changed since discovery")
+    state = {}
+    documents(BytesIO(content), board.relative_path, state_records=state)
+    return state[board.document.uuid]
 
 
 def discover(project: Path) -> tuple[Board, ...]:

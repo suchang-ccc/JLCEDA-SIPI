@@ -94,9 +94,10 @@ try {
             })),
         };
     });
-    if (source !== await query("sys_FileManager", "getDocumentSource")) fail("SOURCE_CHANGED");
+    const source_after = await query("sys_FileManager", "getDocumentSource");
+    if (!source_after) fail("EMPTY_RESULT");
     return {
-        version, before: active, after: await identity(), source, pair, stack,
+        version, before: active, after: await identity(), source, source_after, pair, stack,
         coordinates_unit: "mil", x_positive: "right", y_positive: "up",
         pads, lines, arcs, vias, pours, errors: [],
     };

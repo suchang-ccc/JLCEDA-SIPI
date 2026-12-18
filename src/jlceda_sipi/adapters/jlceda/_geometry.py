@@ -5,6 +5,7 @@ import math
 from jlceda_sipi.contracts import Diagnostic, Diagnostics, Stage, to_document
 
 from ._project import decode, reject
+from ._source import ARTWORK, MASK, no_physical_material
 
 
 def _layer(value):
@@ -42,48 +43,18 @@ def _pad(pad, copper, warn):
                                   for a, b in ((-w, -h), (w, -h), (w, h), (-w, h))]}]
 
 
-def _ring(path):
-    # TPCB_PolygonSourceArray is SVG (down), unlike PCB primitive coordinates.
-    if len(path) == 7 and path[0] == "R" and path[5:] == [0, 0]:
-        _, x, y, w, h, _, _ = path
-        if w > 0 and h > 0:
-            return [[x, -y], [x+w, -y], [x+w, -y-h], [x, -y-h]]
-    if len(path) < 7 or path[2] != "L":
-        return None
-    values = [v for v in path if v != "L"]
-    if len(values) % 2 or len(values) < 6 or not all(type(v) in (int, float) for v in values):
-        return None  # Never reduce curves to chords.
-    return [[x, -y] for x, y in zip(values[::2], values[1::2], strict=True)]
-
-
-def _polygon(paths):
-    rings = [_ring(path) for path in paths]
-    if not rings or not all(rings):
-        return None
-    outer, *holes = rings
-    # Parallel paths are not automatically holes. Only infer nesting for
-    # strictly contained rings in a rectangular outer path, never by count.
-    if holes:
-        if paths[0][0] != "R":
-            return None
-        (left, top), _, (right, bottom), _ = outer
-        if not all(left < x < right and bottom < y < top for hole in holes for x, y in hole):
-            return None
-    return {"outline": outer, "holes": holes}
-
-
 def _pours(pours, live_fills, warn):
+    # Don't interpret native path arrays as calibrated polygons: they can use
+    # different units/axes, contain curves and strokes, or have unknown polarity.
+    # Preserve association and region IDs in v1 without implying coverage.
     for item in pours:
         item["layer"] = _layer(item["layer"])
         item["fill_status"] = "unknown"
         regions = item.pop("fills")
         item["fills"] = []
         for region in sorted(regions, key=lambda r: r["id"]):
-            polygon = _polygon(region["paths"]) if region["solid"] is True else None
-            if polygon is not None:
-                item["fills"].append(polygon)
-            if polygon is None or region["width"] != 0:
-                warn("UNSUPPORTED_FILL", "/pours", "Curve, stroke or ambiguous fill", region["id"])
+            warn("UNVERIFIED_FILL_GEOMETRY", "/pours", "Native fill coordinates or polarity unverified",
+                 region["id"])
         warn("UNKNOWN_FRESHNESS", "/pours", "Poured cache freshness unverified", item["id"])
     if not live_fills:
         warn("UNKNOWN_PLANE", "/pours", "No live LAYER_FILL evidence")
@@ -96,12 +67,9 @@ def _pours(pours, live_fills, warn):
             if part.get("layerId", layer) != layer or not part.get("netName"):
                 warn("AMBIGUOUS_FILL", "/pours", "Cannot link inner layer to net", part["id"])
                 continue
-            polygon = _polygon(part["path"])
             pours.append(dict(id=part["id"], parent_id=key, net=part["netName"],
-                              layer=_layer(layer), fill_status="unknown",
-                              fills=[polygon] if polygon else []))
-            if not polygon or part.get("width") != 0:
-                warn("UNSUPPORTED_FILL", "/pours", "Unresolved inner layer boundary", part["id"])
+                              layer=_layer(layer), fill_status="unknown", fills=[]))
+            warn("UNVERIFIED_FILL_GEOMETRY", "/pours", "Unresolved inner layer boundary", part["id"])
 
 
 def project_geometry(result, live_fills):
@@ -113,15 +81,48 @@ def project_geometry(result, live_fills):
 
     stack = result["stack"]
     layers = []
-    for layer in stack["layers"]:
-        if layer["kind"] == "other":
-            reject("UNKNOWN_LAYER", "Unclassified physical stack layer", "/layers")
-        layers.append(dict(id=_layer(layer["layerId"]), kind=layer["kind"],
-                           thickness=layer.get("thickness"), material=layer.get("material") or None,
-                           er=layer.get("permittivity"), df=layer.get("lossTangent")))
+    masks = []
+    prev_z = None
+    seen_ids = set()
+    for index, layer in enumerate(stack["layers"]):
+        layer_id = _layer(layer["layerId"])
+        z = layer.get("zIndex")
+        if type(z) is not int or (prev_z is not None and z <= prev_z) or layer_id in seen_ids:
+            reject("INVALID_STACK_ORDER", "Stack requires unique layers in increasing zIndex order", "/layers")
+        prev_z = z
+        seen_ids.add(layer_id)
+        kind, role = layer["kind"], layer.get("layerType")
+        if kind == "other":
+            if role in ARTWORK and no_physical_material(layer):
+                continue
+            if role not in MASK:
+                reject("UNKNOWN_LAYER", "Unclassified physical stack layer", f"/layers/{index}", (layer_id,))
+            if no_physical_material(layer):
+                continue
+            masks.append((len(layers), role, layer_id))
+            kind = "dielectric"
+        elif kind not in {"copper", "dielectric"} or role in MASK | ARTWORK:
+            reject("UNKNOWN_LAYER", "Unexpected kind for a physical stack layer", f"/layers/{index}", (layer_id,))
+        path = f"/layers/{len(layers)}"
+        thickness = layer.get("thickness")
+        if thickness is None:
+            warn("MISSING_THICKNESS", path + "/thickness", "No observed physical layer thickness", layer_id)
+        elif thickness == 0 and role not in MASK:
+            warn("INVALID_THICKNESS", path + "/thickness", "Zero physical layer thickness", layer_id)
+        er = layer.get("permittivity")
+        if kind == "dielectric" and (er is None or er < 1):
+            warn("MISSING_DK" if er in (None, 0) else "INVALID_DK", path + "/er",
+                 "No usable observed Dk for a dielectric", layer_id)
+        layers.append(dict(id=layer_id, kind=kind,
+                           thickness=thickness, material=layer.get("material") or None,
+                           er=er, df=layer.get("lossTangent")))
     copper = [layer["id"] for layer in layers if layer["kind"] == "copper"]
     if not copper:
         reject("EMPTY_RESULT", "No copper layers", "/layers")
+    for index, role, layer_id in masks:
+        if (role == "TOP_SOLDER_MASK" and any(row["kind"] == "copper" for row in layers[:index])
+                or role == "BOT_SOLDER_MASK" and any(row["kind"] == "copper" for row in layers[index + 1:])):
+            reject("INVALID_STACK_ORDER", "Solder mask must be outside copper", "/layers", (layer_id,))
     groups = {}
     for name in ("pads", "lines", "arcs", "vias", "pours"):
         if not isinstance(result[name], list):
