@@ -21,6 +21,7 @@ else:
 | `schema_for(contract: type) -> dict` | 返回独立的 JSON Schema 2020-12 对象，不需要网络。 |
 | `validate_structure(contract: type[T], document: object) -> Diagnostics` | 校验解码后的 JSON 结构、版本、字段和有限值；无业务判断。 |
 | `validate_business(record: object) -> Diagnostics` | 对结构有效的领域对象检查字段之间的一致性与阻断条件；不执行物理计算。 |
+| `validate_normalization_dk(raw: RawBoard, *, layer_indices: Iterable[int]) -> Diagnostics` | 归一化时检查本次采用原始 Dk 的层；索引为原始 `layers` 的零基位置。 |
 | `from_document(contract: type[T], document: object, *, check_business: bool = True) -> T` | 默认通过两层校验后才返回领域对象；失败抛出带 `.diagnostics` 的 `ContractError`。 |
 | `loads(contract: type[T], text: str \| bytes, *, check_business: bool = True) -> T` | 接收 UTF-8 JSON；另拒绝重复对象成员和会在解码时下溢为零的非零字面值。 |
 | `to_document(record: object) -> dict` / `dumps(record: object, *, indent: int \| None = 2) -> str` | 校验输出结构，不筛掉需留证的业务失败。写盘使用 UTF-8。 |
@@ -32,6 +33,7 @@ else:
 - 文档均为 `version: "1.0"`；未知版本、未知字段、NaN 和 Infinity 不接受。新类型可省略有 Python 默认值的字段，通过 `to_document` 输出时这些字段会展开（如缺省 `null`、`[]`）。现有 [Snapshot v1 Schema](../schemas/snapshot-v1.schema.json) 原样保留，快照可选字段缺失时仍省略，不改成 `null`。其余类型用 [v1 Schema](../schemas/contracts-v1.schema.json) 或 `schema_for`；外部校验器可用总 Schema 或 `#/$defs/RawBoard` 等单一入口。Schema 不能代替业务校验。
 - `p` 后 `n` 是导体顺序；每腿 `from_pad → to_pad` 是 TX 到 RX，使用稳定焊盘名（位号及引脚号），不替换为图元 ID。两网和四端点必须各自不同。`segments` 按 TX→RX，`ids` 的顺序不变；同一腿图元可映射到多个区段，不能跨 P/N 复用。同一 `segments[]` 的 `id` 不可重复。
 - `RawBoard` 是未经归一化的证据。板坐标、线宽、钻孔、铺铜使用 `coordinates_unit`；层厚使用 `stack_unit`。二者可分别为 `mm`、`mil`，坐标正方向显式给出。保留图元 ID、稳定端点、层序、父覆铜与包含洞的实铺轮廓。多边形环至少三个点、末点不必重复首点；外轮廓与洞分开。`fill_status: unknown`、缺材料值或零厚介质是原始证据，不是有效参考面或已补齐叠层。实采需要编辑器版本和采集内容摘要。
+- `RawLayer.er` 保留原始有限非负数，也可为 `null` 或缺省。D01 不把铜层 `0` 占位值改成 `null`，也不把铜层的值当作介质 Dk。D04 对本次取用原始 Dk 的层调用 `validate_normalization_dk`：铜层跳过；介质层缺省、`null` 或 `0` 报 `MISSING_DK`，`0 < er < 1` 报 `INVALID_DK`，均定位至 `/layers/<索引>/er`。未使用的介质层不阻止局部归一化。没有带来源的有效补参时不得生成该截面的快照；`Snapshot.stack.er` 和 `Section.er` 仍要求有限且 ≥1。字段名、类型及版本不变。
 - `Snapshot` 的 JSON 一律使用 `*_mm`，无论 `source.original_unit` 是 `mm` 还是 `mil`。解码只对已定义的长度字段进行 mm↔m 转换；领域对象以 `*_m` 表示，量化受 float64 精度限制，不受调用者 `Decimal` 精度影响。缩颈样本往返后 JSON 值相同，不承诺文件字节（格式及哈希）不变。微带 `coat_mm=0` 合法，不能携带上参考面；带状线上下参考面必填，不能带 `coat_mm`。参考面标识用 `层 ID[:参考网名]`，不能复用信号层或同一物理层；如果上下两面都携带网名，两者要一致。段连续性、投影对齐和边距按 TDD §3.2 的 0.001 mm 坐标容差检查；沿 TX→RX 的 P/N 相对侧不得翻转。真实端点接触、完整拓扑及实铜覆盖仍由 D03/D04 验证。`gap`/`unknown` 参考面和非空 `issues` 阻止整条所选路径的分析；重选局部边界由几何层明确执行。
 - 归一化数值用 m、s、Hz、Ω、V、F/m、H/m 和 s/m；分数不使用百分数（`0.1` 表示 10%）。`Limits`/`Candidate` 的 `*_nm` 是明确的整数 nm 搜索网格，进入求解前转换成 m。`Section` 不含走线长度或工程路径；其参考面距离和铜厚定义同快照。
 
@@ -47,6 +49,8 @@ else:
 | `Run`、`Diagnostics` | K03/K04/K05/H01 拿到程序/适配器版本、范围、产物指针和诊断。`COMPLETE` 是运行完成，不等于电气合格；`PARTIAL`/`FAILED` 不能给定论。`Run` 是 `run.json`，不是 K03 最后写入的 `manifest.json`。`Artifact.path` 是相对运行目录的 POSIX 路径；K03 另做真实路径约束和文件字节 SHA-256 校验。比较键、缓存键和原始文件哈希不互换。 |
 
 `SectionResult.levels` 中 `(boundary, level)` 必须唯一。按 `level` 数值选择最高的两条 `boundary: "base"` 记录，数组排列不影响判定；`expanded` 记录只作独立远边界验证。两条基准记录要有残差、`zdiff_ohm` 和 `delay_s_per_m` 且符合声明的 `MeshPolicy`。更高一级的实际 `min_step_m` 必须更小、`dof` 必须更多，重复网格不算加密。将最高基准级记录的 `zdiff_ohm`、`delay_s_per_m` 原样复制到 `values`；float64 解码后应相等，不使用收敛容差掩盖发布值不一致。
+
+`CONVERGED` 还要求 `base` 的不同级别数不超过 `mesh.max_levels`（`LEVEL_BUDGET_EXCEEDED`，路径 `/levels`）。`expanded` 不计入这个级数，但每条记录（包括较早的 `base` 和所有 `expanded`）的实际 `dof` 都不得超过 `mesh.max_dof`（`DOF_BUDGET_EXCEEDED`，路径 `/levels/<索引>/dof`）。恰好等于上限合法；失败记录仍可保留超预算证据，不得据此发布收敛值。
 
 `Response.frequency` 的频率轴是严格递增的 `[N]`，每个通道同长。复数量在 Python 是 `complex`，在线格式上每个样本是 `[实部, 虚部]`，即整列 `[N][2]`；包括 SDD11/21、开路到负载电压传递与输入反射。零 SDD11 使用 `[0, 0]`、回损 `null` 和 `infinite_return_loss: true`，不是裁剪后的 dB。无法用有限 dB 表示的插损留 `null`。
 

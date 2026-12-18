@@ -119,7 +119,7 @@ class RawLayer:
     kind: Literal["copper", "dielectric"]
     thickness: Nonnegative | None = None
     material: Id | None = None
-    er: Permittivity | None = None
+    er: Nonnegative | None = None  # Raw observation, including editor placeholders.
     df: Nonnegative | None = None
 
 

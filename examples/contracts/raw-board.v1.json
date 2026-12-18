@@ -15,7 +15,7 @@
     }
   },
   "layers": [
-    {"id": "L1", "kind": "copper", "thickness": 0.03556},
+    {"id": "L1", "kind": "copper", "thickness": 0.03556, "er": 0},
     {"id": "D1", "kind": "dielectric", "thickness": 0.1016, "er": 3.4},
     {"id": "L2", "kind": "copper", "thickness": 0.03556}
   ],

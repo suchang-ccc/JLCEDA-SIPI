@@ -11,7 +11,7 @@ import pytest
 from jlceda_sipi.contracts import (
     ContractError, Decision, Diagnostics, Diff, Limits, MeshPolicy, RawBoard, Response,
     Run, Section, SectionResult, Selection, Setup, Snapshot, Stage, dumps, from_document,
-    loads, schema_for, to_document, validate_business, validate_structure,
+    loads, schema_for, to_document, validate_business, validate_normalization_dk, validate_structure,
 )
 from jlceda_sipi.contracts._schema import schema_bundle
 
@@ -129,6 +129,56 @@ def test_raw_provenance_units_and_pour_holes_are_preserved():
     assert value.pads[0].id != value.pads[0].endpoint
     doc["layers"][1]["thickness"] = 0
     assert from_document(RawBoard, doc).layers[1].thickness == 0
+
+
+def test_raw_copper_zero_dk_round_trips_without_becoming_missing():
+    record = loads(RawBoard, example("raw-board"))
+    assert record.layers[0].er == 0
+    assert to_document(record)["layers"][0]["er"] == 0
+    assert record.layers[2].er is None
+    assert loads(RawBoard, dumps(record)) == record
+    assert not validate_normalization_dk(record, layer_indices=(0, 1, 2)).blocking
+
+
+@pytest.mark.parametrize(
+    ("reported", "expected_code"),
+    [("absent", "MISSING_DK"), (None, "MISSING_DK"), (0, "MISSING_DK"),
+     (0.5, "INVALID_DK"), (1, None)],
+)
+def test_raw_dielectric_er_is_only_required_when_selected_for_normalization(reported, expected_code):
+    doc = json.loads(example("raw-board"))
+    if reported == "absent":
+        del doc["layers"][1]["er"]
+    else:
+        doc["layers"][1]["er"] = reported
+    raw = from_document(RawBoard, doc)
+    assert to_document(raw)["layers"][1]["er"] == doc["layers"][1].get("er")
+    assert not validate_normalization_dk(raw, layer_indices=(0, 2)).blocking
+
+    diagnostics = validate_normalization_dk(raw, layer_indices=(1,))
+    if expected_code:
+        claim(diagnostics, Stage.NORMALIZE, "/layers/1/er", expected_code)
+        assert loads(Diagnostics, dumps(diagnostics)) == diagnostics
+    else:
+        assert not diagnostics.blocking
+
+
+@pytest.mark.parametrize(("bad", "code"), [(-0.1, "INVALID_FIELD"), (float("nan"), "NON_FINITE")])
+def test_raw_er_still_rejects_negative_or_nonfinite_values(bad, code):
+    doc = json.loads(example("raw-board"))
+    doc["layers"][1]["er"] = bad
+    claim(validate_structure(RawBoard, doc), Stage.STRUCTURE, "/layers/1/er", code)
+
+
+@pytest.mark.parametrize("er", [0, 0.5])
+def test_normalized_sections_and_snapshots_still_require_er_at_least_one(er):
+    section = json.loads(example("section"))
+    section["er"] = er
+    claim(validate_structure(Section, section), Stage.STRUCTURE, "/er", "INVALID_FIELD")
+
+    snapshot = json.loads(NECK.read_bytes())
+    snapshot["stack"]["er"] = er
+    claim(validate_structure(Snapshot, snapshot), Stage.STRUCTURE, "/stack/er", "INVALID_FIELD")
 
 
 def test_complex_encoding_zero_return_loss_and_independent_timebase():
@@ -389,6 +439,64 @@ def test_duplicate_resolution_is_not_mesh_refinement(converged_document, field, 
         from_document(SectionResult, converged_document)
     index = 0 if reverse else 1
     claim(caught.value.diagnostics, Stage.BUSINESS, f"/levels/{index}/{field}", "MESH_NOT_REFINED")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_converged_dof_budget_does_not_depend_on_record_order(converged_document, reverse):
+    converged_document["mesh"]["max_dof"] = 20
+    if reverse:
+        converged_document["levels"].reverse()
+
+    assert not validate_structure(SectionResult, converged_document).blocking
+    with pytest.raises(ContractError) as caught:
+        from_document(SectionResult, converged_document)
+    index = 0 if reverse else 1
+    claim(caught.value.diagnostics, Stage.BUSINESS, f"/levels/{index}/dof", "DOF_BUDGET_EXCEEDED")
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 0, 1), (2, 1, 0)])
+def test_converged_base_level_budget_does_not_depend_on_record_order(converged_document, order):
+    coarse, fine = converged_document["levels"]
+    rows = [dict(coarse, min_step_m=4e-6, dof=8), dict(coarse, level=1), dict(fine, level=2)]
+    converged_document["mesh"]["max_levels"] = 2
+    converged_document["levels"] = [rows[i] for i in order]
+
+    assert not validate_structure(SectionResult, converged_document).blocking
+    with pytest.raises(ContractError) as caught:
+        from_document(SectionResult, converged_document)
+    claim(caught.value.diagnostics, Stage.BUSINESS, "/levels", "LEVEL_BUDGET_EXCEEDED")
+
+
+@pytest.mark.parametrize("boundary", ["base", "expanded"])
+def test_converged_dof_budget_checks_even_records_outside_last_two_base_levels(converged_document, boundary):
+    coarse, fine = converged_document["levels"]
+    oversized = dict(coarse, level=0, boundary=boundary, dof=64)
+    converged_document["mesh"]["max_dof"] = 32
+    converged_document["levels"] = [oversized, dict(coarse, level=1), dict(fine, level=2)]
+
+    with pytest.raises(ContractError) as caught:
+        from_document(SectionResult, converged_document)
+    claim(caught.value.diagnostics, Stage.BUSINESS, "/levels/0/dof", "DOF_BUDGET_EXCEEDED")
+
+
+def test_converged_accepts_exact_budgets_and_separate_expanded_record(converged_document):
+    coarse, fine = converged_document["levels"]
+    converged_document["mesh"].update(max_dof=32, max_levels=2)
+    converged_document["levels"] = [dict(fine, boundary="expanded"), fine, coarse]
+    assert from_document(SectionResult, converged_document).status == "CONVERGED"
+
+
+def test_unconverged_result_may_keep_over_budget_records_as_evidence(converged_document):
+    converged_document.update(
+        status="NOT_CONVERGED",
+        diagnostics=json.loads(example("section-result.not-converged"))["diagnostics"],
+    )
+    del converged_document["values"]
+    converged_document["mesh"]["max_dof"] = 20
+    record = from_document(SectionResult, converged_document)
+    assert record.diagnostics.blocking
+    assert record.values is None
+    assert record.levels[1].dof == 32
 
 
 @pytest.mark.parametrize(

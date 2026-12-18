@@ -2,7 +2,7 @@
 
 from ._codec import ContractError, dumps, from_document, loads, to_document, validate_structure
 from ._schema import schema_for
-from ._validation import validate_business
+from ._validation import validate_business, validate_normalization_dk
 from .models import (
     Artifact, BandLimit, Candidate, CandidateStatus, ChannelModel, CoverageIssue,
     Decision, DecisionStatus, Diagnostic, Diagnostics, Diff, DiffStatus, Eye,
@@ -24,5 +24,5 @@ __all__ = [
     "SectionValues", "Segment", "SegmentMatch", "Selection", "Setup", "Snapshot",
     "SnapshotSource", "Stack", "Stage", "Stimulus", "Tdr", "Timebase", "Trace", "WorstPoint",
     "dumps", "from_document", "loads", "schema_for", "to_document", "validate_business",
-    "validate_structure",
+    "validate_normalization_dk", "validate_structure",
 ]

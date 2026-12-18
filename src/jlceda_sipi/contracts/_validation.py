@@ -1,5 +1,6 @@
 """Cross-field checks, separate from the v1 wire schema and from physical solvers."""
 
+from collections.abc import Iterable
 from math import dist, hypot, isclose, isfinite, ulp
 from ntpath import isreserved
 
@@ -103,6 +104,32 @@ def _raw(value, c, path):
                     c.add((*at, *field_path), "ILLEGAL_LAYER", f"Unknown copper layer: {layer}", (primitive.id,))
     if value.diagnostics.blocking:
         c.add((*path, "diagnostics"), "CAPTURE_INCOMPLETE", "Capture contains blocking diagnostics")
+
+
+def validate_normalization_dk(raw: RawBoard, *, layer_indices: Iterable[int]) -> Diagnostics:
+    """Validate Dk only for layers selected for normalization.
+
+    Indices address the validated RawBoard's layer list. Copper has no
+    dielectric Dk requirement; unselected layers do not block a local section.
+    An index outside that list is a caller error.
+    """
+    items = []
+    for i in sorted(set(layer_indices)):
+        if not 0 <= i < len(raw.layers):
+            raise IndexError(f"Raw layer index out of range: {i}")
+        layer = raw.layers[i]
+        if layer.kind != "dielectric":
+            continue
+        er = layer.er
+        if er is None or er == 0:
+            code, message = "MISSING_DK", f"No usable Dk for dielectric layer {layer.id}"
+        elif not isfinite(er) or er < 1:
+            code, message = "INVALID_DK", f"Dielectric layer {layer.id} requires a finite Dk of at least 1"
+        else:
+            continue
+        items.append(Diagnostic(Stage.NORMALIZE, code, pointer(("layers", i, "er")), message,
+                                hint="Supply a valid Dk with material provenance"))
+    return Diagnostics(tuple(items))
 
 
 def _stack(value, c, path):
@@ -215,6 +242,20 @@ def _index_mesh_levels(levels, c, path):
     return indexed
 
 
+def _check_mesh_budget(indexed, mesh, c, path):
+    # Expanded-boundary runs have the same per-run DOF cap, but are not
+    # additional base refinements.
+    base_count = sum(boundary == "base" for boundary, _ in indexed)
+    if base_count > mesh.max_levels:
+        c.add(path, "LEVEL_BUDGET_EXCEEDED",
+              f"Recorded {base_count} distinct base levels; mesh.max_levels is {mesh.max_levels}")
+    for entries in indexed.values():
+        for i, row in entries:
+            if row.dof > mesh.max_dof:
+                c.add((*path, i, "dof"), "DOF_BUDGET_EXCEEDED",
+                      f"Recorded {row.dof} degrees of freedom; mesh.max_dof is {mesh.max_dof}")
+
+
 def _check_refinement(indexed, mesh, c, path):
     # Level numbers establish refinement order. List positions locate errors.
     base = [entries for (boundary, _), entries in sorted(indexed.items()) if boundary == "base"]
@@ -252,6 +293,7 @@ def _section_result(value, c, path):
     levels_path = (*path, "levels")
     indexed = _index_mesh_levels(value.levels, c, levels_path)
     if value.status == SectionStatus.CONVERGED:
+        _check_mesh_budget(indexed, value.mesh, c, levels_path)
         fine = _check_refinement(indexed, value.mesh, c, levels_path)
         if value.values is None:
             c.add((*path, "values"), "MISSING_FIELD", "A converged result needs final values")
