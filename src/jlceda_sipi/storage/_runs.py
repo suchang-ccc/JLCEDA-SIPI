@@ -2,11 +2,13 @@
 
 import csv
 from dataclasses import dataclass, replace
+from decimal import Decimal
 import hashlib
 from io import StringIO
 import json
-import math
+from math import inf
 from ntpath import isreserved
+from numbers import Complex
 import os
 from pathlib import Path
 from typing import Iterable
@@ -74,6 +76,26 @@ def _json(value: object) -> bytes:
     return (json.dumps(value, allow_nan=False, ensure_ascii=False, indent=2) + "\n").encode()
 
 
+def _check_completion(run: Run) -> None:
+    if run.status != RunStatus.COMPLETE:
+        return
+    if not run.parents and not any(a.path.startswith("inputs/") for a in run.artifacts):
+        raise StorageError("Complete runs require input evidence or a parent reference")
+    if not any(
+        a.path != "diagnostics.json" and not a.path.startswith("inputs/") for a in run.artifacts
+    ):
+        raise StorageError("Complete runs require output evidence")
+
+
+def _nonfinite_csv_value(value: object) -> bool:
+    if isinstance(value, Decimal):
+        return not value.is_finite()
+    if isinstance(value, Complex):
+        # Covers NumPy numeric scalars without narrowing wide reals or large integers.
+        return not (-inf < value.real < inf and -inf < value.imag < inf)
+    return False
+
+
 def _manifest(run: Run, run_bytes: bytes) -> bytes:
     doc = to_document(run)
     fields = ("version", "id", "status", "program_version", "adapter_version",
@@ -119,6 +141,7 @@ def load_run(
 
     allow_incomplete permits *published* failure evidence for reporting only.
     A missing commit marker is never accepted, even in this mode.
+    Verify referenced parents separately by loading their directories with expected.
     """
     root = Path(directory).resolve()
     try:
@@ -129,6 +152,7 @@ def load_run(
         # Run instead of trusting a second, potentially divergent list of paths.
         if manifest != _manifest(run, data):
             raise StorageError("Manifest does not match run.json")
+        _check_completion(run)
         _verify(root, run.artifacts, published=True)
         result = LoadedRun(root, run, hashlib.sha256(manifest).hexdigest())
         if result.read_bytes("diagnostics.json") != dumps(run.diagnostics).encode():
@@ -185,7 +209,7 @@ class RunWriter:
         return self.write_bytes(name, _json(value))
 
     def write_csv(self, name: str, header: Iterable[str], rows: Iterable[Iterable]) -> Artifact:
-        """Use unit-bearing headers; None is an empty cell, never zero or a NaN."""
+        """Use unit-bearing headers, finite numeric scalars and None for empty cells."""
         columns = tuple(header)
         if (not columns or not all(isinstance(c, str) and c.strip() for c in columns)
                 or len(set(columns)) != len(columns)):
@@ -197,7 +221,7 @@ class RunWriter:
             values = tuple(row)
             if len(values) != len(columns):
                 raise StorageError("Wrong CSV row width")
-            if any(isinstance(v, float) and not math.isfinite(v) for v in values):
+            if any(_nonfinite_csv_value(v) for v in values):
                 raise StorageError("Nonfinite CSV value")
             writer.writerow(values)
         return self.write_bytes(name, buffer.getvalue().encode())
@@ -208,14 +232,13 @@ class RunWriter:
             raise StorageError("Expected a fresh run with writer-managed artifacts")
         self._closed = True
         diagnostics = dumps(run.diagnostics).encode()
-        files = tuple(self._files.values())
-        if run.status == RunStatus.COMPLETE and not any(
-            not a.path.startswith("inputs/") for a in files
-        ):
-            raise StorageError("Complete runs require output evidence")
-        files += (Artifact("diagnostics.json", hashlib.sha256(diagnostics).hexdigest()),)
+        files = (
+            *self._files.values(),
+            Artifact("diagnostics.json", hashlib.sha256(diagnostics).hexdigest()),
+        )
         data = dumps(replace(run, artifacts=files)).encode()
         record = loads(Run, data)
+        _check_completion(record)
         for name, content in (("diagnostics.json", diagnostics), ("run.json", data)):
             with _path(self.directory, name).open("xb") as stream:
                 stream.write(content)

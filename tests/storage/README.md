@@ -26,7 +26,8 @@ published = writer.finish(Run(
 ))
 ```
 
-- `artifacts=()` 表示由写入器逐文件绑定哈希。`finish` 自动生成 `diagnostics.json`、`run.json`，最后发布 `manifest.json`。无父运行时 `parents=()`。HTML 等使用 `write_bytes`；已有原始文件可 `copy_input("raw.json", path)`。CSV 的 `None` 写为空单元格，JSON 则保留 `null`。
+- `artifacts=()` 表示由写入器逐文件绑定哈希。`finish` 自动生成 `diagnostics.json`、`run.json`，最后发布 `manifest.json`。`COMPLETE` 必须有至少一份业务输出，且具备 `inputs/` 下的原始输入或已验证父运行的 `.ref`。无父运行时 `parents=()`，必须存实际使用的输入，不能用占位内容替代。HTML 等使用 `write_bytes`；已有原始文件可 `copy_input("raw.json", path)`。
+- CSV 的 `None` 写为空单元格，JSON 则保留 `null`。CSV 拒绝非有限实数及任一分量非有限的复数（包括 NumPy 标量）；文本仍按文本保存。SDD 按 TDD 将有限复数拆为实、虚两列。
 - 输入无效或计算中断时按 K02 设置 `FAILED` / `PARTIAL` 和阻断诊断，只归档本次有效证据。未经 `finish` 发布的目录不能加载。发布失败后保留现场，在新目录重试。
 - 目录已存在抛 `FileExistsError`。无效的 K02 写入记录抛 `ContractError`；清单缺失、证据变更和错误父引用抛 `StorageError`。底层写入失败仍抛 `OSError`。
 
@@ -41,6 +42,6 @@ base = load_run(base_dir, expected=current.run.parents[0])
 setup = loads(Setup, base.read_bytes("setup.json"))
 ```
 
-`load_run` 默认只接受 `COMPLETE`。H01 可显式传 `allow_incomplete=True` 展示已发布的失败原因，此时失败记录不能生成 `.ref`。父目录由调用者显式指定，不扫描本机目录。清单校验能发现损坏；如果整套证据被替换，须用已知可信的 `expected` 固定清单摘要。哈希不是数字签名。
+`load_run` 默认只接受 `COMPLETE`。H01 可显式传 `allow_incomplete=True` 展示已发布的失败原因，此时失败记录不能生成 `.ref`；缺少输入和父引用的 `COMPLETE` 即使显式开启该选项也不可加载。读取子运行只校验子目录和父引用格式，不扫描本机目录。H01/R01 读取继承证据时，调用方须显式提供父目录并用 `expected` 固定到子记录的对应父引用；父目录缺失或不符时不回退到其他成功记录。哈希不是数字签名。
 
 `file_sha256` 计算原始字节摘要；`cache_key` 和 `comparison_key` 分别对非空的标准化 JSON 对象计算不同域的摘要，保留数组顺序和 `null`，不自动换算单位或删除字段。N04 提供 SI 截面、网格、边界、材料和求解器版本，不传长度或路径。K04/R01 按 TDD §6 提供叠层和参考面、完整 `Setup`、算法版本、判据、固定工艺、对齐后的锁定几何；只有对齐层可排除允许修改的几何。键相等不能代替 R01 对来源、方向、段匹配及真实重读的核验。

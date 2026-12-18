@@ -2,13 +2,16 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from decimal import Decimal
+from fractions import Fraction
 import hashlib
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from jlceda_sipi.contracts import Run, RunStatus, Setup, loads, to_document
+from jlceda_sipi.contracts import ContractError, Run, RunRef, RunStatus, Setup, dumps, loads, to_document
 from jlceda_sipi.storage import (
     RunWriter, StorageError, cache_key, comparison_key, file_sha256, load_run,
 )
@@ -28,6 +31,7 @@ def _run():
 
 def _publish(folder):
     writer = RunWriter(folder)
+    writer.copy_input("setup.json", SAMPLES / "setup.v1.json")
     writer.write_json("response.json", {"return_loss_db": None})
     return writer.finish(_run())
 
@@ -173,9 +177,11 @@ def test_changed_or_missing_input_blocks_reuse(tmp_path):
 def test_changes_before_publication(tmp_path, filename):
     folder = tmp_path / "run"
     writer = RunWriter(folder)
+    writer.copy_input("setup.json", SAMPLES / "setup.v1.json")
     writer.write_csv("result.csv", ["time_s"], [(0,)])
     (folder / filename).write_bytes(b"changed")
-    with pytest.raises(StorageError):
+    pattern = "Missing or changed evidence" if filename == "result.csv" else "Unexpected file"
+    with pytest.raises(StorageError, match=pattern):
         writer.finish(_run())
     assert (folder / filename).read_bytes() == b"changed"
     with pytest.raises(StorageError):
@@ -230,9 +236,83 @@ def test_invalid_or_incomplete_output(tmp_path):
     assert not (writer.directory / "manifest.json").exists()
 
 
+@pytest.mark.parametrize("value", [
+    np.float16("-inf"), np.float32("nan"), np.longdouble("inf"),
+    complex(float("inf"), 0), complex(0, float("nan")),
+    np.complex64(complex(float("nan"), 0)), np.complex128(complex(0, float("-inf"))),
+    Decimal("sNaN"), Decimal("-Infinity"),
+])
+def test_nonfinite_numeric_csv_values_rejected(tmp_path, value):
+    writer = RunWriter(tmp_path / "run")
+    with pytest.raises(StorageError, match="Nonfinite CSV value"):
+        writer.write_csv("result.csv", ["value"], [(0,), (value,)])
+    assert not (writer.directory / "result.csv").exists()
+
+
+def test_finite_numeric_csv_values_and_empty_cells(tmp_path):
+    writer = RunWriter(tmp_path / "run")
+    large_int = 10**400
+    writer.write_csv("result.csv", ["value", "tag"], [
+        (np.float32(0.25), None), (np.int64(0), "zero"),
+        (Decimal("1e999"), None), (Fraction(1, 3), None),
+        (large_int, None), (np.complex64(1 + 2j), None),
+    ])
+    assert (writer.directory / "result.csv").read_text(encoding="utf-8").splitlines() == [
+        "value,tag", "0.25,", "0,zero", "1E+999,", "1/3,", f"{large_int},", "(1+2j),",
+    ]
+
+
+def test_output_only_complete_run_cannot_be_published(tmp_path):
+    writer = RunWriter(tmp_path / "run")
+    writer.write_csv("result.csv", ["time_s"], [(0,)])
+    with pytest.raises(StorageError, match="require input evidence or a parent"):
+        writer.finish(_run())
+    assert not (writer.directory / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("allow_incomplete", [False, True])
+def test_output_only_legacy_complete_run_cannot_be_loaded(tmp_path, allow_incomplete):
+    folder = tmp_path / "run"
+    existing = _publish(folder)
+    inputs = folder / "inputs" / "setup.json"
+    inputs.unlink()
+    run = replace(existing.run, artifacts=tuple(
+        a for a in existing.run.artifacts if a.path != "inputs/setup.json"
+    ))
+    data = dumps(run).encode()
+    (folder / "run.json").write_bytes(data)
+    path = folder / "manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["inputs"] = {}
+    manifest["artifacts"]["run.json"] = hashlib.sha256(data).hexdigest()
+    path.write_bytes((json.dumps(manifest, indent=2) + "\n").encode())
+    with pytest.raises(StorageError, match="require input evidence or a parent"):
+        load_run(folder, allow_incomplete=allow_incomplete)
+
+
+def test_verified_parent_is_sufficient_provenance_for_child(tmp_path):
+    parent = _publish(tmp_path / "parent")
+    writer = RunWriter(tmp_path / "child")
+    writer.write_bytes("report.html", b"<p>test report</p>")
+    child = writer.finish(replace(_run(), id="child", parents=(parent.ref,)))
+    loaded = load_run(child.directory)
+    assert loaded == child
+    assert load_run(parent.directory, expected=loaded.run.parents[0]) == parent
+
+
+def test_invalid_parent_reference_is_not_provenance(tmp_path):
+    writer = RunWriter(tmp_path / "child")
+    writer.write_bytes("report.html", b"<p>test report</p>")
+    run = _run()
+    with pytest.raises(ContractError):
+        writer.finish(replace(run, parents=(RunRef("parent", "not-a-hash", run.comparison_key),)))
+    assert not (writer.directory / "manifest.json").exists()
+
+
 def test_valid_different_parent_with_same_id_fails_pin(tmp_path):
     original = _publish(tmp_path / "base")
     other = RunWriter(tmp_path / "other")
+    other.copy_input("setup.json", SAMPLES / "setup.v1.json")
     other.write_json("response.json", {"return_loss_db": 0})
     different = other.finish(_run())
     assert original.run.id == different.run.id
