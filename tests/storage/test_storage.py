@@ -1,0 +1,154 @@
+"""Synthetic K03 evidence only; no solver or board access."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from jlceda_sipi.contracts import Run, RunStatus, Setup, loads, to_document
+from jlceda_sipi.storage import (
+    RunWriter, StorageError, cache_key, comparison_key, file_sha256, load_run,
+)
+
+
+SAMPLES = Path(__file__).resolve().parents[2] / "examples" / "contracts"
+
+
+def _run():
+    setup = loads(Setup, (SAMPLES / "setup.v1.json").read_bytes())
+    return Run(
+        id="example", status=RunStatus.COMPLETE, scope="selected-path",
+        program_version="test-only", adapter_version="fixture", artifacts=(),
+        selection=setup.selection, comparison_key=comparison_key(to_document(setup)),
+    )
+
+
+def _publish(folder):
+    writer = RunWriter(folder)
+    writer.write_json("response.json", {"return_loss_db": None})
+    return writer.finish(_run())
+
+
+def test_round_trip_parent_source_and_nulls(tmp_path):
+    source = tmp_path / "project"
+    source.mkdir()
+    raw = source / "original.json"
+    original = b'{ "x": null }\r\n'
+    raw.write_bytes(original)
+    with pytest.raises(StorageError, match="inside source"):
+        RunWriter(source / "out" / "bad", source_roots=[source])
+    parent = _publish(tmp_path / "parent")
+    folder = tmp_path / "child"
+    writer = RunWriter(folder, source_roots=[source])
+    item = writer.copy_input("original.json", raw)
+    writer.write_csv("curves/sdd.csv", ["freq_hz", "rl_db"], [(0, None), (1, 0)])
+    writer.write_json("setup.json", loads(Setup, (SAMPLES / "setup.v1.json").read_bytes()))
+    assert not (folder / "manifest.json").exists()
+    published = writer.finish(replace(_run(), id="child", parents=(parent.ref,)))
+    loaded = load_run(folder)
+    assert published == loaded
+    assert load_run(parent.directory, expected=loaded.run.parents[0]) == parent
+    with pytest.raises(StorageError, match="Wrong parent"):
+        load_run(folder, expected=parent.ref)
+    assert loaded.read_bytes(item.path) == original
+    assert loaded.read_bytes("curves/sdd.csv") == b"freq_hz,rl_db\n0,\n1,0\n"
+    assert json.loads(parent.read_bytes("response.json"))["return_loss_db"] is None
+    manifest = json.loads((folder / "manifest.json").read_bytes())
+    assert manifest["parents"][0]["manifest_sha256"] == file_sha256(parent.directory / "manifest.json")
+    assert manifest["inputs"] == {"inputs/original.json": hashlib.sha256(original).hexdigest()}
+    assert manifest["artifacts"]["run.json"] == file_sha256(folder / "run.json")
+    assert manifest["program_version"] == "test-only"
+    assert manifest["adapter_version"] == "fixture"
+    assert list(source.iterdir()) == [raw]
+    assert raw.read_bytes() == original
+    with pytest.raises(StorageError):
+        writer.write_bytes("late", b"")
+
+
+def test_only_one_directory_owner(tmp_path):
+    folder = tmp_path / "run"
+
+    def reserve(_):
+        try:
+            return RunWriter(folder)
+        except FileExistsError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sum(w is not None for w in pool.map(reserve, range(8))) == 1
+    with pytest.raises(FileExistsError):
+        RunWriter(folder)
+    with pytest.raises(StorageError):
+        load_run(folder, allow_incomplete=True)
+
+
+def test_interrupt_before_publish(tmp_path, monkeypatch):
+    folder = tmp_path / "run"
+
+    def interrupt(*_):
+        assert (folder / "run.json").exists()
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(Path, "replace", interrupt)
+    with pytest.raises(OSError, match="interrupted"):
+        _publish(folder)
+    assert not (folder / "manifest.json").exists()
+    with pytest.raises(StorageError):
+        load_run(folder, allow_incomplete=True)
+
+
+@pytest.mark.parametrize("status", [RunStatus.FAILED, RunStatus.PARTIAL])
+def test_failure_evidence_not_reusable(tmp_path, status):
+    failed = loads(Run, (SAMPLES / "run.failed.v1.json").read_bytes())
+    folder = tmp_path / "failure"
+    RunWriter(folder).finish(replace(failed, status=status, artifacts=()))
+    with pytest.raises(StorageError, match="not complete"):
+        load_run(folder)
+    report = load_run(folder, allow_incomplete=True)
+    assert report.run.status == status
+    assert json.loads(report.read_bytes("diagnostics.json"))["items"][0]["code"] == "MISSING_DK"
+    with pytest.raises(StorageError):
+        _ = report.ref
+
+
+@pytest.mark.parametrize("name", [
+    "run.json", "manifest.json", "diagnostics.json", "response.json", "old-report.html",
+])
+def test_tampering_or_stale_files(tmp_path, name):
+    folder = tmp_path / "run"
+    saved = _publish(folder)
+    with (folder / name).open("ab") as stream:
+        stream.write(b" ")
+    with pytest.raises(StorageError):
+        load_run(folder, allow_incomplete=True)
+    if name == "response.json":
+        with pytest.raises(StorageError):
+            saved.read_bytes(name)
+
+
+@pytest.mark.parametrize("name", [
+    "../escape", "/root", "D:/drive", "a\\b", "a//b", "a/./b", "con", "a:stream",
+    "Manifest.json", "run.json", "diagnostics.json", ".manifest.tmp",
+])
+def test_invalid_paths(tmp_path, name):
+    writer = RunWriter(tmp_path / "run")
+    with pytest.raises(StorageError):
+        writer.write_bytes(name, b"")
+    assert not list(writer.directory.iterdir())
+
+
+def test_distinct_key_domains_and_explicit_nulls():
+    cfg = {"z": 100, "ports": ["P", "N"], "sub": {"x": None, "y": 0}}
+    reordered = {"sub": {"y": -0.0, "x": None}, "ports": ["P", "N"], "z": 100.0}
+    assert comparison_key(cfg) == comparison_key(reordered)
+    assert cache_key(cfg) == cache_key(reordered)
+    assert comparison_key(cfg) != comparison_key({**cfg, "ports": ["N", "P"]})
+    assert comparison_key(cfg) != comparison_key({**cfg, "sub": {"y": 0}})
+    raw = hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert len({raw, comparison_key(cfg), cache_key(cfg)}) == 3
+    for invalid in ({}, {"x": float("nan")}, {1: "ambiguous"}):
+        with pytest.raises(ValueError):
+            comparison_key(invalid)
