@@ -1,0 +1,7 @@
+{
+  "version": "1.0",
+  "pair": {
+    "p": {"net": "TX_P", "from_pad": "J1.1", "to_pad": "J2.1"},
+    "n": {"net": "TX_N", "from_pad": "J1.2", "to_pad": "J2.2"}
+  }
+}
