@@ -9,9 +9,11 @@ import subprocess
 from jlceda_sipi.contracts import (
     ContractError, RawBoard, Selection, from_document, to_document,
 )
+from jlceda_sipi.contracts.copper import CopperWitness, raw_sha256
 
+from ._copper import verify_copper_source
 from ._geometry import project_geometry
-from ._project import Board, decode, digest, discover, reject
+from ._project import Board, decode, digest, discover, reject, saved_bytes
 from ._source import verify_sources
 
 
@@ -135,3 +137,16 @@ def capture(session: Session, selection: Selection) -> RawBoard:
         raise
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, ArithmeticError, OSError):
         reject("INVALID_RESPONSE", "Incomplete or malformed JLCEDA result")
+
+
+def capture_with_copper(session: Session, selection: Selection) -> tuple[RawBoard, CopperWitness]:
+    """Perform one ordinary capture and opt in to unverified native evidence."""
+    raw = capture(session, selection)
+    board = session.board  # capture required this exact Board token and verified its sources.
+    try:
+        content = saved_bytes(board)
+    except OSError:
+        reject("PROJECT_IO", "Cannot reread the selected PCB for native copper evidence")
+    witness = verify_copper_source(content, raw, pcb_uuid=board.document.uuid,
+                                   pcb_sha256=board.file_sha256, raw_sha256=raw_sha256(raw))
+    return raw, witness

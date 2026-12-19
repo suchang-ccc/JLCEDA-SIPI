@@ -7,9 +7,9 @@ import subprocess
 
 import pytest
 
-from jlceda_sipi.adapters.jlceda import Session, capture, discover
+from jlceda_sipi.adapters.jlceda import Session, _capture, capture, capture_with_copper, discover
 from jlceda_sipi.contracts import (
-    ContractError, RawBoard, Selection, dumps, loads, to_document,
+    ContractError, RawBoard, Selection, copper, dumps, loads, to_document,
 )
 from jlceda_sipi.contracts._validation import validate_normalization_dk
 
@@ -270,6 +270,47 @@ def test_native_serialization_preserves_routes_and_coating(native_sample):
     assert any(x.code == "UNVERIFIED_FILL_GEOMETRY" for x in raw.diagnostics.items)
     assert raw.revision == session.board.document.state_sha256
     assert raw == capture(session, selection)
+
+
+def test_opt_in_reuses_one_capture_and_preserves_distinct_api_id(native_sample):
+    session, selection, cli = native_sample
+    before = cli.path.read_bytes()
+    ordinary = capture(session, selection)
+    cli.calls.clear()
+
+    raw, witness = capture_with_copper(session, selection)
+
+    assert [call[1] for call in cli.calls] == ["session", "invoke", "session"]
+    assert cli.path.read_bytes() == before and dumps(raw) == dumps(ordinary)
+    assert witness.raw_sha256 == copper.raw_sha256(ordinary)
+    assert witness.pcb_sha256 == session.board.file_sha256 and witness.pcb_uuid == "doc-a"
+    assert witness.coverage == "UNKNOWN" and not raw.pours[0].fills
+    assert (witness.pours[0].id, witness.pours[0].parent_id) == ("filled", "parent")
+    region, = witness.pours[0].regions
+    assert (region.id, region.strokeWidth, region.path[0][:5]) == ("part", 0, (-20, -10, "L", -20, 10))
+
+
+def test_opt_in_rejects_a_post_capture_change_when_reopening_source(native_sample, monkeypatch):
+    session, selection, cli = native_sample
+
+    def change_after_capture(session, selection):
+        raw = capture(session, selection)
+        # Adds only whitespace, leaving the logical revision unchanged.
+        cli.path.write_bytes(cli.path.read_bytes() + b"\n")
+        return raw
+
+    monkeypatch.setattr(_capture, "capture", change_after_capture)
+    with pytest.raises(ContractError, match="SOURCE_CHANGED") as fault:
+        capture_with_copper(session, selection)
+    assert str(cli.path) not in str(fault.value)
+    assert [call[1] for call in cli.calls] == ["session", "invoke", "session"]
+
+
+def test_only_the_opt_in_rejects_unsupported_serializers(sample):
+    session, selection, cli = sample
+    assert capture(session, selection).editor_version == "4.1.test"
+    with pytest.raises(ContractError, match="UNSUPPORTED_SERIALIZER"):
+        capture_with_copper(session, selection)
 
 
 @pytest.mark.parametrize(("old", "new", "code"), [
