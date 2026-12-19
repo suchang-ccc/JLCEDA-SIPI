@@ -20,6 +20,7 @@ from ..contracts import (
     Snapshot, Stage, WorstPoint, dumps, loads, to_document, validate_business,
 )
 from ..optimize import PathEvidence, search_with_evidence
+from ..optimize.constraints import _interval, normalize_limits
 from ..storage import LoadedRun, RunWriter, StorageError, comparison_key, load_run
 from . import analysis
 
@@ -151,9 +152,16 @@ def _display_hashes(run: LoadedRun) -> dict[str, str]:
             if item.path in _DISPLAY_FILES or item.path.startswith("sections/")}
 
 
+def _claims(run: LoadedRun, files: set[str]) -> tuple[bool, bool]:
+    plan = run.run.decision is not None or bool({"optimization.json", "candidates.json"} & files)
+    diff = bool({"comparison.json", "diff.json"} & files) or any(name.startswith("roles/") for name in files)
+    return plan, diff
+
+
 def _analysis_marker(run: LoadedRun, path: str) -> dict:
-    if ("analysis.json" not in _paths(run) or run.run.scope != "selected-path"
-            or run.run.program_version != __version__ or run.run.decision is not None):
+    files = _paths(run)
+    if ("analysis.json" not in files or "report.json" in files or any(_claims(run, files))
+            or run.run.scope != "selected-path" or run.run.program_version != __version__):
         analysis._fail(2, Stage.BUSINESS, "K04_ANALYSIS_REQUIRED", path,
                        "Expected a K04 analysis from this program version, not a capture, plan or report")
     marker = _json(run, "analysis.json")
@@ -422,7 +430,20 @@ def optimize_run(
         restrictions = _decode(Limits, data, "/inputs/limits.json", code=2)
         state.writer.write_json("limits.json", restrictions)
         state.basis, state.parents = original.run, (original.ref,)
-        r01 = _r01() if parent is not None else None
+        if parent is not None:
+            # Check the user-controlled search domain before R01 classifies
+            # capture/alignment evidence, then require offline D04 replay
+            # before O02 is allowed to start any new field solves.
+            try:
+                _interval(source.snapshot, normalize_limits(restrictions))
+            except ContractError as exc:
+                insufficient = Decision(DecisionStatus.INSUFFICIENT, (), False, diagnostics=exc.diagnostics)
+                state.writer.write_json("candidates.json", insufficient)
+                state.partial, state.decision, state.business_status = True, insufficient, insufficient.status
+                raise analysis._Failure(2, exc.diagnostics) from exc
+            state.key = _r01().comparison_key(
+                original, parent, restrictions, normalize=analysis.replay_normalization,
+            )
         result = search_with_evidence(source.snapshot, source.setup, restrictions,
                                       mesh=source.mesh, channel=channel.evaluate)
         decision = result.decision
@@ -443,14 +464,11 @@ def optimize_run(
         if decision.status != DecisionStatus.INSUFFICIENT and not qualified:
             analysis._fail(3, Stage.OPTIMIZE, "INCOMPLETE_SEARCH_PATH", "/optimization",
                            "A completed decision requires qualified path evidence")
-        if decision.status != DecisionStatus.INSUFFICIENT:
-            if r01 is not None:
-                state.key = r01.comparison_key(original, parent, restrictions, normalize=analysis.replay_normalization)
-            else:
-                state.key = comparison_key({
-                    "scope": "k05-offline-optimization-v1", "analysis_key": original.ref.comparison_key,
-                    "limits": to_document(restrictions),
-                })
+        if decision.status != DecisionStatus.INSUFFICIENT and parent is None:
+            state.key = comparison_key({
+                "scope": "k05-offline-optimization-v1", "analysis_key": original.ref.comparison_key,
+                "limits": to_document(restrictions),
+            })
         edits, display = [], {}
         if qualified:
             sections = _validate_solution(source, path)
@@ -566,9 +584,11 @@ def compare_run(
         before_cap = _capture_chain(before, before_marker, base_capture, "/base-capture", comparing=True)
         after_cap = _capture_chain(after, after_marker, actual_capture, "/actual-capture", comparing=True)
         prediction = _open(plan, "/plan")
+        plan_files = _paths(prediction)
         if (prediction.run.decision is None
                 or prediction.run.decision.status not in (DecisionStatus.KEEP, DecisionStatus.CHANGE)
-                or len(prediction.run.parents) != 1 or "optimization.json" not in _paths(prediction)):
+                or len(prediction.run.parents) != 1 or "optimization.json" not in plan_files
+                or _claims(prediction, plan_files)[1]):
             analysis._fail(4, Stage.COMPARE, "PLAN_NOT_COMPARABLE", "/plan",
                            "Comparison requires a complete K05 KEEP or CHANGE plan")
         # Use the plan's exact K03 parent identity, not a matching setup or
@@ -652,9 +672,12 @@ def _verify_report_source(source: LoadedRun) -> None:
         return  # H01 displays only the checked failure evidence in this case.
     files = _paths(source)
     display = _display_hashes(source)
-    if ("optimization.json" in files or (
-        "inputs/limits.json" in files and source.run.decision is not None and source.run.parents
-    )):
+    plan_claim, diff_claim = _claims(source, files)
+    if ((plan_claim and diff_claim) or (plan_claim and "optimization.json" not in files)
+            or (diff_claim and "comparison.json" not in files)
+            or ((plan_claim or diff_claim) and {"analysis.json", "capture.json"} & files)):
+        _report_evidence_mismatch("/run")
+    if plan_claim:
         marker = _json(source, "optimization.json")
         limits = _plan_limits(source, code=3)
         decision, point = source.run.decision, source.run.worst_point
@@ -676,7 +699,7 @@ def _verify_report_source(source: LoadedRun) -> None:
                     or {s.id for s in edits} != set(limits.segment_ids)
                     or any((s.width_m, s.gap_m) != dimensions for s in edits)):
                 _report_evidence_mismatch("/candidates.json")
-    elif "comparison.json" in files or any(path.startswith("roles/") for path in files):
+    elif diff_claim:
         marker = _json(source, "comparison.json")
         diff = _record(source, "diff.json", Diff)
         if (marker != {"version": "1.0", "mode": "r01-reconciliation", "path_role": "actual",

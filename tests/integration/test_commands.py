@@ -225,22 +225,28 @@ def test_manifest_valid_but_inconsistent_analysis_cannot_enter_search(tmp_path, 
 
 @pytest.mark.parametrize(("kind", "reason"), [
     ("limits", "PLAN_INPUT_MISMATCH"), ("decision", "PLAN_INPUT_MISMATCH"),
-    ("response", "REPORT_EVIDENCE_MISMATCH"),
+    ("response", "REPORT_EVIDENCE_MISMATCH"), ("mixed-role", "REPORT_EVIDENCE_MISMATCH"),
+    ("missing-marker", "REPORT_EVIDENCE_MISMATCH"),
 ])
 def test_report_refuses_mixed_optimization_evidence_without_recomputation(
     tmp_path, capsys, baseline, plan, monkeypatch, kind, reason,
 ):
     monkeypatch.setattr(analysis, "_response", _never)
+    omit = ()
     if kind == "limits":
         restrictions = loads(Limits, plan.read_bytes("limits.json"))
-        name, data = "limits.json", dumps(replace(restrictions, target_ohm=111)).encode()
+        changes = {"limits.json": dumps(replace(restrictions, target_ohm=111)).encode()}
     elif kind == "decision":
         recorded = plan.run.decision
         note = Diagnostic(Stage.OPTIMIZE, "SYNTHETIC_CONFLICT", "", "Test double", blocking=False)
-        name, data = "candidates.json", dumps(replace(recorded, diagnostics=Diagnostics((note,)))).encode()
+        changes = {"candidates.json": dumps(replace(recorded, diagnostics=Diagnostics((note,)))).encode()}
+    elif kind == "mixed-role":
+        changes = {"diff.json": b"{}"}
+    elif kind == "missing-marker":
+        changes, omit = {}, ("optimization.json",)
     else:
-        name, data = "response.json", baseline.read_bytes("response.json")
-    mixed = _republish(plan, tmp_path / "wrong-view", files={name: data})
+        changes = {"response.json": baseline.read_bytes("response.json")}
+    mixed = _republish(plan, tmp_path / "wrong-view", files=changes, omit=omit)
     output = tmp_path / "report-refused"
     code, summary = _report(capsys, mixed, output)
     assert (code, summary["status"]) == (3, "FAILED")
@@ -425,6 +431,10 @@ def test_capture_arguments_pin_exact_parents_and_missing_r01_is_explicit(tmp_pat
     assert code == 2 and "CAPTURE_PARENT_REQUIRED" in _codes(summary)
     code, summary = _optimize(capsys, before, LIMITS, tmp_path / "other-cap", "--capture", actual_capture.directory)
     assert code == 3 and "INVALID_PARENT_RUN" in _codes(summary)
+    mixed = _republish(prediction, tmp_path / "ambiguous-plan", files={"diff.json": b"{}"})
+    code, summary = _compare(capsys, before, mixed, actual, tmp_path / "wrong-plan-role",
+                             "--base-capture", capture.directory, "--actual-capture", actual_capture.directory)
+    assert code == 4 and "PLAN_NOT_COMPARABLE" in _codes(summary)
     code, summary = _compare(capsys, before, prediction, actual, tmp_path / "swapped-capture",
                              "--base-capture", actual_capture.directory, "--actual-capture", capture.directory)
     assert code == 3 and "INVALID_PARENT_RUN" in _codes(summary)
@@ -451,3 +461,30 @@ def test_capture_arguments_pin_exact_parents_and_missing_r01_is_explicit(tmp_pat
     code, summary = _optimize(capsys, before, LIMITS, tmp_path / "r01-optimize", "--capture", capture.directory)
     assert (code, summary["status"], summary["decision"]) == (3, "FAILED", None)
     assert "R01_UNAVAILABLE" in _codes(summary)
+
+
+def test_capture_proof_precedes_new_search_and_invalid_budget_remains_input_error(
+    tmp_path, capsys, baseline, monkeypatch,
+):
+    before, capture = _synthetic_capture_chain(tmp_path, "unverified", baseline)
+    monkeypatch.setattr(decisions, "search_with_evidence", _never)
+    marker = Diagnostic(Stage.COMPARE, "TEST_DOUBLE_NOT_LIVE", "/capture", "Synthetic parent is not a live capture")
+
+    class RejectedCaptureEvidenceTestDouble:
+        def comparison_key(self, computed, parent, limits, *, normalize):
+            assert normalize is analysis.replay_normalization
+            assert computed == before and parent == capture
+            raise ContractError(Diagnostics((marker,)))
+
+    monkeypatch.setattr(decisions, "_r01", RejectedCaptureEvidenceTestDouble)
+    output = tmp_path / "unverified-refused"
+    code, summary = _optimize(capsys, before, LIMITS, output, "--capture", capture.directory)
+    assert (code, summary["status"], summary["decision"]) == (3, "FAILED", None)
+    assert "TEST_DOUBLE_NOT_LIVE" in _codes(summary)
+    assert not (output / "candidates.json").exists()
+
+    monkeypatch.setattr(decisions, "_r01", _never)
+    limits = _file(tmp_path / "over-budget.json", replace(loads(Limits, LIMITS.read_bytes()), max_candidates=8))
+    code, summary = _optimize(capsys, before, limits, tmp_path / "domain-refused", "--capture", capture.directory)
+    assert (code, summary["decision"]) == (2, "INSUFFICIENT")
+    assert "CANDIDATE_BUDGET_EXCEEDED" in _codes(summary)
