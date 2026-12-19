@@ -7,9 +7,11 @@ import json
 from math import isfinite
 import re
 
+from jlceda_sipi.channel.network import evaluate
 from jlceda_sipi.contracts import (
-    ContractError, Diagnostic, Diagnostics, MeshPolicy, RawBoard, Response, Section, SectionResult,
-    SectionStatus, Selection, Setup, Snapshot, Stage, from_document, loads, to_document,
+    ContractError, Diagnostic, Diagnostics, FrequencyResponse, MeshPolicy, RawBoard, Response,
+    Section, SectionResult, SectionStatus, Selection, Setup, Snapshot, Stage, from_document, loads,
+    to_document,
 )
 from jlceda_sipi.geometry.topology import board_coordinates
 from jlceda_sipi.storage import LoadedRun, StorageError, comparison_key as storage_key
@@ -271,6 +273,36 @@ class Analysis:
     capture: Capture
     algorithms: dict
     criteria: dict
+    frequency: FrequencyResponse
+
+
+def replay_frequency(
+    snapshot: Snapshot, results: tuple[SectionResult, ...], setup: Setup, path: str,
+) -> FrequencyResponse:
+    """Recompute the unrounded display sweep from these converged records using C01."""
+    indexed = {s.id: r for s, r in zip(snapshot.segments, results, strict=True)}
+    try:
+        return evaluate(snapshot, indexed, setup).frequency
+    except ContractError as exc:
+        raise ContractError(Diagnostics(tuple(
+            replace(item, path=path + item.path) for item in exc.diagnostics.items
+        ))) from exc
+
+
+def _bind_frequency(stored: FrequencyResponse, replayed: FrequencyResponse, path: str) -> None:
+    # C03's display sweep is C01, not the FFT grid. Compare decoded float64
+    # components (not JSON spellings, dB or magnitudes); a rounded or stale
+    # response must not qualify different indexed section values.
+    for column in ("frequency_hz", "sdd11", "sdd21", "load_over_open", "gamma_in"):
+        published, expected = getattr(stored, column), getattr(replayed, column)
+        at = f"{path}/frequency/{column}"
+        if len(published) != len(expected):
+            fail("ANALYSIS_RESPONSE_MISMATCH", at,
+                 "The stored display sweep does not contain every C01 sample")
+        if published != expected:
+            i = next(i for i, (a, b) in enumerate(zip(published, expected, strict=True)) if a != b)
+            fail("ANALYSIS_RESPONSE_MISMATCH", f"{at}/{i}",
+                 "The unrounded display sample does not match C01 replay of this analysis")
 
 
 def _modeled_geometry(snapshot_doc: dict) -> list:
@@ -331,8 +363,10 @@ def analysis(run: LoadedRun, capture: LoadedRun, path: str, normalize: Normaliza
             or criteria.get("impedance_reference_ohm") != setup.reference_ohm):
         fail("ANALYSIS_RESPONSE_MISMATCH", path + "/response", "The analyzed response does not match its model and criteria")
     solver = algorithms["section_solver"]
-    return Analysis(run, snapshot, setup, mesh, solver, sections(run, snapshot, mesh, solver, path),
-                    capture_proof, algorithms, criteria)
+    indexed = sections(run, snapshot, mesh, solver, path)
+    frequency = replay_frequency(snapshot, indexed, setup, path + "/response")
+    _bind_frequency(response.frequency, frequency, path + "/response")
+    return Analysis(run, snapshot, setup, mesh, solver, indexed, capture_proof, algorithms, criteria, frequency)
 
 
 def error_by_segment(analysis_sections: tuple[SectionResult, ...], target: float, path: str) -> tuple[float, ...]:

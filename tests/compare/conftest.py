@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from math import log10
 from pathlib import Path
 
 import pytest
@@ -9,12 +10,12 @@ import pytest
 from jlceda_sipi.channel.network import evaluate
 from jlceda_sipi.compare import AnalysisEvidence, comparison_key
 from jlceda_sipi.contracts import (
-    Candidate, CandidateStatus, Decision, DecisionStatus, Eye, FrequencyResponse,
-    FrequencySweep, Limits, MeshLevel, RawBoard, RawLayer, RawLine, RawPad,
-    Response, Run, RunStatus, Score, Section, SectionResult, SectionStatus,
+    Candidate, CandidateStatus, Decision, DecisionStatus, Eye, FrequencySweep, Limits,
+    MeshLevel, RawBoard, RawLayer, RawLine, RawPad, Run, RunStatus, Score, Section, SectionResult, SectionStatus,
     SectionValues, Selection, Setup, Snapshot, Tdr, Timebase, dumps, loads, to_document,
 )
 from jlceda_sipi.optimize import DEFAULT_MESH_POLICY
+from jlceda_sipi.optimize.enumerate import enumerate_candidates
 from jlceda_sipi.storage import LoadedRun, RunWriter, comparison_key as storage_key, load_run
 
 
@@ -66,9 +67,10 @@ def _synthetic_raw_board(snapshot):
     )
 
 
-def synthetic_section_results(snapshot, mesh=DEFAULT_MESH_POLICY):
+def synthetic_section_results(snapshot, mesh=DEFAULT_MESH_POLICY, *, overrides=None):
     """Controlled impedances for test behavior only, not a physical field solution."""
     impedance = {85_000: 120.0, 100_000: 110.0, 125_000: 130.0, 127_000: 100.0}
+    impedance.update(overrides or {})
     results = []
     for segment in snapshot.segments:
         stack = snapshot.stack
@@ -89,14 +91,17 @@ def synthetic_section_results(snapshot, mesh=DEFAULT_MESH_POLICY):
     return tuple(results)
 
 
-def _synthetic_analysis_response(setup):
-    return Response(
-        setup.model,
-        FrequencyResponse((setup.frequency.start_hz,), (0j,), (1 + 0j,), (0.5 + 0j,), (0j,),
-                          (0.0,), (None,), (True,)),
-        Timebase(1e-12, 256),
-        Tdr((0.0, 1e-12), (0.0, 0.0), (100.0, 100.0), ()),
-        Eye((0.0, 1e-12), ((-0.5, -0.5), (0.5, 0.5)), 0.25, 1.0, 1e-12, 0.0),
+def _frequency(snapshot, setup, results):
+    return evaluate(snapshot, {s.id: r for s, r in zip(snapshot.segments, results, strict=True)}, setup)
+
+
+def _synthetic_analysis_response(snapshot, setup, results):
+    # Real C01 display sweep; C03/TDR remain explicit test doubles, since R01
+    # does not claim time-domain verification.
+    return replace(
+        _frequency(snapshot, setup, results), timebase=Timebase(1e-12, 256),
+        tdr=Tdr((0.0, 1e-12), (0.0, 0.0), (100.0, 100.0), ()),
+        eye=Eye((0.0, 1e-12), ((-0.5, -0.5), (0.5, 0.5)), 0.25, 1.0, 1e-12, 0.0),
     )
 
 
@@ -118,6 +123,52 @@ def new_cut(template, name, start_mm, end_mm):
         n=replace(template.n, ids=(name + "-n",), start_m=(start_mm / 1e3, template.n.start_m[1]),
                   end_m=(end_mm / 1e3, template.n.end_m[1])),
     )
+
+
+def _candidate_table(before, limits, preferred_pair, preferred_path, preferred_sections):
+    """Synthetic electrical assessments on the complete real O01 screening grid."""
+    original = before.snapshot
+    selected = set(limits.segment_ids)
+    candidates = []
+    preferred_index = None
+    for screened in enumerate_candidates(original, limits):
+        pair = screened.width_nm, screened.gap_nm
+        if screened.status == CandidateStatus.REJECTED:
+            candidates.append(screened)
+            continue
+        if any(r.startswith("MANUAL_REVIEW:") for r in screened.reasons):
+            candidates.append(replace(screened, reasons=("SYNTHETIC_UNMODELED_TRANSITION",)))
+            continue
+        if pair == preferred_pair:
+            preferred_index = len(candidates)
+            path, results = preferred_path, preferred_sections
+        else:
+            path = replace(original, segments=tuple(
+                replace(s, width_m=pair[0] / 1e9, gap_m=pair[1] / 1e9) if s.id in selected else s
+                for s in original.segments
+            ))
+            results = synthetic_section_results(path)
+        response = _frequency(path, before.setup, results).frequency
+        deviations = [abs(r.values.zdiff_ohm - limits.target_ohm) / limits.target_ohm for r in results]
+        frequency = [i for i, x in enumerate(response.frequency_hz)
+                     if limits.band is None or limits.band.start_hz <= x <= limits.band.stop_hz]
+        reflection = max(abs(response.sdd11[i]) for i in frequency)
+        transmission = min(abs(response.sdd21[i]) for i in frequency)
+        band = limits.band
+        violation = (max(deviations) > limits.max_impedance_rel_error
+                     or (band is not None and band.min_return_loss_db is not None
+                         and reflection > 0 and -20 * log10(reflection) < band.min_return_loss_db)
+                     or (band is not None and band.max_insertion_loss_db is not None
+                         and max(0.0, -20 * log10(transmission)) > band.max_insertion_loss_db))
+        cost = [round(abs(a.width_m - b.width_m) * 1e9) + round(abs(a.gap_m - b.gap_m) * 1e9)
+                for a, b in zip(original.segments, path.segments, strict=True)]
+        if violation or not any(cost):
+            candidates.append(Candidate(*pair, CandidateStatus.REJECTED, ("SYNTHETIC_CONSTRAINT_REJECTION",)))
+        else:
+            score = Score(max(deviations), reflection, sum(x > 0 for x in cost), sum(cost))
+            candidates.append(Candidate(*pair, CandidateStatus.FEASIBLE, (), score))
+    assert preferred_index is not None
+    return Decision(DecisionStatus.CHANGE, tuple(candidates), True, preferred_index)
 
 
 @dataclass(frozen=True)
@@ -183,6 +234,7 @@ class SyntheticK04:
         self, label, snapshot, *, setup=None, mesh=DEFAULT_MESH_POLICY, results=None,
         source_label=None, cap_mutation=None, mode="capture-parent", condition_mutation=None,
         mutate_index=None, raw_mutation=None, overrides=_OPTIONS, original_setup=None, original_mesh=None,
+        sweep_sections=None, response_mutation=None,
     ):
         setup = setup or replace(self.setup, selection=Selection(snapshot.pair))
         results = results if results is not None else synthetic_section_results(snapshot, mesh)
@@ -213,7 +265,18 @@ class SyntheticK04:
         writer.write_json("inputs/selection.json", raw.selection)
         capture = self._finish(writer, cap_label, snapshot, cap_key)
 
-        response = _synthetic_analysis_response(setup)
+        # K04 reads the capture artifact before computing instead of using
+        # an SI object that has not yet undergone v1 mm encoding.
+        model_snapshot = loads(Snapshot, capture.read_bytes("snapshot.json"))
+        source_results = sweep_sections if sweep_sections is not None else results
+        if any(result.status != SectionStatus.CONVERGED for result in source_results):
+            source_results = synthetic_section_results(model_snapshot, mesh)
+        # Respect the actual v1 C01 implementation only where Setup supports
+        # it; don't pretend the test fixture can solve a future model.
+        model_setup = replace(setup, model=replace(setup.model, version="v1"))
+        response = replace(_synthetic_analysis_response(model_snapshot, model_setup, source_results), model=setup.model)
+        if response_mutation:
+            response = response_mutation(response)
         geometry = [
             {
                 "p": {"start_mm": s["p"]["start_mm"], "end_mm": s["p"]["end_mm"]},
@@ -263,22 +326,17 @@ class SyntheticK04:
 
     def plan(
         self, before, key, *, predicted=None, results=None, decision=None, limits=None, parent=None,
-        label="prediction", mutate_decision=None, overwrite_candidate_file=None,
+        label="prediction", mutate_decision=None, overwrite_candidate_file=None, width=127_000,
     ):
         limits = limits or self.limits
-        predicted = predicted or set_neck_width(before.snapshot, 127_000)
+        intended = replace(before.snapshot, segments=tuple(
+            change_width(s, width) if s.id in limits.segment_ids else s for s in before.snapshot.segments
+        ))
+        predicted = predicted or intended
         results = results or synthetic_section_results(predicted)
         if decision is None:
-            frequency = evaluate(predicted, {s.id: r for s, r in zip(predicted.segments, results, strict=True)},
-                                 before.setup).frequency
-            deviation = max(abs(r.values.zdiff_ohm - limits.target_ohm) / limits.target_ohm for r in results)
-            changes = sum(a.width_m != b.width_m for a, b in zip(before.snapshot.segments, predicted.segments))
-            amount = round(sum((abs(a.width_m - b.width_m) + abs(a.gap_m - b.gap_m)) * 1e9
-                               for a, b in zip(before.snapshot.segments, predicted.segments)))
-            decision = Decision(DecisionStatus.CHANGE, (Candidate(
-                127_000, 127_000, CandidateStatus.FEASIBLE, (),
-                Score(deviation, max(map(abs, frequency.sdd11)), changes, amount),
-            ),), True, 0)
+            modeled = results if predicted == intended else synthetic_section_results(intended)
+            decision = _candidate_table(before, limits, (width, 254_000 - width), intended, modeled)
         if mutate_decision:
             decision = mutate_decision(decision)
         writer = self._writer(label)

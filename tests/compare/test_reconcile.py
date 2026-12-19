@@ -7,8 +7,8 @@ import pytest
 
 from jlceda_sipi.compare import comparison_key, reconcile
 from jlceda_sipi.contracts import (
-    ContractError, Decision, DecisionStatus, Diagnostic, Diagnostics, Diff, DiffStatus,
-    SectionStatus, SegmentMatch, Stage, dumps, loads, validate_business,
+    BandLimit, CandidateStatus, ContractError, Decision, DecisionStatus, Diagnostic, Diagnostics,
+    Diff, DiffStatus, SectionStatus, SegmentMatch, Stage, dumps, loads, validate_business,
 )
 from jlceda_sipi.field import solve
 from jlceda_sipi.field.cache import SectionCache
@@ -178,6 +178,7 @@ def test_electrical_and_source_conditions_are_semantic_not_only_a_claimed_key(sy
         setup = replace(setup, sampling=replace(setup.sampling, samples_per_ui=256))
     elif change == "model":
         setup = replace(setup, model=replace(setup.model, version="changed"))
+        code = "UNSUPPORTED_CHANNEL_MODEL"
     elif change == "comparison-algorithm":
         args["condition_mutation"] = lambda x: x["algorithms"].update(channel="not-the-original")
         code = "ANALYSIS_SETTINGS_CHANGED"
@@ -401,8 +402,10 @@ def test_forged_prediction_and_unqualified_actual_have_no_gain(synthetic_k04, ki
         plan_args["overwrite_candidate_file"] = Decision(DecisionStatus.KEEP, (), False)
     elif kind == "score":
         def falsify_score(decision):
-            c, = decision.candidates
-            return replace(decision, candidates=(replace(c, score=replace(c.score, worst_impedance_rel_error=0.05)),))
+            candidates = list(decision.candidates)
+            c = candidates[decision.preferred_index]
+            candidates[decision.preferred_index] = replace(c, score=replace(c.score, worst_impedance_rel_error=0.05))
+            return replace(decision, candidates=tuple(candidates))
         plan_args["mutate_decision"] = falsify_score
     elif kind == "section-index":
         actual_args["mutate_index"] = lambda entries: entries[1].update(segment_id="unrelated")
@@ -415,6 +418,164 @@ def test_forged_prediction_and_unqualified_actual_have_no_gain(synthetic_k04, ki
     plan = f.plan(before, key, **plan_args)
     actual = f.publish_analysis("actual", actual, **actual_args)
     _blocked(_run(f, before, plan, actual), code)
+
+
+_DISPLAY_COLUMNS = (
+    "frequency_hz", "sdd11", "sdd21", "load_over_open", "gamma_in", "insertion_loss_db",
+    "return_loss_db", "infinite_return_loss",
+)
+
+
+@pytest.mark.parametrize("column", ("truncated", "frequency_hz", "sdd11", "sdd21", "load_over_open", "gamma_in"))
+def test_actual_response_must_match_the_full_unrounded_c01_sweep(synthetic_k04, column):
+    f = synthetic_k04
+
+    def corrupt(response):
+        freq = response.frequency
+        if column == "truncated":
+            fields = {name: getattr(freq, name)[:1] for name in _DISPLAY_COLUMNS}
+        else:
+            data = list(getattr(freq, column))
+            if column == "frequency_hz":
+                data[1] += 1
+            else:
+                assert data[1] != 0
+                data[1] *= 1j  # Change the phase without changing the displayed magnitude or dB.
+            fields = {column: tuple(data)}
+        return replace(response, frequency=replace(freq, **fields))
+
+    value = _triple(f, _actual(f, 125_000), actual_options={"response_mutation": corrupt})
+    _blocked(value, "ANALYSIS_RESPONSE_MISMATCH")
+    expected = "frequency_hz" if column == "truncated" else column
+    assert value.diagnostics.items[0].path.startswith(f"/after/response/frequency/{expected}")
+
+
+def test_changed_isolated_section_cannot_borrow_the_old_c01_response(synthetic_k04):
+    f = synthetic_k04
+    actual = _actual(f, 125_000)
+    old_results = f.sections(actual)
+    forged_results = f.sections(actual, overrides={125_000: 101.0})
+    assert old_results[1].values.zdiff_ohm == 130.0
+    assert forged_results[1].values.zdiff_ohm == 101.0
+    # Index, geometry, mesh, both convergence levels and locally consistent
+    # matrices all agree, but the output is not the one those sections give.
+    value = _triple(f, actual, actual_options={"results": forged_results, "sweep_sections": old_results})
+    _blocked(value, "ANALYSIS_RESPONSE_MISMATCH")
+    assert value.diagnostics.items[0].path.startswith("/after/response/frequency/sdd11")
+
+
+def test_before_response_is_equally_bound_to_its_analysis(synthetic_k04):
+    f = synthetic_k04
+    verified = f.publish_analysis("base-reference", f.base)
+    key = f.key(verified)
+    before = f.publish_analysis("before", f.base, results=f.sections(f.base, overrides={85_000: 122.0}),
+                                sweep_sections=verified.results)
+    plan = f.plan(before, key)
+    actual = f.publish_analysis("actual", _actual(f))
+    value = _run(f, before, plan, actual, expected_key=key)
+    _blocked(value, "ANALYSIS_RESPONSE_MISMATCH")
+    assert value.diagnostics.items[0].path.startswith("/before/response/frequency/sdd11")
+
+
+def test_declared_complete_plan_cannot_hide_the_other_eight_pairs(synthetic_k04):
+    f = synthetic_k04
+    before = f.publish_analysis("before", f.base)
+    key = f.key(before)
+
+    def keep_only_preferred(decision):
+        return replace(decision, candidates=(decision.candidates[decision.preferred_index],), preferred_index=0)
+
+    plan = f.plan(before, key, width=100_000, mutate_decision=keep_only_preferred)
+    actual = f.publish_analysis("actual", _actual(f))
+    _blocked(_run(f, before, plan, actual, expected_key=key), "PLAN_CANDIDATE_COVERAGE")
+
+
+def test_declared_complete_plan_cannot_repeat_a_grid_pair(synthetic_k04):
+    f = synthetic_k04
+    before = f.publish_analysis("before", f.base)
+    key = f.key(before)
+
+    def duplicate(decision):
+        return replace(decision, candidates=(*decision.candidates, decision.candidates[0]))
+
+    # A malformed duplicate is refused by K02 before even becoming a K03 plan.
+    with pytest.raises(ContractError, match="DUPLICATE_CANDIDATE"):
+        f.plan(before, key, mutate_decision=duplicate)
+
+
+def test_preferred_must_rank_first_among_full_recorded_feasible_scores(synthetic_k04):
+    f = synthetic_k04
+    before = f.publish_analysis("before", f.base)
+    key = f.key(before)
+    plan = f.plan(before, key, width=100_000)
+    assert len(plan.run.decision.candidates) == 9
+    actual = f.publish_analysis("actual", _actual(f))
+    _blocked(_run(f, before, plan, actual, expected_key=key), "PLAN_PREFERRED_NOT_BEST")
+
+
+@pytest.mark.parametrize("reason", ("SECTION_NOT_CONVERGED:neck", "PENDING_ELECTRICAL"))
+def test_unknown_is_not_a_global_optimum_or_an_unevaluated_grid_seed(synthetic_k04, reason):
+    f = synthetic_k04
+    before = f.publish_analysis("before", f.base)
+    key = f.key(before)
+
+    def add_unknown(decision):
+        return replace(decision, candidates=tuple(
+            replace(c, status=CandidateStatus.UNKNOWN, score=None, reasons=(reason,))
+            if (c.width_nm, c.gap_nm) == (100_000, 154_000) else c for c in decision.candidates
+        ))
+
+    plan = f.plan(before, key, mutate_decision=add_unknown)
+    actual = f.publish_analysis("actual", _actual(f))
+    value = _run(f, before, plan, actual, expected_key=key)
+    if reason == "PENDING_ELECTRICAL":
+        _blocked(value, "PLAN_CANDIDATE_UNFINISHED")
+    else:
+        assert value.status == DiffStatus.COMPARABLE
+        assert value.actual_improvement_frac == 1
+        assert [(d.code, d.blocking) for d in value.diagnostics.items] == [("PLAN_HAS_UNKNOWN_CANDIDATES", False)]
+
+
+@pytest.mark.parametrize("baseline_ohm", (100.0, 110.0))
+def test_baseline_that_meets_every_hard_limit_must_keep(synthetic_k04, baseline_ohm):
+    f = synthetic_k04
+    f.base = f.set_neck_width(f.base, 100_000)
+    before = f.publish_analysis("before", f.base, results=f.sections(f.base, overrides={100_000: baseline_ohm}))
+    key = f.key(before)
+    plan = f.plan(before, key)
+    actual = f.publish_analysis("actual", _actual(f))
+    _blocked(_run(f, before, plan, actual, expected_key=key), "BASELINE_REQUIRES_KEEP")
+
+
+def test_zero_deviation_does_not_prevent_a_needed_process_fix(synthetic_k04):
+    f = synthetic_k04
+    f.limits = replace(f.limits, min_width_nm=100_000)
+    before = f.publish_analysis("before", f.base, results=f.sections(f.base, overrides={85_000: 100.0}))
+    key = f.key(before)
+    plan = f.plan(before, key)
+    actual = f.publish_analysis("actual", _actual(f))
+    value = _run(f, before, plan, actual, expected_key=key)
+    assert value.status == DiffStatus.COMPARABLE
+    assert value.baseline_worst_rel_error == value.actual_worst_rel_error == 0
+    assert value.predicted_improvement_frac is value.actual_improvement_frac is None
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_original_band_limit_is_part_of_keep_decision(synthetic_k04, keep):
+    f = synthetic_k04
+    f.base = f.set_neck_width(f.base, 100_000)
+    f.limits = replace(f.limits, band=BandLimit(0.0, 3e9, min_return_loss_db=40.0))
+    before = f.publish_analysis("before", f.base)
+    key = f.key(before)
+    plan = (f.plan(before, key, predicted=f.base, decision=Decision(DecisionStatus.KEEP, (), False))
+            if keep else f.plan(before, key))
+    actual = f.publish_analysis("actual", _actual(f))
+    value = _run(f, before, plan, actual, expected_key=key)
+    if keep:
+        _blocked(value, "KEEP_BAND_MISMATCH")
+    else:
+        assert value.status == DiffStatus.COMPARABLE
+        assert value.actual_improvement_frac == 1
 
 
 def test_v1_duplicate_role_ids_cannot_be_encoded(synthetic_k04):

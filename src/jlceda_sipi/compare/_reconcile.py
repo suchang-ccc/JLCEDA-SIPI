@@ -2,20 +2,20 @@
 
 from bisect import bisect_left
 from dataclasses import replace
-from fractions import Fraction
-from math import isfinite
+from math import isfinite, log10
 
-from jlceda_sipi.channel.network import evaluate
 from jlceda_sipi.contracts import (
-    CandidateStatus, ContractError, Decision, DecisionStatus, Diagnostic, Diagnostics, Diff,
-    DiffStatus, Limits, MeshPolicy, RunRef, Setup, Snapshot, Stage, to_document,
+    Candidate, CandidateStatus, ContractError, Decision, DecisionStatus, Diagnostic, Diagnostics,
+    Diff, DiffStatus, FrequencyResponse, Limits, MeshPolicy, RunRef, SectionResult, Setup, Snapshot,
+    Stage, to_document,
 )
-from jlceda_sipi.optimize.constraints import normalize_limits
+from jlceda_sipi.optimize.constraints import _interval, _screen, normalize_limits
 from jlceda_sipi.optimize.enumerate import enumerate_candidates
 from jlceda_sipi.storage import LoadedRun, StorageError, comparison_key as storage_key, load_run
 
 from ._evidence import (
-    Analysis, AnalysisEvidence, NormalizationReplay, analysis, error_by_segment, is_sha, present, record, sections,
+    Analysis, AnalysisEvidence, NormalizationReplay, analysis, error_by_segment, is_sha, present,
+    record, replay_frequency, sections,
 )
 from ._geometry import (
     Alignment, align, check_fixed, checked, editable_segments, fail, ids, invariant_geometry,
@@ -146,36 +146,109 @@ def _verify_worst(run: LoadedRun, snapshot: Snapshot, results, deviations: tuple
         fail("WORST_POINT_MISMATCH", path + "/worst_point", "Worst point does not match the indexed section evidence")
 
 
-def _verify_band(snapshot: Snapshot, results, setup: Setup, limits: Limits) -> float:
-    # Only the C01 display band affects the O02 score. Do not synthesize a
-    # predicted eye, or use a potentially rounded report/export for ranking.
-    response = evaluate(snapshot, {s.id: r for s, r in zip(snapshot.segments, results, strict=True)}, setup)
-    frequency = response.frequency
+def _band(frequency: FrequencyResponse, limits: Limits) -> tuple[float, bool]:
+    # O02 derives extrema and dB limits from unrounded C01 complex values.
     band = limits.band
-    if band is None:
-        start, stop = 0, len(frequency.frequency_hz) - 1
-    else:
-        edges = (band.start_hz, band.stop_hz)
-        start, stop = (bisect_left(frequency.frequency_hz, edge) for edge in edges)
-        if any(i == len(frequency.frequency_hz) or frequency.frequency_hz[i] != edge
+    axis = frequency.frequency_hz
+    start, stop = 0, len(axis) - 1
+    if band is not None:
+        edges = band.start_hz, band.stop_hz
+        start, stop = (bisect_left(axis, edge) for edge in edges)
+        if any(i == len(axis) or axis[i] != edge
                for i, edge in zip((start, stop), edges, strict=True)):
             fail("PLAN_BAND_MISMATCH", "/prediction/limits/band", "Prediction band edges must be sampled")
-        for i in range(start, stop + 1):
-            rl, il = frequency.return_loss_db[i], frequency.insertion_loss_db[i]
-            if ((band.min_return_loss_db is not None and rl is not None and rl < band.min_return_loss_db)
-                    or (band.max_insertion_loss_db is not None and (il is None or il > band.max_insertion_loss_db))):
-                fail("PLAN_BAND_MISMATCH", "/prediction/limits/band", "Preferred plan violates its own band limits")
-    return max(abs(s) for s in frequency.sdd11[start:stop + 1])
+    reflected = max(abs(frequency.sdd11[i]) for i in range(start, stop + 1))
+    if band is None:
+        return reflected, True
+    transmitted = min(abs(frequency.sdd21[i]) for i in range(start, stop + 1))
+    rl = None if reflected == 0 else max(0.0, -20 * log10(reflected))
+    il = max(0.0, -20 * log10(transmitted))  # C01 rejects zero transmission.
+    return reflected, not (
+        (band.min_return_loss_db is not None and rl is not None and rl < band.min_return_loss_db)
+        or (band.max_insertion_loss_db is not None and il > band.max_insertion_loss_db)
+    )
 
 
-def _dimension_pair_nm(segment) -> tuple[Fraction, Fraction]:
-    # Use decimal SI input as O01 does; float subtraction followed by
-    # rounding can hide a change or overflow for an extreme but finite input.
-    return (Fraction(str(segment.width_m)) * 1_000_000_000,
-            Fraction(str(segment.gap_m)) * 1_000_000_000)
+def _check_baseline(
+    before: Analysis, limits: Limits, decision: Decision,
+) -> tuple[tuple[int, int], ...]:
+    # Exactly O01/O02's per-original-segment test; original dimensions need
+    # not be members of the search axes when assessing KEEP.
+    interval = _interval(before.snapshot, limits)
+    process_passes = all(
+        _screen((row,), limits, row.width_nm, row.gap_nm).status != CandidateStatus.REJECTED
+        for row in interval
+    )
+    impedance = max(error_by_segment(before.sections, limits.target_ohm, "/before"))
+    impedance_passes = impedance <= limits.max_impedance_rel_error
+    _, band_passes = _band(before.frequency, limits)
+    if decision.status == DecisionStatus.CHANGE:
+        if process_passes and impedance_passes and band_passes:
+            fail("BASELINE_REQUIRES_KEEP", "/prediction/decision",
+                 "The verified original satisfies the process, impedance and band limits")
+    elif not process_passes:
+        fail("KEEP_PROCESS_MISMATCH", "/prediction/limits", "The kept interval violates its fixed process limits")
+    elif not impedance_passes:
+        fail("KEEP_IMPEDANCE_MISMATCH", "/prediction/limits", "The kept route violates the impedance limit")
+    elif not band_passes:
+        fail("KEEP_BAND_MISMATCH", "/prediction/limits/band", "The kept route violates its band limits")
+    return tuple((row.width_nm, row.gap_nm) for row in interval)
 
 
-def _plan(run: LoadedRun, before: Analysis, limits: Limits) -> tuple[Snapshot, tuple, float]:
+def _rank(candidate: Candidate) -> tuple:
+    score = candidate.score
+    return (score.worst_impedance_rel_error, score.worst_sdd11_abs, score.changed_segments,
+            score.total_delta_nm, candidate.width_nm, candidate.gap_nm)
+
+
+def _preferred(
+    original: Snapshot, limits: Limits, decision: Decision, dimensions: tuple[tuple[int, int], ...],
+) -> tuple[Candidate, tuple[Diagnostic, ...]]:
+    path = "/prediction/decision"
+    screen = {(c.width_nm, c.gap_nm): c for c in enumerate_candidates(original, limits)}
+    recorded_pairs = {(c.width_nm, c.gap_nm) for c in decision.candidates}
+    if not decision.complete or len(recorded_pairs) != len(decision.candidates) or recorded_pairs != screen.keys():
+        fail("PLAN_CANDIDATE_COVERAGE", path + "/candidates",
+             "A complete CHANGE must record each O01 grid pair exactly once")
+    feasible = []
+    unknown = 0
+    for i, candidate in enumerate(decision.candidates):
+        w, g = candidate.width_nm, candidate.gap_nm
+        check = screen[w, g]
+        at = f"{path}/candidates/{i}"
+        if check.status == CandidateStatus.REJECTED and candidate.status != CandidateStatus.REJECTED:
+            fail("PLAN_CANDIDATE_PROCESS_MISMATCH", at, "A geometry rejection cannot be feasible or unknown")
+        manual = any(reason.startswith("MANUAL_REVIEW:") for reason in check.reasons)
+        if manual and candidate.status != CandidateStatus.UNKNOWN:
+            fail("PLAN_CANDIDATE_PROCESS_MISMATCH", at, "Unmodeled centerline movement must remain unknown")
+        if candidate.status == CandidateStatus.UNKNOWN:
+            if "PENDING_ELECTRICAL" in candidate.reasons:
+                fail("PLAN_CANDIDATE_UNFINISHED", at, "An unevaluated O01 seed does not complete the O02 search")
+            unknown += 1
+        if candidate.status == CandidateStatus.FEASIBLE:
+            costs = tuple(abs(old_w - w) + abs(old_g - g) for old_w, old_g in dimensions)
+            score = candidate.score
+            if (candidate.reasons or not any(costs) or score.worst_impedance_rel_error > limits.max_impedance_rel_error
+                    or score.changed_segments != sum(v > 0 for v in costs) or score.total_delta_nm != sum(costs)):
+                fail("PLAN_CANDIDATE_SCORE_MISMATCH", at, "Candidate score violates fixed bounds or its exact edit costs")
+            feasible.append(candidate)
+    preferred = decision.candidates[decision.preferred_index]
+    if preferred != min(feasible, key=_rank):
+        fail("PLAN_PREFERRED_NOT_BEST", path + "/preferred_index",
+             "Preferred dimensions are not first under O02's recorded unrounded feasible scores")
+    notes = ()
+    if unknown:
+        notes = (Diagnostic(
+            Stage.COMPARE, "PLAN_HAS_UNKNOWN_CANDIDATES", path + "/candidates",
+            f"{unknown} candidate(s) remain unknown; the recommendation is best among verified scores only",
+            blocking=False,
+        ),)
+    return preferred, notes
+
+
+def _plan(
+    run: LoadedRun, before: Analysis, limits: Limits,
+) -> tuple[Snapshot, tuple[SectionResult, ...], float, tuple[Diagnostic, ...]]:
     path = "/prediction"
     parent, metadata = before.run.run, run.run
     if (metadata.parents != (before.run.ref,) or metadata.scope != parent.scope
@@ -197,32 +270,16 @@ def _plan(run: LoadedRun, before: Analysis, limits: Limits) -> tuple[Snapshot, t
     original = before.snapshot
     expected = original
     candidate = None
-    selected = set(limits.segment_ids)
+    notes = ()
+    dimensions = _check_baseline(before, limits, decision)
     if decision.status == DecisionStatus.CHANGE:
-        candidate = decision.candidates[decision.preferred_index]
+        candidate, notes = _preferred(original, limits, decision, dimensions)
         w, g = candidate.width_nm, candidate.gap_nm
-        if w not in limits.width_nm or g not in limits.gap_nm:
-            fail("PLAN_NOT_PERMITTED", path + "/decision", "Preferred dimensions are outside the fixed process grid")
-        # Reuse O01's exact dimension, lock, centerline and manufacturing
-        # screen for just the selected pair, not a second optimization.
-        screened, = enumerate_candidates(original, replace(limits, width_nm=(w,), gap_nm=(g,)))
-        if (screened.status == CandidateStatus.REJECTED
-                or any(reason.startswith("MANUAL_REVIEW:") for reason in screened.reasons)):
-            fail("PLAN_NOT_PERMITTED", path + "/decision", "Preferred plan violates the process or moves unmodeled centerlines")
+        selected = set(limits.segment_ids)
         expected = replace(original, segments=tuple(
             replace(segment, width_m=w / 1_000_000_000, gap_m=g / 1_000_000_000)
             if segment.id in selected else segment for segment in original.segments
         ))
-    else:
-        for segment in (s for s in original.segments if s.id in selected):
-            w, g = _dimension_pair_nm(segment)
-            if w.denominator != 1 or g.denominator != 1:
-                fail("KEEP_PROCESS_MISMATCH", path + "/limits", "The kept dimensions must lie on the integer-nm grid")
-            screened, = enumerate_candidates(original, replace(
-                limits, segment_ids=(segment.id,), width_nm=(int(w),), gap_nm=(int(g),),
-            ))
-            if screened.status == CandidateStatus.REJECTED:
-                fail("KEEP_PROCESS_MISMATCH", path + "/limits", "The kept interval violates its fixed process limits")
     if predicted != expected:
         fail("PREDICTION_GEOMETRY_MISMATCH", path + "/snapshot",
              "Prediction must be the original route with only the preferred O02 dimensions applied")
@@ -232,20 +289,15 @@ def _plan(run: LoadedRun, before: Analysis, limits: Limits) -> tuple[Snapshot, t
     worst = max(deviations)
     if worst > limits.max_impedance_rel_error:
         fail("PLAN_IMPEDANCE_MISMATCH", path + "/decision", "Predicted impedance violates the plan's own tolerance")
-    reflected = _verify_band(predicted, results, setup, limits)
+    reflected, band_passes = _band(replay_frequency(predicted, results, setup, path + "/response"), limits)
+    if not band_passes:
+        fail("PLAN_BAND_MISMATCH", path + "/limits/band", "Preferred plan violates its own band limits")
     if candidate is not None:
-        cost = []
-        for segment in original.segments:
-            if segment.id in selected:
-                old_w, old_g = _dimension_pair_nm(segment)
-                cost.append(abs(old_w - candidate.width_nm) + abs(old_g - candidate.gap_nm))
         score = candidate.score
         if (not same_dimension(worst, score.worst_impedance_rel_error)
-                or not same_dimension(reflected, score.worst_sdd11_abs)
-                or sum(v > 0 for v in cost) != score.changed_segments or sum(cost) != score.total_delta_nm
-                or not any(cost)):
+                or not same_dimension(reflected, score.worst_sdd11_abs)):
             fail("PREDICTION_SCORE_MISMATCH", path + "/decision", "Preferred score is not supported by its path evidence")
-    return predicted, results, worst
+    return predicted, results, worst, notes
 
 
 def _verify_repeated_sections(*groups) -> None:
@@ -333,7 +385,7 @@ def reconcile(
             if ref.comparison_key != expected or expected != expected_keys[0]:
                 fail("COMPARISON_KEY_MISMATCH", path + "/comparison_key",
                      "The declared key does not match the verified aligned comparison conditions")
-        predicted, plan_sections, predicted_error = _plan(prediction, base, limits)
+        predicted, plan_sections, predicted_error, plan_notes = _plan(prediction, base, limits)
         _verify_repeated_sections(("/before", base.sections), ("/prediction", plan_sections), ("/after", actual.sections))
         _verify_worst(base.run, base.snapshot, base.sections,
                       error_by_segment(base.sections, base.setup.reference_ohm, "/before"), "/before")
@@ -341,8 +393,9 @@ def reconcile(
                       error_by_segment(actual.sections, actual.setup.reference_ohm, "/after"), "/after")
         d0 = max(error_by_segment(base.sections, limits.target_ohm, "/before"))
         observed_error = max(error_by_segment(actual.sections, limits.target_ohm, "/after"))
-        diagnostics = _differences(predicted, observed)
-        status = DiffStatus.PLAN_MISMATCH if diagnostics.items else DiffStatus.COMPARABLE
+        mismatches = _differences(predicted, observed)
+        status = DiffStatus.PLAN_MISMATCH if mismatches.items else DiffStatus.COMPARABLE
+        diagnostics = Diagnostics((*plan_notes, *mismatches.items))
         if d0 == 0:
             return Diff(status, *refs, matches, d0, predicted_error, observed_error,
                         improvement_unavailable_reason="Baseline worst relative impedance deviation is zero.",
