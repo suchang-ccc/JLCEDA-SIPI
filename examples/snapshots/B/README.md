@@ -15,3 +15,6 @@ $b02Inputs = Join-Path ([IO.Path]::GetTempPath()) ("sipi-b02-" + [guid]::NewGuid
 输出含 `B0/`、`Bwrong/`、`B1/` 和 [四个 C 变体](../C/README.md)。每个目录有 `raw.json`、`selection.json` 和 `limits.json`；共享 `overrides.json` 包含 D04 所需的 GND 参考网、回流检查矩形（m）、零附加边距和显式同 Dk 等效涂层来源。无额外补参或覆铜确认。直接调用 D04 Python 接口时，将 JSON 的 `return_band_m` 数组转换为 `(xmin, ymin, xmax, ymax)` 元组；K04 CLI 的 JSON 读取会做此转换。
 
 脚本**不生成 Snapshot、计算曲线、优化结果、复验 Diff 或原生工程**。专项测试只确认契约、几何、穷举尺寸、反向端口、锁段、错误版工艺、来源校验和不覆盖等夹具条件，未运行产品求解或比较。后续联调需对每一版独立从其 `raw.json` 归一化，固定同一 Setup 和模型，位置以 `s2` 及其 P/N 图元映射为准；不得以候选修改内存代替 B1 输入。实板、人工测量和独立现场读取仍待补齐，不能签 G01–G06。
+
+另见[独立 Q1 设计对照](../../boards/B/reference.md)。参考脚本不参与输入生成或产品计算。
+它说明了为什么 Bwrong 和 B1 的全链最坏偏差可能相同，而两者的工艺结论和尺寸复验必须不同。
