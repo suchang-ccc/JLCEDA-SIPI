@@ -351,9 +351,11 @@ def normalize(raw: RawBoard, overrides: Mapping[str, object] | None = None) -> S
     It must contain every selected segment's full P/N copper envelope. Both
     the rectangle and all margin-expanded envelopes require actual copper;
     neither substitutes for the other. These checks do not establish ground
-    connections outside the checked region. Coverage is not buffered or
-    snapped to hide a gap; a numerically unresolved coincident edge at a
-    projected cut can be conservatively rejected.
+    connections outside the checked region. An exactly equivalent, continuous
+    same-width footprint can be checked jointly without merging snapshot
+    segments. Coverage is not buffered or snapped to hide a gap; if exact
+    equivalence is unavailable, a numerically unresolved coincident edge may
+    still be conservatively rejected.
 
     Optional ``layer_overrides`` maps a used layer ID to ``{"source": label,
     "er": Dk, "thickness_m": metres}``: at least one numeric field, only for

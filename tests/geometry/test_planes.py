@@ -327,17 +327,66 @@ def test_rotated_return_band_uses_oriented_trace_sides_not_axis_aligned_extent()
     _issue(_run(replace(raw, pours=(notched,))), "PLANE_GAP")
 
 
-@needs_geometry
-def test_exact_sloping_common_edge_does_not_require_gap_filling_tolerance():
+def _exact_sloping_fixture():
     # Coordinates independently constructed with the 3-4-5 basis, device origin (9, 7) mm.
     # Local span is x in [0,10] mm and y in [-.2,.7] mm (trace half-width .1 + margin .1).
     direction = (((9, 7), (15, 15)), ((8.6, 7.3), (14.6, 15.3)))
     contour = ((9.16, 6.88), (15.16, 14.88), (14.44, 15.42), (8.44, 7.42))
-    raw = _board(direction=direction, pours=(_pour(fills=(Polygon(contour),)),))
+    return _board(direction=direction, pours=(_pour(fills=(Polygon(contour),)),)), contour
+
+
+@needs_geometry
+def test_exact_sloping_common_edge_does_not_require_gap_filling_tolerance():
+    raw, contour = _exact_sloping_fixture()
     assert isinstance(_run(raw), Snapshot)
     # Move only the P-side boundary inward by 0.1 µm; a real narrow gap cannot pass.
     slit = ((9.15992, 6.88006), (15.15992, 14.88006), *contour[2:])
     _issue(_run(replace(raw, pours=(_pour(fills=(Polygon(slit),)),))), "PLANE_GAP")
+
+
+@pytest.mark.parametrize("split_sides", [("p",), ("n",), ("p", "n")])
+@needs_geometry
+def test_exact_common_edge_coverage_survives_physically_equivalent_resegmentation(split_sides):
+    raw, contour = _exact_sloping_fixture()
+    p, n = raw.lines
+    p_split = (11.55, 10.4)  # local P x=4.25 mm
+    n_split = (11.15, 10.7) if split_sides == ("n",) else (12.5, 12.5)  # N x=4.25 / 6.5 mm
+    ps = ((replace(p, id="p-first", end=p_split), replace(p, id="p-last", start=p_split))
+          if "p" in split_sides else (p,))
+    ns = ((replace(n, id="n-first", start=n_split, locked=False), replace(n, id="n-last", end=n_split))
+          if "n" in split_sides else (n,))
+    resegmented = replace(raw, lines=(*ps, *ns))
+    single, result = _run(raw), _run(resegmented)
+    assert isinstance(single, Snapshot) and isinstance(result, Snapshot), result
+    # v1 does not promise a bit-for-bit coordinate round-trip for arbitrary
+    # projected floats. It must retain the original D03 evidence and identities.
+    assert not validate_business(loads(Snapshot, dumps(result))).blocking
+    expected = {
+        ("p",): (("p-first", "n-line", True), ("p-last", "n-line", True)),
+        ("n",): (("p-line", "n-first", False), ("p-line", "n-last", True)),
+        ("p", "n"): (("p-first", "n-first", False), ("p-last", "n-first", False), ("p-last", "n-last", True)),
+    }[split_sides]
+    assert tuple((s.p.ids[0], s.n.ids[0], s.locked) for s in result.segments) == expected
+    assert tuple(s.id for s in result.segments) == tuple(f"s{i}" for i in range(1, len(expected) + 1))
+    assert all(s.plane == "verified" and "jointly covered by exact same-width band s1" in s.evidence
+               for s in result.segments)
+    assert result.segments[0].p.start_m == single.segments[0].p.start_m
+    assert result.segments[-1].n.end_m == single.segments[0].n.end_m
+    slit = ((9.15992, 6.88006), (15.15992, 14.88006), *contour[2:])
+    _issue(_run(replace(resegmented, pours=(_pour(fills=(Polygon(slit),)),))), "PLANE_GAP")
+
+
+@needs_geometry
+def test_exact_same_width_proof_cannot_join_raw_seams_without_copper():
+    raw, _ = _exact_sloping_fixture()
+    p, n = raw.lines
+    # The 0.01 µm gap is far below the node quantization tolerance but does
+    # not disappear when establishing actual continuity of the route.
+    p_first = replace(p, id="p-first", end=(11.55, 10.4))
+    p_last = replace(p, id="p-last", start=(11.550006, 10.400008))
+    result = _run(replace(raw, lines=(p_first, p_last, n)))
+    assert isinstance(result, Diagnostics) and result.blocking
+    assert any(i.code in {"PROJECTION_GAP", "UNPAIRED"} for i in result.items), result
 
 
 @needs_geometry

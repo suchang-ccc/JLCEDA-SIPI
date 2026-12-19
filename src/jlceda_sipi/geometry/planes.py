@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import groupby
 import json
 import math
 from typing import TYPE_CHECKING
 
 from jlceda_sipi.contracts import RawPour, Stage
 
-from .topology import _issue
+from .topology import _cross, _dot, _issue, _sub
 
 if TYPE_CHECKING:
     from shapely import Geometry, STRtree
@@ -179,28 +180,65 @@ def _prepare_plane(raw, layer_index, net, confirmation, raw_sha256, axes, shp, i
                   tuple(patches), shp.STRtree([p.shape for p in patches]))
 
 
-def _captured_corners(section, margin_m, line_refs, axes):
+def _captured_leg(sections, side, line_refs, axes):
+    """Prove that this scope uses one exact uniform straight, not just near-coincident cuts."""
+    traces = tuple(getattr(section, side) for section in sections)
+    if any(len(trace.ids) != 1 for trace in traces):
+        return None
+    ids = tuple(id_ for id_, _ in groupby(trace.ids[0] for trace in traces))
+    if len(set(ids)) != len(ids):
+        return None
+
+    cursor = first = direction = width = None
+    for id_ in ids:
+        _, line = line_refs[id_]
+        a, b = line.start, line.end
+        if cursor is None:
+            start = traces[0].start_m
+            if axes.point(b) == start:
+                a, b = b, a
+            elif axes.point(a) != start:
+                # An interior projected endpoint isn't an exact raw anchor.
+                return None
+        elif b == cursor:
+            a, b = b, a
+        elif a != cursor:
+            return None  # Do not bridge even a near-coincident raw seam.
+        cursor = b
+        start, end = (tuple(Fraction(str(c)) for c in point) for point in (a, b))
+        step, w = _sub(end, start), Fraction(str(line.width))
+        if direction is None:
+            first, direction, width = start, step, w
+        elif width != w or _cross(direction, step) != 0 or _dot(direction, step) <= 0:
+            return None
+    if axes.point(cursor) == traces[-1].end_m:
+        return first, end, width
+    return None
+
+
+def _captured_corners(sections, margin_m, line_refs, axes):
     """When provable, transform exact captured-unit corners identically to fill vertices."""
+    spans = tuple(_captured_leg(sections, side, line_refs, axes) for side in ("p", "n"))
+    if any(span is None for span in spans):
+        return None
+    if len(sections) > 1:
+        (a, b, pw), (c, d, nw) = spans
+        axis = _sub(b, a)
+        # The union of the original segment bands is this single band only
+        # for equal widths and identical, transversely aligned leg spans.
+        if pw != nw or axis != _sub(d, c) or _dot(axis, _sub(c, a)) != 0:
+            return None
+
     scale = Fraction(str(axes.scale))
     margin = Fraction(str(margin_m)) / scale
     corners = []
-    for trace in (section.p, section.n):
-        if len(trace.ids) != 1:
-            return None
-        _, line = line_refs[trace.ids[0]]
-        a, b = line.start, line.end
-        endpoints = (trace.start_m, trace.end_m)
-        anchors = (axes.point(a), axes.point(b))
-        if endpoints != anchors and endpoints != anchors[::-1]:
-            # A D03 projected cut is not necessarily an original raw vertex.
-            return None
-        a, b = (tuple(Fraction(str(c)) for c in point) for point in (a, b))
+    for a, b, width in spans:
         dx, dy = b[0] - a[0], b[1] - a[1]
         length2 = dx * dx + dy * dy
         num, den = math.isqrt(length2.numerator), math.isqrt(length2.denominator)
         if not num or num * num != length2.numerator or den * den != length2.denominator:
             return None
-        radius = Fraction(str(line.width)) / 2 + margin
+        radius = width / 2 + margin
         factor = radius / Fraction(num, den)
         ox, oy = -dy * factor, dx * factor
         for x, y in (a, b):
@@ -227,22 +265,25 @@ def _captured_corners(section, margin_m, line_refs, axes):
     for corner in chain(points) + chain(reversed(points)):
         try:
             coords = tuple(float(c) for c in corner)
-        except OverflowError:
+            if tuple(Fraction(str(c)) for c in coords) != corner:
+                return None
+            vertices.append(axes.point(coords))
+        except (OverflowError, ValueError):
             return None
-        if tuple(Fraction(str(c)) for c in coords) != corner:
-            return None
-        vertices.append(axes.point(coords))
     return vertices
+
+
+def _valid_band(band):
+    if not band.is_valid or not 0 < band.area < math.inf:
+        raise ValueError("Return band requires a finite, valid positive-area footprint")
+    return band
 
 
 def _band(section, margin_m, line_refs, axes, shp):
     """Hull of both finite-width trace projections, expanded transverse to routing."""
-    corners = _captured_corners(section, margin_m, line_refs, axes)
-    band = (shp.MultiPoint(_projected_corners(section, margin_m)).convex_hull
-            if corners is None else shp.Polygon(corners))
-    if not band.is_valid or not 0 < band.area < math.inf:
-        raise ValueError("Return band requires a finite, valid positive-area footprint")
-    return band
+    corners = _captured_corners((section,), margin_m, line_refs, axes)
+    return _valid_band(shp.MultiPoint(_projected_corners(section, margin_m)).convex_hull
+                       if corners is None else shp.Polygon(corners))
 
 
 def _projected_corners(section, margin_m):
@@ -264,6 +305,48 @@ def _projected_corners(section, margin_m):
     return corners
 
 
+def _projected_groups(sections, margin_m, rectangle, line_refs, axes, shp, issues):
+    """Prefer an exact common band only for a provably unchanged physical route."""
+    groups = []
+    for _, peers in groupby(sections, key=lambda s: (s.layer, s.width_m)):
+        sections_at_width = tuple(peers)
+        corners = bare_corners = None
+        if len(sections_at_width) > 1:
+            corners = _captured_corners(sections_at_width, margin_m, line_refs, axes)
+            if rectangle is not None and corners is not None:
+                bare_corners = (corners if margin_m == 0 else
+                                _captured_corners(sections_at_width, 0, line_refs, axes))
+        if corners is not None and (rectangle is None or bare_corners is not None):
+            groups.append((sections_at_width, corners, bare_corners))
+        else:
+            groups.extend(((section,), None, None) for section in sections_at_width)
+
+    projected = []
+    for group, corners, bare_corners in groups:
+        section = group[0]
+        legs = tuple(dict.fromkeys(id_ for s in group for id_ in s.p.ids + s.n.ids))
+        path = f"/lines/{line_refs[section.p.ids[0]][0]}"
+        label = section.id if len(group) == 1 else f"exact same-width band {section.id}–{group[-1].id}"
+        try:
+            band = (_band(section, margin_m, line_refs, axes, shp) if corners is None
+                    else _valid_band(shp.Polygon(corners)))
+            if rectangle is not None:
+                bare = (_valid_band(shp.Polygon(bare_corners)) if bare_corners is not None else
+                        band if margin_m == 0 else _band(section, 0, line_refs, axes, shp))
+                if not rectangle.covers(bare):
+                    issues.append(_issue(
+                        "INVALID_RETURN_BAND", "/overrides/return_band_m",
+                        f"{label}: declared board rectangle must contain the complete projected P/N copper envelope",
+                        *legs,
+                    ))
+                    continue
+        except (ValueError, OverflowError, shp.errors.ShapelyError) as exc:
+            issues.append(_issue("INVALID_RETURN_BAND", path, str(exc), *legs))
+            continue
+        projected.append((group, label, legs, path, band))
+    return projected if len(projected) == len(groups) else None
+
+
 def _check_planes(sections, planes, margin_m, rectangle_m, line_refs, axes, shp, issues):
     """Check every oriented segment and optional board rectangle on every plane."""
     rect_path = "/overrides/return_band_m"
@@ -278,26 +361,8 @@ def _check_planes(sections, planes, margin_m, rectangle_m, line_refs, axes, shp,
             issues.append(_issue("INVALID_RETURN_BAND", rect_path, str(exc), *route_ids))
             return None
 
-    projected = []
-    for section in sections:
-        legs = section.p.ids + section.n.ids
-        path = f"/lines/{line_refs[section.p.ids[0]][0]}"
-        try:
-            band = _band(section, margin_m, line_refs, axes, shp)
-            if rectangle is not None:
-                bare = band if margin_m == 0 else _band(section, 0, line_refs, axes, shp)
-                if not rectangle.covers(bare):
-                    issues.append(_issue(
-                        "INVALID_RETURN_BAND", rect_path,
-                        f"{section.id}: declared board rectangle must contain the complete projected P/N copper envelope",
-                        *legs,
-                    ))
-                    continue
-        except (ValueError, OverflowError, shp.errors.ShapelyError) as exc:
-            issues.append(_issue("INVALID_RETURN_BAND", path, str(exc), *legs))
-            continue
-        projected.append((section.id, legs, path, band))
-    if len(projected) != len(sections):
+    projected = _projected_groups(sections, margin_m, rectangle, line_refs, axes, shp, issues)
+    if projected is None:
         return None
 
     rectangle_evidence = ""
@@ -311,11 +376,38 @@ def _check_planes(sections, planes, margin_m, rectangle_m, line_refs, axes, shp,
 
     state = "user-confirmed" if any(plane.confirmed is not None for plane in planes) else "verified"
     results = []
-    for section_id, legs, path, band in projected:
-        verified = _all_planes(section_id, legs, path, band, planes, shp, issues)
-        if verified is not None and rectangle_evidence is not None:
-            results.append((state, f"D04 {section_id}: full P/N copper envelope plus {margin_m!r} m on each outer "
-                                   f"side, over the routed segment projection; {verified}{rectangle_evidence}"))
+    for group, label, legs, path, band in projected:
+        group_issues = []
+        verified = _all_planes(label, legs, path, band, planes, shp, group_issues)
+        if verified is None:
+            # A failing exact full-band check never passes, even if a
+            # projected calculation misses the gap. The latter can still
+            # localize a real failure to a specific D03 interval.
+            localized = []
+            if len(group) > 1:
+                for section in group:
+                    at = f"/lines/{line_refs[section.p.ids[0]][0]}"
+                    ids = section.p.ids + section.n.ids
+                    try:
+                        local_band = _band(section, margin_m, line_refs, axes, shp)
+                    except (ValueError, OverflowError, shp.errors.ShapelyError):
+                        continue
+                    _all_planes(section.id, ids, at, local_band, planes, shp, localized)
+            # Match the issue after its group/segment label, preserving
+            # separate causes on different reference layers at one raw path.
+            def key(issue):
+                return issue.code, issue.path, issue.message.partition(": ")[2]
+
+            explained = {key(i) for i in localized}
+            issues.extend(localized)
+            issues.extend(i for i in group_issues if key(i) not in explained)
+            continue
+        if rectangle_evidence is not None:
+            shared = f"; jointly covered by {label}" if len(group) > 1 else ""
+            for section in group:
+                results.append((state, f"D04 {section.id}: full P/N copper envelope plus {margin_m!r} m on each "
+                                       f"outer side, over the routed segment projection{shared}; "
+                                       f"{verified}{rectangle_evidence}"))
     return tuple(results) if len(results) == len(sections) else None
 
 
