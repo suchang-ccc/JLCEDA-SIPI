@@ -264,35 +264,77 @@ def _projected_corners(section, margin_m):
     return corners
 
 
-def _check_planes(section, planes, margin_m, line_refs, axes, shp, issues):
-    """Return per-plane evidence only if all planes cover this entire D03 interval."""
-    legs = section.p.ids + section.n.ids
-    path = f"/lines/{line_refs[section.p.ids[0]][0]}"
-    try:
-        band = _band(section, margin_m, line_refs, axes, shp)
-    except (ValueError, OverflowError, shp.errors.ShapelyError) as exc:
-        issues.append(_issue("INVALID_RETURN_BAND", path, str(exc), *legs))
+def _check_planes(sections, planes, margin_m, rectangle_m, line_refs, axes, shp, issues):
+    """Check every oriented segment and optional board rectangle on every plane."""
+    rect_path = "/overrides/return_band_m"
+    rectangle = None
+    if rectangle_m is not None:
+        route_ids = tuple(dict.fromkeys(id_ for s in sections for id_ in s.p.ids + s.n.ids))
+        try:
+            rectangle = shp.box(*rectangle_m)
+            if not rectangle.is_valid or not 0 < rectangle.area < math.inf:
+                raise ValueError("The declared board return rectangle has no finite positive footprint")
+        except (ValueError, OverflowError, shp.errors.ShapelyError) as exc:
+            issues.append(_issue("INVALID_RETURN_BAND", rect_path, str(exc), *route_ids))
+            return None
+
+    projected = []
+    for section in sections:
+        legs = section.p.ids + section.n.ids
+        path = f"/lines/{line_refs[section.p.ids[0]][0]}"
+        try:
+            band = _band(section, margin_m, line_refs, axes, shp)
+            if rectangle is not None:
+                bare = band if margin_m == 0 else _band(section, 0, line_refs, axes, shp)
+                if not rectangle.covers(bare):
+                    issues.append(_issue(
+                        "INVALID_RETURN_BAND", rect_path,
+                        f"{section.id}: declared board rectangle must contain the complete projected P/N copper envelope",
+                        *legs,
+                    ))
+                    continue
+        except (ValueError, OverflowError, shp.errors.ShapelyError) as exc:
+            issues.append(_issue("INVALID_RETURN_BAND", path, str(exc), *legs))
+            continue
+        projected.append((section.id, legs, path, band))
+    if len(projected) != len(sections):
         return None
 
+    rectangle_evidence = ""
+    if rectangle is not None:
+        label = f"declared board return rectangle {rectangle_m!r} m (x-right, y-up)"
+        verified = _all_planes(label, route_ids, rect_path, rectangle, planes, shp, issues)
+        if verified is None:
+            rectangle_evidence = None
+        else:
+            rectangle_evidence = f"; {label}: {verified}"
+
+    state = "user-confirmed" if any(plane.confirmed is not None for plane in planes) else "verified"
+    results = []
+    for section_id, legs, path, band in projected:
+        verified = _all_planes(section_id, legs, path, band, planes, shp, issues)
+        if verified is not None and rectangle_evidence is not None:
+            results.append((state, f"D04 {section_id}: full P/N copper envelope plus {margin_m!r} m on each outer "
+                                   f"side, over the routed segment projection; {verified}{rectangle_evidence}"))
+    return tuple(results) if len(results) == len(sections) else None
+
+
+def _all_planes(label, legs, path, band, planes, shp, issues):
     evidence = []
     for plane in planes:
         try:
-            result = _check_band(section.id, legs, path, plane, band, shp, issues)
+            result = _check_band(label, legs, path, plane, band, shp, issues)
         except (ValueError, OverflowError, shp.errors.ShapelyError) as exc:
             issues.append(_issue("INVALID_FILL_GEOMETRY", path,
-                                 f"{section.id}: {plane.label} could not be checked: {exc}", *legs))
+                                 f"{label}: {plane.label} could not be checked: {exc}", *legs))
         else:
             if result is not None:
                 evidence.append(result)
-    if len(evidence) != len(planes):
-        return None
-    state = "user-confirmed" if any(plane.confirmed is not None for plane in planes) else "verified"
-    return state, (f"D04 {section.id}: full P/N copper envelope plus {margin_m!r} m on each outer "
-                   "side, over the routed segment projection; " + "; ".join(evidence))
+    return "; ".join(evidence) if len(evidence) == len(planes) else None
 
 
-def _check_band(segment_id, legs, path, plane, band, shp, issues):
-    label = f"{segment_id}: {plane.label}"
+def _check_band(label, legs, path, plane, band, shp, issues):
+    label = f"{label}: {plane.label}"
     local = [plane.patches[i] for i in sorted(plane.index.query(band, predicate="intersects"))]
     foreign = [p for p in local if p.fill.pour.net != plane.net]
     if foreign:

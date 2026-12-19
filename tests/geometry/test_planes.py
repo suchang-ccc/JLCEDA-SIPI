@@ -236,6 +236,82 @@ def test_explicit_transverse_margin_reaches_beyond_copper():
     _issue(_run(raw, return_margin_m=0.00003), "PLANE_GAP")
 
 
+_DECLARED_RECTANGLE = (-0.0008, -0.0005, 0.0108, 0.0014)
+
+
+@needs_geometry
+def test_declared_board_rectangle_supplements_and_is_bound_to_segment_evidence():
+    raw = _board()
+    result = _snapshot(_run(raw, return_band_m=_DECLARED_RECTANGLE))
+    evidence = result.segments[0].evidence
+    assert f"declared board return rectangle {_DECLARED_RECTANGLE!r} m (x-right, y-up)" in evidence
+    assert "0.0001 m on each outer side" in evidence
+    assert "POURED 'copper'" in evidence
+    reflected = replace(raw, x_positive="left", y_positive="down")
+    xmin, ymin, xmax, ymax = _DECLARED_RECTANGLE
+    _snapshot(_run(reflected, return_band_m=(-xmax, -ymax, -xmin, -ymin)))
+
+
+@pytest.mark.parametrize("shape", [
+    Polygon(_PLANE.outline, (_ring(10.2, 0.15, 10.4, 0.28),)),
+    Polygon(((-1, -1), (11, -1), (11, 0.15), (10.2, 0.15), (10.2, 0.28),
+             (11, 0.28), (11, 2), (-1, 2))),
+])
+@needs_geometry
+def test_declared_rectangle_catches_holes_and_notches_beyond_the_segment_end(shape):
+    raw = _board(pours=(_pour(fills=(shape,)),))
+    _snapshot(_run(raw))
+    item = _issue(_run(raw, return_band_m=_DECLARED_RECTANGLE), "PLANE_GAP",
+                  ids=("copper", "p-line", "n-line"))
+    assert "declared board return rectangle" in item.message
+
+
+@needs_geometry
+def test_valid_rectangle_cannot_reduce_the_existing_transverse_check():
+    raw = _board(pours=(_pour(fills=(Polygon(_ring(-1, -0.11, 11, 0.61)),)),))
+    narrow = (-0.0005, -0.000109, 0.0105, 0.000609)
+    _snapshot(_run(raw, return_margin_m=0, return_band_m=narrow))
+    item = _issue(_run(raw, return_band_m=narrow), "PLANE_GAP", ids=("p-line", "n-line"))
+    assert item.message.startswith("s1: ref:GND:")
+
+
+@pytest.mark.parametrize(("bounds", "path"), [
+    ((0, 0, float("nan"), 1), "/overrides/return_band_m/2"),
+    ((0, 0, 1, float("inf")), "/overrides/return_band_m/3"),
+    ((1, 0, 0, 1), "/overrides/return_band_m"),
+    ((0, 0, 0, 1), "/overrides/return_band_m"),
+    ((0, 0, 1, 0), "/overrides/return_band_m"),
+    ((0, 0, 1), "/overrides/return_band_m"),
+])
+def test_malformed_declared_return_rectangle_is_an_option_fault(bounds, path):
+    _issue(_run(_board(), return_band_m=bounds), "INVALID_NORMALIZATION_OPTION", path=path)
+
+
+@pytest.mark.parametrize("bounds", [
+    (0.10, 0.10, 0.11, 0.11),              # disjoint
+    (-0.001, -0.001, 0.011, 0.000501),     # N centerline included, but not N copper edge
+    (-0.001, -0.001, 0.009, 0.001),        # part of longitudinal projection omitted
+])
+@needs_geometry
+def test_declared_rectangle_must_enclose_the_full_routed_pair(bounds):
+    _issue(_run(_board(), return_band_m=bounds), "INVALID_RETURN_BAND",
+           path="/overrides/return_band_m", ids=("p-line", "n-line"))
+
+
+@needs_geometry
+def test_declared_rectangle_cannot_replace_unknown_evidence_or_skip_stripline_upper_plane():
+    unresolved = _board(pours=(_pour(fills=(), status="unknown", outline=_PLANE.outline),))
+    result = _run(unresolved, return_band_m=_DECLARED_RECTANGLE)
+    _issue(result, "UNKNOWN_PLANE", ids=("p-line", "n-line", "copper"))
+    assert any(i.code == "UNKNOWN_PLANE" and "declared board return rectangle" in i.message for i in result.items)
+    strip = _stripline()
+    upper, lower = strip.pours
+    cut = Polygon(_PLANE.outline, (_ring(10.2, 0.15, 10.4, 0.28),))
+    item = _issue(_run(replace(strip, pours=(replace(upper, fills=(cut,)), lower)),
+                       return_band_m=_DECLARED_RECTANGLE), "PLANE_GAP", ids=("upper", "p-line", "n-line"))
+    assert "declared board return rectangle" in item.message and "11:GND" in item.message
+
+
 @needs_geometry
 def test_rotated_return_band_uses_oriented_trace_sides_not_axis_aligned_extent():
     def oriented(ring):

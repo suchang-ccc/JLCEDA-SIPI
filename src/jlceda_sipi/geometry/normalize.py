@@ -30,6 +30,7 @@ class _Material:
 class _Options:
     net: str
     margin_m: float
+    return_band_m: tuple[float, float, float, float] | None
     materials: dict[str, _Material]
     coat: tuple[float, str] | None
     confirmations: dict[str, _Confirmation]
@@ -59,25 +60,23 @@ def _options(overrides, issues):
             return {}
         return value
 
-    def keys(value, path, allowed, required=()):
+    def keys(value, path, allowed):
         for field in value:
             if field not in allowed:
                 add(_pointer(path, field) if _text(field) else path, "Unknown normalization option")
-        for field in required:
-            if field not in value:
-                add(_pointer(path, field), "This normalization option is required")
 
-    def number(value, path, *, minimum, strictly=False):
+    def number(value, path, *, minimum=None, strictly=False):
         if type(value) in (float, int):
             try:
                 numeric = float(value)
             except OverflowError:
                 pass
             else:
-                if math.isfinite(numeric) and (numeric > minimum if strictly else numeric >= minimum):
+                if math.isfinite(numeric) and (
+                        minimum is None or (numeric > minimum if strictly else numeric >= minimum)):
                     return numeric
         op = "greater than" if strictly else "at least"
-        add(path, f"Expected a finite number {op} {minimum}")
+        add(path, "Expected a finite number" if minimum is None else f"Expected a finite number {op} {minimum}")
         return None
 
     def text(value, path):
@@ -88,9 +87,24 @@ def _options(overrides, issues):
 
     root = "/overrides"
     data = mapping({} if overrides is None else overrides, root)
-    keys(data, root, {"reference_net", "return_margin_m", "layer_overrides", "coat", "confirmed_planes"})
+    keys(data, root,
+         {"reference_net", "return_margin_m", "return_band_m", "layer_overrides", "coat", "confirmed_planes"})
     net = text(data.get("reference_net"), root + "/reference_net")
     margin = number(data.get("return_margin_m"), root + "/return_margin_m", minimum=0)
+    return_band = None
+    if "return_band_m" in data:
+        at = root + "/return_band_m"
+        bounds = data["return_band_m"]
+        if not isinstance(bounds, tuple) or len(bounds) != 4:
+            add(at, "Expected (xmin, ymin, xmax, ymax) in D03-normalized board metres")
+        else:
+            corners = tuple(number(v, f"{at}/{i}") for i, v in enumerate(bounds))
+            if all(v is not None for v in corners):
+                xmin, ymin, xmax, ymax = corners
+                if xmin < xmax and ymin < ymax:
+                    return_band = corners
+                else:
+                    add(at, "The return rectangle requires xmin < xmax and ymin < ymax")
 
     materials = {}
     at = root + "/layer_overrides"
@@ -141,7 +155,7 @@ def _options(overrides, issues):
             confirmations[layer] = _Confirmation(**info, parent_ids=parents)
 
     if not issues:
-        return _Options(net, margin, materials, coat, confirmations)
+        return _Options(net, margin, return_band, materials, coat, confirmations)
     return None
 
 
@@ -331,7 +345,15 @@ def normalize(raw: RawBoard, overrides: Mapping[str, object] | None = None) -> S
     and ``return_margin_m`` (nonnegative extra width on each *outer* edge of
     the P/N copper envelope, over each routed segment's projected length).
     Zero explicitly checks the entire copper-to-copper envelope with no extra
-    width. Verification does not establish ground connections outside this band.
+    width. Optional ``return_band_m=(xmin,ymin,xmax,ymax)`` declares an
+    additional closed rectangle in D03-normalized board coordinates (metres,
+    x-right and y-up, independent of the input unit or cross-section mirror).
+    It must contain every selected segment's full P/N copper envelope. Both
+    the rectangle and all margin-expanded envelopes require actual copper;
+    neither substitutes for the other. These checks do not establish ground
+    connections outside the checked region. Coverage is not buffered or
+    snapped to hide a gap; a numerically unresolved coincident edge at a
+    projected cut can be conservatively rejected.
 
     Optional ``layer_overrides`` maps a used layer ID to ``{"source": label,
     "er": Dk, "thickness_m": metres}``: at least one numeric field, only for
@@ -390,20 +412,18 @@ def normalize(raw: RawBoard, overrides: Mapping[str, object] | None = None) -> S
     planes = tuple(_prepare_plane(raw, i, options.net, options.confirmations.get(raw.layers[i].id),
                                   raw_sha256, axes, shp, issues) for i in layout.reference_indices)
     line_refs = {line.id: (i, line) for i, line in enumerate(raw.lines)}
-    segments = []
-    for section in sections:
-        plane = _check_planes(section, planes, options.margin_m, line_refs, axes, shp, issues)
-        if plane is not None:
-            state, evidence = plane
-            segments.append(Segment(section.id, section.p, section.n, section.width_m, section.gap_m,
-                                    section.locked, state, evidence))
+    coverage = _check_planes(sections, planes, options.margin_m, options.return_band_m, line_refs, axes, shp, issues)
     if any(issue.blocking for issue in issues):
         return Diagnostics(tuple(dict.fromkeys(issues)))
+    segments = tuple(
+        Segment(section.id, section.p, section.n, section.width_m, section.gap_m, section.locked, state, evidence)
+        for section, (state, evidence) in zip(sections, coverage, strict=True)
+    )
 
     snapshot = Snapshot(
         SnapshotSource(raw.kind, raw.board_id, raw.revision, raw.coordinates_unit,
                        raw.editor_version, raw.input_sha256),
-        paired.pair, stack, tuple(segments), (),
+        paired.pair, stack, segments, (),
     )
     try:
         to_document(snapshot)
