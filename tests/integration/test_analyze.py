@@ -1,0 +1,502 @@
+"""K04 integration on synthetic inputs only. No editor, network or hardware."""
+
+from collections import Counter
+import csv
+from dataclasses import replace
+from hashlib import sha256
+from importlib.util import find_spec
+from io import StringIO
+import json
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from jlceda_sipi.channel import network
+from jlceda_sipi.cli import main
+from jlceda_sipi.contracts import (
+    Diagnostics, MeshPolicy, Polygon, RawBoard, Response, RunStatus, SectionResult, SectionStatus,
+    Setup, Snapshot, dumps, loads, to_document,
+)
+from jlceda_sipi.pipeline import analysis
+from jlceda_sipi.report import render
+from jlceda_sipi.storage import RunWriter, StorageError, comparison_key, file_sha256, load_run
+
+
+EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
+NECK = EXAMPLES / "design/neck.snapshot.json"
+SETUP = EXAMPLES / "contracts/setup.v1.json"
+MESH = EXAMPLES / "contracts/mesh-policy.v1.json"
+RAW = EXAMPLES / "contracts/raw-board.v1.json"
+OPTIONS = (b'{  "reference_net":"GND", "return_margin_m": 0,\n'
+           b'   "coat": {"source": "Synthetic fixture; no coat", "thickness_m":0}}\n')
+needs_geometry = pytest.mark.skipif(find_spec("shapely") is None, reason="requires the geometry extra")
+
+
+def _args(*args):
+    return list(map(str, args))
+
+
+def _command(capsys, *args):
+    code = main(_args(*args))
+    streams = capsys.readouterr()
+    summary = json.loads(streams.out)
+    assert bool(streams.err) == bool(code)
+    return code, summary
+
+
+def _analysis(capsys, out, *args, setup=SETUP):
+    return _command(capsys, "analyze", "--setup", setup, "--out", out, *args)
+
+
+def _paths(loaded):
+    return {artifact.path for artifact in loaded.run.artifacts}
+
+
+def _codes(loaded):
+    return {item.code for item in loaded.run.diagnostics.items if item.blocking}
+
+
+def _unexpected(*args, **kwargs):
+    pytest.fail("This stage must not be invoked")
+
+
+def _input_file(path, text):
+    path.write_bytes(text if isinstance(text, bytes) else dumps(text).encode("utf-8"))
+    return path
+
+
+def _raw_board_test_fixture():
+    """Contract fixture plus exact invented pad polygons for D03 contact."""
+    raw = loads(RawBoard, RAW.read_bytes())
+
+    def with_copper(pad):
+        x, y = pad.center
+        item = Polygon(((x - 4, y - 2), (x + 4, y - 2), (x + 4, y + 2), (x - 4, y + 2)))
+        return replace(pad, copper=(item,))
+
+    return replace(raw, pads=tuple(map(with_copper, raw.pads)))
+
+
+def test_real_neck_replays_exact_inputs_and_exposes_curve_and_section_evidence(tmp_path, capsys, monkeypatch):
+    sources = {}
+    for example in (SETUP, MESH, NECK):
+        data = example.read_bytes()
+        file = _input_file(tmp_path / example.name, data)
+        sources[file] = data
+    read_bytes = Path.read_bytes
+    reads = Counter()
+
+    def count_input(path):
+        if path in sources:
+            reads[path] += 1
+        return read_bytes(path)
+
+    real_solve = analysis.solve
+    solves = []
+
+    def observe_real_solve(section, mesh, *, refine, cache):
+        assert refine and isinstance(cache, analysis.SectionCache)
+        solves.append((section, cache))
+        return real_solve(section, mesh, refine=refine, cache=cache)
+
+    monkeypatch.setattr(Path, "read_bytes", count_input)
+    monkeypatch.setattr(analysis, "solve", observe_real_solve)
+    monkeypatch.setattr(subprocess, "run", _unexpected)
+    out = tmp_path / "neck"
+    setup_file, mesh_file, snapshot_file = sources
+    code, summary = _analysis(
+        capsys, out, "--snapshot", snapshot_file, "--mesh", mesh_file, setup=setup_file,
+    )
+    run = load_run(out)
+    assert code == 0 and summary["status"] == "COMPLETE"
+    assert summary["manifest_sha256"] == run.manifest_sha256
+    assert summary["comparison_key"] == run.run.comparison_key
+    assert run.run.scope == "selected-path" and not run.run.parents
+    assert run.run.adapter_version is None and run.run.decision is None
+    assert len(solves) == 2 and solves[0][0] != solves[1][0] and solves[0][1] is solves[1][1]
+    assert reads == {path: 1 for path in sources}
+    for name, file in zip(("setup.json", "mesh.json", "snapshot.json"), sources, strict=True):
+        assert run.read_bytes(f"inputs/{name}") == sources[file]
+        assert read_bytes(file) == sources[file]
+    assert run.read_bytes("snapshot.json") == sources[snapshot_file]
+    assert json.loads(run.read_bytes("analysis.json")) == {
+        "version": "1.0", "mode": "snapshot", "mesh_source": "file",
+    }
+
+    index = json.loads(run.read_bytes("section-index.json"))
+    assert index["version"] == "1.0"
+    assert [row["segment_id"] for row in index["segments"]] == ["in", "neck", "out"]
+    first, middle, last = [row["section_path"] for row in index["segments"]]
+    assert first == last and first != middle
+    assert {p for p in _paths(run) if p.startswith("sections/")} == {first, middle}
+    by_segment = {
+        row["segment_id"]: loads(SectionResult, run.read_bytes(row["section_path"]))
+        for row in index["segments"]
+    }
+    for result in by_segment.values():
+        assert result.status == SectionStatus.CONVERGED and result.values is not None
+        assert f"sections/{result.section_key}.json" in {first, middle}
+        assert result.mesh == loads(MeshPolicy, sources[mesh_file])
+        assert {level.boundary for level in result.levels} == {"base", "expanded"}
+    point = run.run.worst_point
+    assert (point.segment_id, point.primitive_ids) == ("neck", ("P2", "N2"))
+    assert point.impedance_ohm == by_segment["neck"].values.zdiff_ohm
+    assert point.impedance_ohm > by_segment["in"].values.zdiff_ohm
+    assert point.deviation_rel == abs(point.impedance_ohm - 100) / 100
+
+    response = loads(Response, run.read_bytes("response.json"))
+    setup = loads(Setup, sources[setup_file])
+    snapshot = loads(Snapshot, sources[snapshot_file])
+    replay_frequency = network.evaluate(snapshot, by_segment, setup).frequency
+    assert response.frequency == replay_frequency
+    assert response.timebase and response.tdr and response.eye
+    assert any("neck" in window.segment_ids for window in response.tdr.windows)
+    assert len(response.eye.phase_s) == 129 and len(response.eye.traces_v) == 254
+
+    def rows(name):
+        return list(csv.DictReader(StringIO(run.read_bytes(name).decode("utf-8"))))
+
+    sdd, tdr, eye = (rows(name) for name in ("sdd.csv", "tdr.csv", "eye.csv"))
+    assert len(sdd) == len(replay_frequency.frequency_hz) == 1191
+    assert float(sdd[-1]["frequency_hz"]) == replay_frequency.frequency_hz[-1]
+    for row, sample in zip(sdd, replay_frequency.sdd21, strict=True):
+        assert complex(float(row["sdd21_re"]), float(row["sdd21_im"])) == sample
+    assert len(tdr) == len(response.tdr.time_s)
+    assert [float(row["time_s"]) for row in tdr] == list(response.tdr.time_s)
+    assert [float(row["rho"]) for row in tdr] == list(response.tdr.rho)
+    assert [float(row["impedance_ohm"]) if row["impedance_ohm"] else None for row in tdr] == list(
+        response.tdr.impedance_ohm
+    )
+    assert len(eye) == 254 * 129
+    assert (int(eye[-1]["ui_index"]), float(eye[-1]["phase_s"]), float(eye[-1]["differential_v"])) == (
+        253, response.eye.phase_s[-1], response.eye.traces_v[-1][-1],
+    )
+    conditions = json.loads(run.read_bytes("conditions.json"))
+    assert comparison_key(conditions) == run.run.comparison_key
+    assert conditions["scope"] == "selected-path-analysis-v1"
+    assert conditions["setup"] == to_document(setup)
+    assert conditions["stack"] == to_document(snapshot)["stack"]
+    assert conditions["algorithms"]["section_solver"] == by_segment["neck"].solver_version
+    assert conditions["criteria"] == {"impedance_reference_ohm": 100, "eye_threshold_v": 0.25}
+    assert [row["width_mm"] for row in conditions["geometry"]] == [0.127, 0.085, 0.127]
+    html = render(run)
+    assert "运行完成 · 未提供优化决策" in html and "neck" in html and middle in html
+
+    original_digest = run.manifest_sha256
+    code, second = _analysis(capsys, out, "--snapshot", snapshot_file, setup=setup_file)
+    assert code == 2 and second["manifest_sha256"] is None
+    assert second["diagnostics"]["items"][0]["code"] == "OUTPUT_EXISTS"
+    assert load_run(out).manifest_sha256 == original_digest
+    assert len(solves) == 2
+
+    changed = _input_file(tmp_path / "changed-setup.json", replace(setup, load_ohm=120))
+    another = tmp_path / "changed"
+    code, summary = _analysis(capsys, another, "--snapshot", snapshot_file, setup=changed)
+    repeat = load_run(another)
+    assert code == 0 and summary["status"] == "COMPLETE"
+    assert repeat.run.comparison_key != run.run.comparison_key
+    assert repeat.run.id != run.run.id
+    assert loads(MeshPolicy, repeat.read_bytes("mesh.json")) == loads(MeshPolicy, sources[mesh_file])
+    assert "inputs/mesh.json" not in _paths(repeat)
+    changed_response = loads(Response, repeat.read_bytes("response.json"))
+    assert changed_response.frequency.sdd21 == response.frequency.sdd21
+    assert changed_response.frequency.load_over_open != response.frequency.load_over_open
+    assert changed_response.tdr.rho != response.tdr.rho
+
+
+@pytest.mark.parametrize(("case", "code", "reason"), [
+    ("missing-material", 2, "MISSING_FIELD"),
+    ("unknown-plane", 2, "REFERENCE_NOT_CONTINUOUS"),
+    ("reversed-port", 2, "CHANNEL_PORT_MISMATCH"),
+    ("missing-file", 3, "INPUT_IO"),
+])
+def test_invalid_paths_never_enter_field_or_channel(tmp_path, capsys, monkeypatch, case, code, reason):
+    source, setup = json.loads(NECK.read_bytes()), json.loads(SETUP.read_bytes())
+    if case == "missing-material":
+        del source["stack"]["er"]
+    elif case == "unknown-plane":
+        source["segments"][1]["plane"] = "unknown"
+    elif case == "reversed-port":
+        for leg in setup["selection"]["pair"].values():
+            leg["from_pad"], leg["to_pad"] = leg["to_pad"], leg["from_pad"]
+    source_path = tmp_path / "snapshot.json"
+    if case != "missing-file":
+        source_path.write_text(json.dumps(source), encoding="utf-8")
+    setup_path = _input_file(tmp_path / "selected-setup.json", json.dumps(setup).encode())
+    monkeypatch.setattr(analysis, "solve", _unexpected)
+    monkeypatch.setattr(analysis.channel, "evaluate", _unexpected)
+    out = tmp_path / "failure"
+    status, summary = _analysis(capsys, out, "--snapshot", source_path, setup=setup_path)
+    assert status == code and summary["status"] != "COMPLETE"
+    with pytest.raises(StorageError, match="not complete"):
+        load_run(out)
+    run = load_run(out, allow_incomplete=True)
+    assert reason in _codes(run)
+    assert not any(p.startswith("sections/") for p in _paths(run))
+    assert not {"sdd.csv", "tdr.csv", "eye.csv", "section-index.json", "response.json", "conditions.json"} & _paths(run)
+    assert run.run.worst_point is None and run.run.decision is None and run.run.comparison_key is None
+
+
+def test_failed_refinement_has_its_own_index_and_no_channel(tmp_path, capsys, monkeypatch):
+    mesh = replace(loads(MeshPolicy, MESH.read_bytes()), max_dof=16)
+    mesh_path = _input_file(tmp_path / "limited.json", mesh)
+    monkeypatch.setattr(analysis.channel, "evaluate", _unexpected)
+    out = tmp_path / "limited-run"
+    code, summary = _analysis(capsys, out, "--snapshot", NECK, "--mesh", mesh_path)
+    assert code == 3 and summary["status"] == "PARTIAL"
+    run = load_run(out, allow_incomplete=True)
+    index = json.loads(run.read_bytes("section-index.json"))
+    assert len(index["segments"]) == 3
+    assert len({row["section_path"] for row in index["segments"]}) == 2
+    for row in index["segments"]:
+        result = loads(SectionResult, run.read_bytes(row["section_path"]))
+        assert result.status == SectionStatus.NOT_CONVERGED and result.values is None
+        assert result.diagnostics.blocking
+    assert len([item for item in run.run.diagnostics.items if item.code == "SECTION_NOT_CONVERGED"]) == 3
+    assert "response.json" not in _paths(run) and "conditions.json" not in _paths(run)
+
+
+def test_tdr_source_restriction_is_not_silently_bypassed(tmp_path, capsys):
+    snapshot = loads(Snapshot, NECK.read_bytes())
+    setup = replace(loads(Setup, SETUP.read_bytes()), source_ohm=105)
+    snap_path = _input_file(tmp_path / "short.json", replace(snapshot, segments=snapshot.segments[:1]))
+    setup_path = _input_file(tmp_path / "mismatch.json", setup)
+    out = tmp_path / "mismatch"
+    code, summary = _analysis(capsys, out, "--snapshot", snap_path, setup=setup_path)
+    run = load_run(out, allow_incomplete=True)
+    assert code == 2 and summary["status"] == "PARTIAL"
+    assert _codes(run) == {"TDR_SOURCE_NOT_MATCHED"}
+    assert not {"response.json", "sdd.csv", "tdr.csv", "eye.csv"} & _paths(run)
+
+
+def _fake_project(directory, raw):
+    """Two invented boards with precise saved-route records for D01 discovery."""
+    pcb = directory / "pcb"
+    pcb.mkdir(parents=True)
+    index = directory / "project.eprj3"
+    index.write_text("{}", encoding="utf-8")
+    for label in ("a", "b"):
+        records = [
+            ({"type": "DOCHEAD"}, {"docType": "PCB", "uuid": f"doc-{label}"}),
+            ({"type": "META", "id": "META"}, {"title": f"test-only-{label}"}),
+        ]
+        for item in raw.lines:
+            records.append(({"type": "LINE", "id": item.id}, {
+                "netName": item.net, "layerId": 1, "width": item.width, "locked": item.locked,
+                "startX": item.start[0], "startY": item.start[1], "endX": item.end[0], "endY": item.end[1],
+            }))
+        (pcb / f"{label}.epcb2").write_text("".join(
+            f"{json.dumps(header)}||{json.dumps(payload)}|\n" for header, payload in records
+        ), encoding="utf-8")
+    return index
+
+
+class FakeReadOnlyTransport:
+    """Synthetic subprocess result only; a call outside list/invoke fails the test."""
+
+    def __init__(self, project, raw):
+        self.project = project
+        self.calls = []
+        self.selection = to_document(raw.selection)["pair"]
+        source = (project.parent / "pcb/b.epcb2").read_text(encoding="utf-8")
+        record = to_document(raw)
+        pads = record["pads"]
+        for pad in pads:
+            del pad["layers"], pad["copper"]
+            pad.update(layer=1, shape=["RECT", 8, 4, 0], rotation=0, special=[], hole=None)
+        lines = [line | {"layer": 1} for line in record["lines"]]
+        self.result = {
+            "before": ["test-project", "doc-b", "test-tab"], "after": ["test-project", "doc-b", "test-tab"],
+            "source": source, "source_after": source, "pair": self.selection, "version": "4.1.test.k04",
+            "coordinates_unit": "mil", "x_positive": "right", "y_positive": "up",
+            "stack": {"unit": "mm", "layers": [
+                {"layerId": layer_id, "kind": item.kind, "permittivity": item.er,
+                 "thickness": item.thickness, "zIndex": i}
+                for i, (layer_id, item) in enumerate(zip((1, 10, 2), raw.layers, strict=True))
+            ]},
+            "pads": pads, "lines": lines, "arcs": [], "vias": [],
+            "pours": [{"id": "fill", "layer": 2, "net": "GND", "parent_id": "parent",
+                       "fills": [{"id": "unverified-copper"}]}],
+            "errors": [],
+        }
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(argv[:4])
+        assert argv[0] == "lceda-pro" and not kwargs.get("shell")
+        if argv[1:] == ["session", "list"]:
+            result = [{"id": "fixture-session", "projectPath": str(self.project)}]
+        else:
+            assert argv[1:5] == ["invoke", "--session", "fixture-session", "--code-file"]
+            assert Path(argv[5]).name == "read.js"
+            assert argv[6] == "--args" and json.loads(argv[7]) == {"pair": self.selection, "uuid": "doc-b"}
+            assert argv[8] == "--timeout"
+            result = self.result
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "value": result}).encode())
+
+
+def _capture(capsys, index, selection, overrides, out, *, board_uuid="doc-b"):
+    return _command(capsys, "capture", "--session", "fixture-session", "--project", index,
+                    "--board-uuid", board_uuid, "--board-file", "pcb/b.epcb2",
+                    "--selection", selection, "--overrides", overrides, "--out", out)
+
+
+@needs_geometry
+def test_d01_read_only_transport_selects_explicit_board_and_preserves_unknown_plane(tmp_path, capsys, monkeypatch):
+    raw = _raw_board_test_fixture()
+    index = _fake_project(tmp_path / "project", raw)
+    selection = _input_file(tmp_path / "selection.json", raw.selection)
+    overrides = _input_file(tmp_path / "overrides.json", OPTIONS)
+    fake = FakeReadOnlyTransport(index, raw)
+    monkeypatch.setattr(subprocess, "run", fake)
+    monkeypatch.setattr(analysis, "solve", _unexpected)
+    monkeypatch.setattr(analysis.channel, "evaluate", _unexpected)
+    source_files = (index, index.parent / "pcb/a.epcb2", index.parent / "pcb/b.epcb2")
+    before = [file_sha256(path) for path in source_files]
+
+    unsafe = index.parent / "must-not-be-created"
+    code, summary = _capture(capsys, index.parent, selection, overrides, unsafe)
+    assert code == 2 and not unsafe.exists()
+    assert summary["diagnostics"]["items"][0]["code"] == "UNSAFE_OUTPUT" and not fake.calls
+    code, summary = _capture(capsys, index, selection, overrides, tmp_path / "wrong", board_uuid="doc-a")
+    assert code == 2 and summary["diagnostics"]["items"][0]["code"] == "BOARD_MISMATCH" and not fake.calls
+
+    out = tmp_path / "read"
+    code, summary = _capture(capsys, index, selection, overrides, out)
+    assert code == 2 and summary["status"] == "PARTIAL"
+    assert fake.calls == [
+        ["lceda-pro", "session", "list"], ["lceda-pro", "invoke", "--session", "fixture-session"],
+        ["lceda-pro", "session", "list"],
+    ]
+    assert [file_sha256(path) for path in source_files] == before
+    captured = load_run(out, allow_incomplete=True)
+    assert "UNKNOWN_PLANE" in _codes(captured)
+    assert "snapshot.json" not in _paths(captured) and "response.json" not in _paths(captured)
+    assert captured.read_bytes("inputs/raw.json") == captured.read_bytes("raw.json")
+    assert captured.read_bytes("inputs/overrides.json") == OPTIONS
+    assert captured.read_bytes("inputs/selection.json") == selection.read_bytes()
+    capture_record = json.loads(captured.read_bytes("capture.json"))
+    assert (capture_record["board_uuid"], capture_record["board_file"]) == ("doc-b", "pcb/b.epcb2")
+    assert capture_record["before"] == capture_record["after"] == {"index_sha256": before[0], "board_sha256": before[2]}
+    assert "fixture-session" not in captured.read_bytes("capture.json").decode()
+    assert str(index) not in captured.read_bytes("capture.json").decode()
+
+    rejected = tmp_path / "rejected-capture"
+    code, _ = _analysis(capsys, rejected, "--capture", out)
+    assert code == 3 and len(fake.calls) == 3
+    assert _codes(load_run(rejected, allow_incomplete=True)) == {"INVALID_CAPTURE_PARENT"}
+
+
+@needs_geometry
+def test_complete_capture_parent_is_offline_and_cannot_hide_a_changed_raw_plane(tmp_path, capsys, monkeypatch):
+    raw = _raw_board_test_fixture()
+    index = _fake_project(tmp_path / "project", raw)
+    selection = _input_file(tmp_path / "selection.json", raw.selection)
+    overrides = _input_file(tmp_path / "overrides.json", OPTIONS)
+    calls = []
+
+    def verified_projection_test_double(session, selected):
+        # D01 currently cannot supply checked final polygons from the editor.
+        # This explicit substitute exercises a future valid capture, not a
+        # production claim that these synthetic polygons came from D01.
+        assert session.session_id == "fixture-session" and session.board.document.uuid == "doc-b"
+        assert selected == raw.selection
+        calls.append(session)
+        return replace(raw, kind="jlceda-cli", revision=session.board.document.state_sha256,
+                       editor_version="synthetic-test-double", board_id=sha256(b"test board").hexdigest(),
+                       input_sha256=sha256(b"test projection").hexdigest())
+
+    monkeypatch.setattr(analysis, "read_editor", verified_projection_test_double)
+    monkeypatch.setattr(subprocess, "run", _unexpected)
+    captured_path = tmp_path / "capture"
+    code, summary = _capture(capsys, index, selection, overrides, captured_path)
+    assert code == 0 and summary["status"] == "COMPLETE" and len(calls) == 1
+    parent = load_run(captured_path)
+    selected_raw = loads(RawBoard, parent.read_bytes("inputs/raw.json"))
+    snapshot = loads(Snapshot, parent.read_bytes("snapshot.json"))
+    assert analysis.replay_normalization(selected_raw, OPTIONS) == snapshot
+    assert parent.run.adapter_version == "d01-read-v1" and snapshot.source.input_sha256 == selected_raw.input_sha256
+
+    monkeypatch.setattr(analysis, "read_editor", _unexpected)
+    monkeypatch.setattr(analysis, "discover", _unexpected)
+    child_path = tmp_path / "replayed"
+    code, summary = _analysis(capsys, child_path, "--capture", captured_path)
+    assert code == 0 and summary["status"] == "COMPLETE"
+    child = load_run(child_path)
+    assert child.run.parents == (parent.ref,) and child.run.adapter_version == parent.run.adapter_version
+    assert child.read_bytes("snapshot.json") == parent.read_bytes("snapshot.json")
+    assert json.loads(child.read_bytes("analysis.json"))["mode"] == "capture-parent"
+    assert not {"capture.json", "raw.json", "inputs/raw.json"} & _paths(child)
+
+    raw_path = _input_file(tmp_path / "exported.json", parent.read_bytes("raw.json"))
+    offline_path = tmp_path / "offline"
+    code, summary = _analysis(capsys, offline_path, "--raw", raw_path, "--overrides", overrides)
+    assert code == 0 and summary["status"] == "COMPLETE"
+    offline = load_run(offline_path)
+    assert offline.read_bytes("raw.json") == offline.read_bytes("inputs/raw.json") == raw_path.read_bytes()
+    assert offline.read_bytes("inputs/overrides.json") == OPTIONS
+    assert not offline.run.parents and offline.run.adapter_version is None and "capture.json" not in _paths(offline)
+    assert json.loads(offline.read_bytes("analysis.json"))["mode"] == "raw"
+    assert offline.run.comparison_key == child.run.comparison_key
+    assert offline.read_bytes("response.json") == child.read_bytes("response.json")
+
+    # Even a valid *new* K03 manifest is not proof that a snapshot was derived
+    # from its claimed raw inputs. Keep the captured snapshot and labels, but
+    # replace the actual recorded copper with unknown-plane evidence.
+    forged_path = tmp_path / "inconsistent-test-parent"
+    writer = RunWriter(forged_path)
+    changed_raw = replace(selected_raw, pours=(replace(selected_raw.pours[0], fill_status="unknown", fills=()),))
+    for path in sorted(_paths(parent) - {"diagnostics.json"}):
+        data = dumps(changed_raw).encode() if path in {"raw.json", "inputs/raw.json"} else parent.read_bytes(path)
+        writer.write_bytes(path, data)
+    writer.finish(replace(parent.run, id="inconsistent-test-parent", artifacts=()))
+    assert load_run(forged_path).run.status is RunStatus.COMPLETE
+
+    monkeypatch.setattr(analysis, "solve", _unexpected)
+    monkeypatch.setattr(analysis.channel, "evaluate", _unexpected)
+    for attempted in (forged_path, offline_path):
+        rejected_path = tmp_path / f"rejected-{attempted.name}"
+        code, _ = _analysis(capsys, rejected_path, "--capture", attempted)
+        rejected = load_run(rejected_path, allow_incomplete=True)
+        assert code == 3 and not rejected.run.parents
+        expected = "UNKNOWN_PLANE" if attempted == forged_path else "INVALID_CAPTURE_PARENT"
+        assert expected in _codes(rejected)
+        assert not {"snapshot.json", "response.json"} & _paths(rejected)
+
+    (captured_path / "snapshot.json").write_bytes(parent.read_bytes("snapshot.json") + b" ")
+    invalid = tmp_path / "rejected-tampered"
+    code, _ = _analysis(capsys, invalid, "--capture", captured_path)
+    assert code == 3 and _codes(load_run(invalid, allow_incomplete=True)) == {"INVALID_CAPTURE_PARENT"}
+
+
+@needs_geometry
+def test_missing_raw_dk_keeps_only_source_evidence_and_d04_diagnostics(tmp_path, capsys, monkeypatch):
+    good = _raw_board_test_fixture()
+    bad = replace(good, layers=(good.layers[0], replace(good.layers[1], er=None), good.layers[2]))
+    path = _input_file(tmp_path / "bad-raw.json", bad)
+    overrides = _input_file(tmp_path / "options.json", b'{"reference_net":"GND", "return_margin_m":0}')
+    monkeypatch.setattr(analysis, "solve", _unexpected)
+    monkeypatch.setattr(analysis.channel, "evaluate", _unexpected)
+    out = tmp_path / "missing-dk"
+    code, summary = _analysis(capsys, out, "--raw", path, "--overrides", overrides)
+    assert code == 2 and summary["status"] == "PARTIAL"
+    result = load_run(out, allow_incomplete=True)
+    assert "MISSING_DK" in _codes(result)
+    assert any(item.path == "/layers/1/er" for item in result.run.diagnostics.items)
+    assert {"raw.json", "inputs/raw.json", "inputs/overrides.json"} <= _paths(result)
+    assert not {"snapshot.json", "response.json", "section-index.json"} & _paths(result)
+
+
+@pytest.mark.parametrize("options", [
+    b'{"reference_net":"GND","reference_net":"GND"}',
+    b'{"reference_net":"\\ud800","return_margin_m":0}',
+    b'{"reference_net":"GND","return_margin_m":1' + b'0' * 400 + b'}',
+    b'{"reference_net":"GND","return_margin_m":1e-999}',
+])
+def test_options_decoder_reports_invalid_json_without_traceback(tmp_path, capsys, options):
+    problem = analysis.replay_normalization(_raw_board_test_fixture(), options)
+    assert isinstance(problem, Diagnostics) and problem.blocking
+    assert problem.items[0].code == "INVALID_JSON_OBJECT" and problem.items[0].path == "/overrides"
+    file = _input_file(tmp_path / "options.json", options)
+    code, summary = _analysis(capsys, tmp_path / "failure", "--raw", RAW, "--overrides", file)
+    assert code == 2 and summary["diagnostics"] == to_document(problem)
