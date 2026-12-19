@@ -18,7 +18,9 @@ SHA256 = "b27aba4d79a3ee83056a1f2cf493f435e27368b7bfa8eaf8b5ee1bc317178aba"
 # distinct from the file digest above and the D01 input_sha256.
 PCB_UUID = "8549831a35e597f3"
 PCB_SHA256 = "7050016bff60bb08b6f359a6f0662d7b4e560a39bc9e5191611bca82b74d7937"
+PCB_SIZE = 12453
 RAW_SHA256 = "00f9b93b717e3fa74cf5551f4afb5719d2e453a6dddca0eb731391584d5a0017"
+MAX_WITNESS_BYTES = 64 * 1024
 HERE = Path(__file__).resolve().parent
 
 
@@ -31,8 +33,15 @@ def check_copper_witness(raw, witness_path):
         raise SystemExit("Copper witness mode requires the D01 verifier and K02 copper-witness/1; no fallback.") from None
 
     try:
-        pcb_bytes = sys.stdin.buffer.read()
-        expected = None if witness_path is None else copper.loads(witness_path.read_bytes())
+        # One extra byte ensures a longer input cannot pass by sharing a prefix.
+        pcb_bytes = sys.stdin.buffer.read(PCB_SIZE + 1)
+        expected = None
+        if witness_path is not None:
+            with witness_path.open("rb") as source:
+                witness_bytes = source.read(MAX_WITNESS_BYTES + 1)
+            if len(witness_bytes) > MAX_WITNESS_BYTES:
+                raise SystemExit("Copper witness exceeds the 64 KiB limit for this A example.")
+            expected = copper.loads(witness_bytes)
         witness = verify_copper_source(
             pcb_bytes, raw, pcb_uuid=PCB_UUID, pcb_sha256=PCB_SHA256, raw_sha256=RAW_SHA256, expected=expected,
         )
@@ -59,7 +68,10 @@ def main():
     if args.witness is not None and not args.source_pcb_stdin:
         parser.error("--witness requires --source-pcb-stdin with the original PCB bytes")
     if args.raw is not None:
-        data = args.raw.read_bytes()
+        try:
+            data = args.raw.read_bytes()
+        except OSError:
+            raise SystemExit("Could not read the explicit D02 raw.json.") from None
     else:
         try:
             result = subprocess.run(

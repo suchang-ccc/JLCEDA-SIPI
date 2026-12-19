@@ -43,6 +43,8 @@ def main():
             output = (result.stdout + result.stderr).decode("utf-8")
             if result.returncode != status or marker not in output or (status != 0 and result.stdout):
                 raise SystemExit(f"{label}: expected exit {status} and {marker!r}; got {result.returncode}\n{output}")
+            if status != 0 and ("Traceback" in output or directory in output):
+                raise SystemExit(f"{label}: error exposed a path or traceback")
             print(f"{label}: exit {status}, {marker}")
 
         legacy_marker = "A: D03 candidate s1; D04 UNKNOWN_PLANE at /pours/0/fill_status. No Snapshot or G01 sign-off."
@@ -56,6 +58,9 @@ def main():
         run("attached", witness_marker, args=attached, stdin=pcb_bytes)
         run("missing --raw", "requires --raw", args=("--source-pcb-stdin",), status=2)
         run("witness without PCB", "requires --source-pcb-stdin", args=("--witness", str(sidecar_path)), status=2)
+        missing = str(Path(directory) / "missing.json")
+        run("unreadable raw", "Could not read the explicit D02 raw.json", args=("--raw", missing), status=1)
+        run("unreadable witness", "Could not read", args=(*args, "--witness", missing), stdin=pcb_bytes, status=1)
         run("wrong PCB bytes", "PCB_BINDING_MISMATCH", args=attached, stdin=pcb_bytes + b"\n", status=1)
         raw_path.write_bytes(raw_bytes + b"\n")
         run("wrong raw bytes", "Not the pinned D02 public capture", args=attached, stdin=pcb_bytes, status=1)
@@ -72,6 +77,8 @@ def main():
         run("changed ARC angle", "COPPER_WITNESS_MISMATCH", args=attached, stdin=pcb_bytes, status=1)
         sidecar_path.write_bytes(blob(f"{D02}/poured-source.json"))
         run("D02-only witness is not migrated", "Copper witness rejected:", args=attached, stdin=pcb_bytes, status=1)
+        sidecar_path.write_bytes(encoded.encode("utf-8") + b" " * (64 * 1024))
+        run("oversize witness", "exceeds the 64 KiB limit", args=attached, stdin=pcb_bytes, status=1)
 
 
 if __name__ == "__main__":
