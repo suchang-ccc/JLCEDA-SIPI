@@ -2,6 +2,7 @@
 
 import csv
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
@@ -96,6 +97,10 @@ def test_change_uses_selected_path_and_preserves_original_bytes(tmp_path, capsys
     assert run.read_bytes("inputs/limits.json") == limits_bytes == limits.read_bytes()
     status = json.loads(run.read_bytes("optimization.json"))
     assert status["path_role"] == "prediction" and status["selected_segment_ids"] == ["neck"]
+    assert status["business_artifacts"] == {
+        name: sha256(run.read_bytes(name)).hexdigest()
+        for name in ("inputs/limits.json", "limits.json", "candidates.json")
+    }
     decision = loads(Decision, run.read_bytes("candidates.json"))
     assert decision == run.run.decision and len(decision.candidates) == 9
     preferred = decision.candidates[decision.preferred_index]
@@ -192,6 +197,33 @@ def _republish(before, output, *, files=None, omit=(), **changes):
     return writer.finish(replace(before.run, id="synthetic-test-" + output.name, artifacts=(), **changes))
 
 
+def test_analysis_report_checks_original_setup_without_replaying_physics_or_parents(
+    tmp_path, capsys, baseline, monkeypatch,
+):
+    monkeypatch.setattr(analysis, "_response", _never)
+    monkeypatch.setattr(analysis, "solve", _never)
+    monkeypatch.setattr(analysis, "replay_normalization", _never)
+    output = tmp_path / "report"
+    code, summary = _report(capsys, baseline, output)
+    assert (code, summary["status"]) == (0, "COMPLETE")
+    wrapped = load_run(output)
+    assert wrapped.run.parents == (baseline.ref,)
+    assert "运行完成" in wrapped.read_bytes("report.html").decode()
+
+    # Both setups are valid v1 and this is a freshly published K03 manifest.
+    # Changing only the display setup cannot be allowed to relabel old curves.
+    original_setup = loads(Setup, baseline.read_bytes("inputs/setup.json"))
+    substituted = replace(original_setup, load_ohm=75)
+    stale = _republish(baseline, tmp_path / "stale-analysis",
+                       files={"setup.json": dumps(substituted).encode()})
+    assert load_run(stale.directory, expected=stale.ref) == stale
+    refused = tmp_path / "report-refused"
+    code, summary = _report(capsys, stale, refused)
+    assert (code, summary["status"]) == (3, "FAILED")
+    assert "ANALYSIS_INPUT_MISMATCH" in _codes(summary)
+    assert not (refused / "report.html").exists()
+
+
 @pytest.mark.parametrize(("kind", "reason"), [
     ("setup", "ANALYSIS_INPUT_MISMATCH"),
     ("conditions", "ANALYSIS_CONDITIONS_MISMATCH"),
@@ -227,12 +259,15 @@ def test_manifest_valid_but_inconsistent_analysis_cannot_enter_search(tmp_path, 
     ("limits", "PLAN_INPUT_MISMATCH"), ("decision", "PLAN_INPUT_MISMATCH"),
     ("response", "REPORT_EVIDENCE_MISMATCH"), ("mixed-role", "REPORT_EVIDENCE_MISMATCH"),
     ("missing-marker", "REPORT_EVIDENCE_MISMATCH"),
+    ("business-bytes", "REPORT_EVIDENCE_MISMATCH"), ("missing-note", "REPORT_EVIDENCE_MISMATCH"),
+    ("replaced-note", "REPORT_EVIDENCE_MISMATCH"), ("conflicting-note", "REPORT_EVIDENCE_MISMATCH"),
 ])
 def test_report_refuses_mixed_optimization_evidence_without_recomputation(
     tmp_path, capsys, baseline, plan, monkeypatch, kind, reason,
 ):
     monkeypatch.setattr(analysis, "_response", _never)
     omit = ()
+    metadata = {}
     if kind == "limits":
         restrictions = loads(Limits, plan.read_bytes("limits.json"))
         changes = {"limits.json": dumps(replace(restrictions, target_ohm=111)).encode()}
@@ -244,14 +279,33 @@ def test_report_refuses_mixed_optimization_evidence_without_recomputation(
         changes = {"diff.json": b"{}"}
     elif kind == "missing-marker":
         changes, omit = {}, ("optimization.json",)
+    elif kind == "business-bytes":
+        changes = {"inputs/limits.json": plan.read_bytes("inputs/limits.json") + b"\n"}
+    elif kind.endswith("-note"):
+        changes = {}
+        metadata["diagnostics"] = _alter_role_diagnostics(plan, "PREDICTION_ONLY", kind)
     else:
         changes = {"response.json": baseline.read_bytes("response.json")}
-    mixed = _republish(plan, tmp_path / "wrong-view", files=changes, omit=omit)
+    mixed = _republish(plan, tmp_path / "wrong-view", files=changes, omit=omit, **metadata)
     output = tmp_path / "report-refused"
     code, summary = _report(capsys, mixed, output)
     assert (code, summary["status"]) == (3, "FAILED")
     assert reason in _codes(summary)
     assert not (output / "report.html").exists()
+
+
+def _alter_role_diagnostics(run, code, alteration):
+    note, = (item for item in run.run.diagnostics.items if item.code == code)
+    remaining = tuple(item for item in run.run.diagnostics.items if item != note)
+    if alteration == "replaced-note":
+        remaining += (replace(note, message="This induced wrong role label is not the standard statement"),)
+    elif alteration == "conflicting-note":
+        remaining += (
+            note,
+            Diagnostic(Stage.COMPARE, "ACTUAL_PATH_ONLY", "/comparison.json/path_role",
+                       "Conflicting provenance test injection", blocking=False),
+        )
+    return Diagnostics(remaining)
 
 
 def test_interruption_half_written_tampered_and_output_protection(tmp_path, capsys, baseline, monkeypatch):
@@ -363,9 +417,45 @@ def synthetic_comparison_chain(tmp_path, baseline, plan):
     # Distinct but still explicitly synthetic; no claims about an editor or board.
     actual, actual_capture = _synthetic_capture_chain(tmp_path, "modified", baseline)
     key = comparison_key({"synthetic-test-double": "no capture provenance"})
+    marker = json.loads(plan.read_bytes("optimization.json"))
+    marker["input_mode"] = "capture-parent"  # Wiring only; synthetic snapshot and missing live evidence remain ineligible.
     prediction = _republish(plan, tmp_path / "prediction-double", parents=(before.ref,),
+                            files={"optimization.json": json.dumps(marker).encode()},
                             adapter_version=capture.run.adapter_version, comparison_key=key)
     return before, capture, prediction, actual, actual_capture
+
+
+@pytest.mark.parametrize("case", [
+    "offline-mode", "wrong-role", "stale-display", "business-bytes", "missing-note", "replaced-note",
+    "conflicting-note",
+])
+def test_compare_refuses_republished_plan_with_conflicting_role_or_evidence(
+    tmp_path, capsys, synthetic_comparison_chain, monkeypatch, case,
+):
+    before, capture, prediction, actual, actual_capture = synthetic_comparison_chain
+    marker = json.loads(prediction.read_bytes("optimization.json"))
+    changes, metadata = {}, {}
+    if case == "offline-mode":
+        marker["input_mode"] = "snapshot"
+        metadata["adapter_version"] = None
+    elif case == "wrong-role":
+        marker["path_role"] = "actual"
+    elif case == "stale-display":
+        marker["display_artifacts"]["response.json"] = "0" * 64
+    elif case == "business-bytes":
+        changes["inputs/limits.json"] = prediction.read_bytes("inputs/limits.json") + b"\n"
+    else:
+        metadata["diagnostics"] = _alter_role_diagnostics(prediction, "PREDICTION_ONLY", case)
+    changes["optimization.json"] = json.dumps(marker).encode()
+    invalid = _republish(prediction, tmp_path / "republished-plan", files=changes, **metadata)
+    assert load_run(invalid.directory, expected=invalid.ref) == invalid
+    monkeypatch.setattr(decisions, "_r01", _never)
+    output = tmp_path / "inconsistent-plan"
+    code, summary = _compare(capsys, before, invalid, actual, output,
+                             "--base-capture", capture.directory, "--actual-capture", actual_capture.directory)
+    assert (code, summary["status"], summary["diff"]) == (4, "FAILED", "INCOMPARABLE")
+    assert "PLAN_EVIDENCE_MISMATCH" in _codes(summary)
+    assert not (output / "diff.json").exists()
 
 
 @pytest.mark.parametrize(("status", "expected_code"), [(DiffStatus.PLAN_MISMATCH, 0), (DiffStatus.INCOMPARABLE, 4)])
@@ -381,6 +471,8 @@ def test_compare_publishes_distinct_roles_and_html(tmp_path, capsys, synthetic_c
     assert len(test_double.calls) == 3
     outer = load_run(output, allow_incomplete=True)
     diff = loads(Diff, outer.read_bytes("diff.json"))
+    published = json.loads(outer.read_bytes("comparison.json"))
+    assert published["business_artifacts"] == {"diff.json": sha256(outer.read_bytes("diff.json")).hexdigest()}
     assert outer.run.parents == (diff.before, diff.prediction, diff.after)
     roles = tuple(load_run(output / "roles" / role, expected=ref)
                   for role, ref in (("before", diff.before), ("after", diff.after)))
@@ -395,6 +487,7 @@ def test_compare_publishes_distinct_roles_and_html(tmp_path, capsys, synthetic_c
         # be packaged as a verified actual-revision report by the product.
         assert (code, report_summary["status"]) == (3, "FAILED")
         assert "REPORT_EVIDENCE_MISMATCH" in _codes(report_summary)
+        assert "/roles" in {item["path"] for item in report_summary["diagnostics"]["items"]}
         assert not (html_dir / "report.html").exists()
         html = render(outer)
         assert outer.read_bytes("response.json") == actual.read_bytes("response.json")
@@ -404,6 +497,17 @@ def test_compare_publishes_distinct_roles_and_html(tmp_path, capsys, synthetic_c
         assert loads(Snapshot, outer.read_bytes("snapshot.json")) == loads(Snapshot, actual.read_bytes("snapshot.json"))
         assert "实际改版偏离方案" in html and "方案预测" in html and "均非硬件测量" in html
         assert diff.predicted_improvement_frac != diff.actual_improvement_frac
+        for tag, replacements, metadata in (
+            ("unmarked", {}, {"diagnostics": _alter_role_diagnostics(outer, "ACTUAL_PATH_ONLY", "missing-note")}),
+            ("replaced", {}, {"diagnostics": _alter_role_diagnostics(outer, "ACTUAL_PATH_ONLY", "replaced-note")}),
+            ("changed-diff", {"diff.json": dumps(replace(diff, status=DiffStatus.COMPARABLE)).encode()}, {}),
+        ):
+            republished = _republish(outer, tmp_path / tag, files=replacements, **metadata)
+            refused = tmp_path / (tag + "-report")
+            rc, info = _report(capsys, republished, refused)
+            assert rc == 3 and "REPORT_EVIDENCE_MISMATCH" in _codes(info)
+            assert "/diff.json" in {item["path"] for item in info["diagnostics"]["items"]}
+            assert not (refused / "report.html").exists()
     else:
         assert (code, report_summary["status"]) == (3, "PARTIAL")
         html = load_run(html_dir, allow_incomplete=True).read_bytes("report.html").decode()
@@ -412,7 +516,11 @@ def test_compare_publishes_distinct_roles_and_html(tmp_path, capsys, synthetic_c
 
 def test_invalid_plan_curve_cannot_publish_comparable_diff(tmp_path, capsys, synthetic_comparison_chain, monkeypatch):
     before, capture, prediction, actual, actual_capture = synthetic_comparison_chain
-    invalid = _republish(prediction, tmp_path / "stale-csv", files={"eye.csv": before.read_bytes("eye.csv")})
+    csv_bytes = before.read_bytes("eye.csv")
+    marker = json.loads(prediction.read_bytes("optimization.json"))
+    marker["display_artifacts"]["eye.csv"] = sha256(csv_bytes).hexdigest()
+    invalid = _republish(prediction, tmp_path / "stale-csv",
+                         files={"eye.csv": csv_bytes, "optimization.json": json.dumps(marker).encode()})
     test_double = SyntheticReconciliationTestDouble(DiffStatus.PLAN_MISMATCH)
     monkeypatch.setattr(decisions, "_r01", lambda: test_double)
     output = tmp_path / "compare-refused"

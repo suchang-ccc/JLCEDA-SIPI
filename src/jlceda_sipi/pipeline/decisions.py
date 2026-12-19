@@ -10,13 +10,13 @@ from os.path import abspath
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
-from typing import TypeVar
+from typing import NoReturn, TypeVar
 from uuid import uuid4
 
 from .. import __version__, channel
 from ..contracts import (
     ContractError, Decision, DecisionStatus, Diagnostic, Diagnostics, Diff, DiffStatus, Limits,
-    MeshPolicy, RawBoard, Response, Run, RunRef, RunStatus, SectionResult, SectionStatus, Setup,
+    MeshPolicy, RawBoard, Response, Run, RunRef, RunStatus, Section, SectionResult, SectionStatus, Setup,
     Snapshot, Stage, WorstPoint, dumps, loads, to_document, validate_business,
 )
 from ..optimize import PathEvidence, search_with_evidence
@@ -31,6 +31,20 @@ _DISPLAY_FILES = frozenset({
     "snapshot.json", "setup.json", "mesh.json", "section-index.json", "response.json",
     "sdd.csv", "tdr.csv", "eye.csv",
 })
+_PLAN_FILES = frozenset({"inputs/limits.json", "limits.json", "candidates.json"})
+_DIFF_FILES = frozenset({"diff.json"})
+_PREDICTION_ONLY = Diagnostic(
+    Stage.OPTIMIZE, "PREDICTION_ONLY", "/optimization.json/path_role",
+    "本页快照、最坏点和曲线是首选方案的计算预测；板版本字段属于原版，不代表已改板或实测。",
+    blocking=False,
+)
+_ACTUAL_PATH_ONLY = Diagnostic(
+    Stage.COMPARE, "ACTUAL_PATH_ONLY", "/comparison.json/path_role",
+    "本页图元、截面、曲线和最坏点来自实改单独重读的分析；原版与预测的指标另列，均非硬件测量。",
+    blocking=False,
+)
+_ROLE_CODES = {_PREDICTION_ONLY.code, _ACTUAL_PATH_ONLY.code}
+_ROLE_PATHS = {_PREDICTION_ONLY.path, _ACTUAL_PATH_ONLY.path}
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +166,15 @@ def _display_hashes(run: LoadedRun) -> dict[str, str]:
             if item.path in _DISPLAY_FILES or item.path.startswith("sections/")}
 
 
+def _hashes(run: LoadedRun, files: frozenset[str]) -> dict[str, str]:
+    return {item.path: item.sha256 for item in run.run.artifacts if item.path in files}
+
+
+def _role_notes(diagnostics: Diagnostics) -> tuple[Diagnostic, ...]:
+    return tuple(item for item in diagnostics.items
+                 if item.code in _ROLE_CODES or item.path in _ROLE_PATHS)
+
+
 def _claims(run: LoadedRun, files: set[str]) -> tuple[bool, bool]:
     plan = run.run.decision is not None or bool({"optimization.json", "candidates.json"} & files)
     diff = bool({"comparison.json", "diff.json"} & files) or any(name.startswith("roles/") for name in files)
@@ -161,6 +184,7 @@ def _claims(run: LoadedRun, files: set[str]) -> tuple[bool, bool]:
 def _analysis_marker(run: LoadedRun, path: str) -> dict:
     files = _paths(run)
     if ("analysis.json" not in files or "report.json" in files or any(_claims(run, files))
+            or _role_notes(run.run.diagnostics)
             or run.run.scope != "selected-path" or run.run.program_version != __version__):
         analysis._fail(2, Stage.BUSINESS, "K04_ANALYSIS_REQUIRED", path,
                        "Expected a K04 analysis from this program version, not a capture, plan or report")
@@ -169,6 +193,10 @@ def _analysis_marker(run: LoadedRun, path: str) -> dict:
             or marker["mode"] not in ("capture-parent", "snapshot", "raw")
             or marker["mesh_source"] not in ("file", "default")):
         analysis._fail(3, Stage.STORAGE, "INVALID_ANALYSIS_MARKER", path, "Unrecognized K04 input evidence layout")
+    captured = marker["mode"] == "capture-parent"
+    if len(run.run.parents) != int(captured) or (run.run.adapter_version is not None) != captured:
+        analysis._fail(3, Stage.STORAGE, "INVALID_ANALYSIS_PARENTS", path,
+                       "Only capture-backed analysis binds one captured parent and an adapter version")
     return marker
 
 
@@ -182,13 +210,7 @@ def _capture_chain(
         if capture is not None:
             analysis._fail(2, Stage.OPTIMIZE, "UNEXPECTED_CAPTURE_PARENT", path,
                            "Offline analysis does not accept a capture parent")
-        if run.run.parents or run.run.adapter_version is not None:
-            analysis._fail(3, Stage.STORAGE, "INVALID_ANALYSIS_PARENTS", path,
-                           "Offline K04 analysis must not claim a capture parent")
         return None
-    if len(run.run.parents) != 1:
-        analysis._fail(3, Stage.STORAGE, "INVALID_ANALYSIS_PARENTS", path,
-                       "Capture-backed analysis must bind exactly one capture parent")
     if capture is None:
         analysis._fail(4 if comparing else 2, Stage.COMPARE if comparing else Stage.OPTIMIZE,
                        "CAPTURE_PARENT_REQUIRED", path, "Provide the exact capture parent directory explicitly")
@@ -208,6 +230,7 @@ class _Analysis:
     mesh: MeshPolicy
     sections: dict[str, SectionResult]
     response: Response
+    normalization_inputs: tuple[RawBoard, bytes] | None = None
 
 
 def _sections(run: LoadedRun, snapshot: Snapshot, mesh: MeshPolicy) -> dict[str, SectionResult]:
@@ -219,6 +242,7 @@ def _sections(run: LoadedRun, snapshot: Snapshot, mesh: MeshPolicy) -> dict[str,
                        "The section index must cover every modeled segment")
     results = {}
     files: dict[str, SectionResult] = {}
+    stack = snapshot.stack
     for i, (segment, row) in enumerate(zip(snapshot.segments, rows, strict=True)):
         path = f"/section-index/segments/{i}"
         if (type(row) is not dict or set(row) != {"segment_id", "section_path"}
@@ -229,8 +253,10 @@ def _sections(run: LoadedRun, snapshot: Snapshot, mesh: MeshPolicy) -> dict[str,
         if name not in files:
             files[name] = _record(run, name, SectionResult)
         value = files[name]
+        expected = Section(stack.kind, segment.width_m, segment.gap_m, stack.trace_m, stack.lower_m,
+                           stack.er, stack.upper_m, stack.coat_m)
         if (name != f"sections/{value.section_key}.json" or value.mesh != mesh
-                or value.status != SectionStatus.CONVERGED):
+                or value.section != expected or value.status != SectionStatus.CONVERGED):
             analysis._fail(3, Stage.FIELD, "SECTION_CONDITIONS_MISMATCH", path,
                            "Expected the converged section for the indexed digest and mesh")
         results[segment.id] = value
@@ -261,8 +287,8 @@ def _verify_csv(run: LoadedRun, response: Response) -> None:
     analysis._curves(SimpleNamespace(write_csv=check), response)
 
 
-def _verify_analysis(run: LoadedRun, marker: dict) -> _Analysis:
-    """Check K04 evidence (including offline modes) without manufacturing capture provenance."""
+def _read_analysis(run: LoadedRun, marker: dict) -> _Analysis:
+    """Read and cross-bind K04 input and plot files; no geometry or solver replay."""
     files = _paths(run)
     inputs = {"inputs/setup.json"}
     snapshot_bytes = _read(run, "snapshot.json")
@@ -279,6 +305,7 @@ def _verify_analysis(run: LoadedRun, marker: dict) -> _Analysis:
         analysis._fail(3, Stage.STORAGE, "ANALYSIS_INPUT_MISMATCH", "/analysis",
                        "Recorded setup, mesh and directed ports must match the original analysis inputs")
     mode = marker["mode"]
+    normalization_inputs = None
     if mode == "snapshot":
         inputs.add("inputs/snapshot.json")
         if snapshot_bytes != _read(run, "inputs/snapshot.json"):
@@ -290,13 +317,13 @@ def _verify_analysis(run: LoadedRun, marker: dict) -> _Analysis:
         if _read(run, "raw.json") != raw:
             analysis._fail(3, Stage.STORAGE, "ANALYSIS_INPUT_MISMATCH", "/raw.json",
                            "Offline raw board differs from the original input bytes")
-        replayed = analysis.replay_normalization(_decode(RawBoard, raw, "/inputs/raw.json"),
-                                                 _read(run, "inputs/overrides.json"))
-        if isinstance(replayed, Diagnostics):
-            raise analysis._Failure(3, replayed)
-        if _decode(Snapshot, dumps(replayed).encode(), "/snapshot.json") != snapshot:
-            analysis._fail(3, Stage.NORMALIZE, "ANALYSIS_NORMALIZATION_MISMATCH", "/snapshot.json",
-                           "Replaying the exact offline raw inputs did not reproduce the analyzed snapshot")
+        raw_board = _decode(RawBoard, raw, "/inputs/raw.json")
+        options = _read(run, "inputs/overrides.json")
+        analysis._object(options, "/inputs/overrides.json", code=3)
+        if raw_board.selection != setup.selection:
+            analysis._fail(3, Stage.STORAGE, "ANALYSIS_INPUT_MISMATCH", "/inputs/raw.json",
+                           "Offline raw board selection differs from the analyzed ports")
+        normalization_inputs = raw_board, options
     if {name for name in files if name.startswith("inputs/")} != inputs:
         analysis._fail(3, Stage.STORAGE, "ANALYSIS_INPUT_MISMATCH", "/inputs",
                        "Original inputs do not correspond to the declared analysis mode")
@@ -304,7 +331,8 @@ def _verify_analysis(run: LoadedRun, marker: dict) -> _Analysis:
     sections = _sections(run, snapshot, mesh)
     solver = {value.solver_version for value in sections.values()}
     response = _record(run, "response.json", Response)
-    if len(solver) != 1 or response.eye is None or response.tdr is None or response.timebase is None:
+    if (len(solver) != 1 or response.diagnostics.blocking or response.model != setup.model
+            or response.eye is None or response.tdr is None or response.timebase is None):
         analysis._fail(3, Stage.CHANNEL, "INCOMPLETE_ANALYSIS_EVIDENCE", "/analysis",
                        "Expected one section solver version and complete SDD, TDR and eye evidence")
     conditions = analysis._conditions(snapshot, setup, mesh, solver.pop(), response)
@@ -312,11 +340,21 @@ def _verify_analysis(run: LoadedRun, marker: dict) -> _Analysis:
             or run.run.worst_point != analysis._worst_point(snapshot, sections, setup)):
         analysis._fail(3, Stage.STORAGE, "ANALYSIS_CONDITIONS_MISMATCH", "/conditions.json",
                        "The analysis key and worst point must bind the exact modeled conditions")
-    if response != _replay(snapshot, sections, setup):
+    _verify_csv(run, response)
+    return _Analysis(snapshot, setup, mesh, sections, response, normalization_inputs)
+
+
+def _verify_analysis(run: LoadedRun, marker: dict) -> _Analysis:
+    source = _read_analysis(run, marker)
+    if source.normalization_inputs is not None:
+        replayed = analysis._normalized(analysis.replay_normalization(*source.normalization_inputs), rejected_code=3)
+        if _decode(Snapshot, dumps(replayed).encode(), "/snapshot.json") != source.snapshot:
+            analysis._fail(3, Stage.NORMALIZE, "ANALYSIS_NORMALIZATION_MISMATCH", "/snapshot.json",
+                           "Replaying the exact offline raw inputs did not reproduce the analyzed snapshot")
+    if source.response != _replay(source.snapshot, source.sections, source.setup):
         analysis._fail(3, Stage.CHANNEL, "ANALYSIS_RESPONSE_MISMATCH", "/response.json",
                        "Stored response differs from replay of the indexed sections and original setup")
-    _verify_csv(run, response)
-    return _Analysis(snapshot, setup, mesh, sections, response)
+    return source
 
 
 def _r01() -> ModuleType:
@@ -384,11 +422,7 @@ def _prediction_notes(
 ) -> list[dict]:
     old_point, new_point = _point(baseline), _point(prediction)
     state.diagnostics.extend((
-        Diagnostic(
-            Stage.OPTIMIZE, "PREDICTION_ONLY", "/optimization.json/path_role",
-            "本页快照、最坏点和曲线是首选方案的计算预测；板版本字段属于原版，不代表已改板或实测。",
-            blocking=False,
-        ),
+        _PREDICTION_ONLY,
         Diagnostic(
             Stage.OPTIMIZE, "PREDICTION_VS_BASELINE", "/optimization.json/baseline/worst_point",
             (f"目标 {target:.12g} Ω；原版最坏区段 {old_point.segment_id}（{old_point.impedance_ohm:.12g} Ω，"
@@ -426,9 +460,9 @@ def optimize_run(
             data = limits.read_bytes()
         except (OSError, ValueError):
             analysis._fail(3, Stage.STORAGE, "LIMITS_IO", "/limits", "Cannot read the specified limits file")
-        state.writer.write_bytes("inputs/limits.json", data)
+        input_artifact = state.writer.write_bytes("inputs/limits.json", data)
         restrictions = _decode(Limits, data, "/inputs/limits.json", code=2)
-        state.writer.write_json("limits.json", restrictions)
+        limits_artifact = state.writer.write_json("limits.json", restrictions)
         state.basis, state.parents = original.run, (original.ref,)
         if parent is not None:
             # Check the user-controlled search domain before R01 classifies
@@ -447,7 +481,7 @@ def optimize_run(
         result = search_with_evidence(source.snapshot, source.setup, restrictions,
                                       mesh=source.mesh, channel=channel.evaluate)
         decision = result.decision
-        if validate_business(decision).blocking:
+        if validate_business(decision).blocking or _role_notes(decision.diagnostics):
             analysis._fail(3, Stage.OPTIMIZE, "INVALID_OPTIMIZER_RESULT", "/candidates", "O02 decision is inconsistent")
         baseline = result.baseline
         if baseline is not None and not baseline.diagnostics.blocking:
@@ -484,10 +518,14 @@ def optimize_run(
                 snapshot_bytes, response = _read(original, "snapshot.json"), source.response
             display = _write_path(state.writer, snapshot_bytes, source, sections, response)
             state.worst = _point(path)
+        decision_artifact = state.writer.write_json("candidates.json", decision)
         state.writer.write_json("optimization.json", {
             "version": "1.0", "input_mode": marker["mode"],
             "path_role": ("prediction" if preferred else "baseline") if qualified else None,
             "selected_segment_ids": list(result.selected_segment_ids), "edits": edits, "display_artifacts": display,
+            "business_artifacts": {
+                art.path: art.sha256 for art in (input_artifact, limits_artifact, decision_artifact)
+            },
             "rejected_by_reason": dict(result.rejection_counts),
             "baseline": None if baseline is None else {
                 "reasons": list(baseline.reasons),
@@ -496,7 +534,6 @@ def optimize_run(
             },
             "path_band": asdict(path.band) if qualified else None,
         })
-        state.writer.write_json("candidates.json", decision)
         if decision.status == DecisionStatus.INSUFFICIENT:
             state.partial = True
             state.decision = decision
@@ -551,6 +588,48 @@ def _plan_limits(plan: LoadedRun, *, code: int = 4) -> Limits:
     return limits
 
 
+def _verify_plan_evidence(plan: LoadedRun, *, comparing: bool = False) -> Limits:
+    """Bind the same optimization artifacts and presentation role for both readers."""
+    def reject(path: str) -> NoReturn:
+        if comparing:
+            analysis._fail(4, Stage.COMPARE, "PLAN_EVIDENCE_MISMATCH", "/plan" + path,
+                           "The plan's published role, inputs or displayed evidence do not match")
+        _report_evidence_mismatch(path)
+
+    marker = _json(plan, "optimization.json")
+    limits = _plan_limits(plan, code=4 if comparing else 3)
+    decision, point = plan.run.decision, plan.run.worst_point
+    mode = marker.get("input_mode")
+    snapshot = _record(plan, "snapshot.json", Snapshot)
+    display, inputs = _display_hashes(plan), _hashes(plan, _PLAN_FILES)
+    if (marker.get("version") != "1.0" or type(decision) is not Decision
+            or decision.status == DecisionStatus.INSUFFICIENT or len(plan.run.parents) != 1
+            or mode not in ("snapshot", "raw", "capture-parent")
+            or (mode == "capture-parent") != (plan.run.adapter_version is not None)
+            or (comparing and mode != "capture-parent")
+            or not _DISPLAY_FILES <= display.keys() or marker.get("display_artifacts") != display
+            or inputs.keys() != _PLAN_FILES or marker.get("business_artifacts") != inputs):
+        reject("/optimization.json")
+    # Reconciliation independently checks the snapshot provenance against D04
+    # and the live base chain. The report has only its own explicit input.
+    if not comparing and mode == "capture-parent" and snapshot.source.kind != "jlceda-cli":
+        reject("/snapshot.json/source")
+    change = decision.status == DecisionStatus.CHANGE
+    expected_notes = (_PREDICTION_ONLY,) if change else ()
+    if (marker.get("path_role") != ("prediction" if change else "baseline")
+            or _role_notes(plan.run.diagnostics) != expected_notes or _role_notes(decision.diagnostics)):
+        reject("/optimization.json/path_role")
+    if change:
+        preferred = decision.candidates[decision.preferred_index]
+        dimensions = (preferred.width_nm / 1e9, preferred.gap_nm / 1e9)
+        edits = tuple(s for s in snapshot.segments if s.id in limits.segment_ids)
+        if (point is None or point.deviation_rel != preferred.score.worst_impedance_rel_error
+                or {s.id for s in edits} != set(limits.segment_ids)
+                or any((s.width_m, s.gap_m) != dimensions for s in edits)):
+            reject("/candidates.json")
+    return limits
+
+
 def _verify_plan_response(plan: LoadedRun, limits: Limits) -> None:
     snapshot = _record(plan, "snapshot.json", Snapshot)
     setup = _record(plan, "setup.json", Setup)
@@ -594,7 +673,7 @@ def compare_run(
         # Use the plan's exact K03 parent identity, not a matching setup or
         # revision string. Do not look for a different directory on failure.
         before = _open(base, "/plan/parents/0", expected=prediction.run.parents[0])
-        limits = _plan_limits(prediction)
+        limits = _verify_plan_evidence(prediction, comparing=True)
         r01 = _r01()
         normalize = analysis.replay_normalization
         try:
@@ -618,7 +697,7 @@ def compare_run(
             )
             refs = before_role.ref, prediction.ref, after_role.ref
             if (not isinstance(diff, Diff) or (diff.before, diff.prediction, diff.after) != refs
-                    or validate_business(diff).blocking):
+                    or validate_business(diff).blocking or _role_notes(diff.diagnostics)):
                 analysis._fail(3, Stage.COMPARE, "INVALID_COMPARISON_RESULT", "/diff.json",
                                "R01 did not bind the three exact comparison roles")
             comparable = diff.status != DiffStatus.INCOMPARABLE
@@ -639,29 +718,26 @@ def compare_run(
             _embed(state.writer, "roles/after", after_role)
         state.basis = after.run
         state.parents = refs
+        diff_artifact = state.writer.write_json("diff.json", diff)
         state.writer.write_json("comparison.json", {
             "version": "1.0", "mode": "r01-reconciliation",
             "before_directory": "roles/before", "after_directory": "roles/after",
             "prediction_argument": "--plan", "path_role": "actual" if comparable else None,
+            "business_artifacts": {diff_artifact.path: diff_artifact.sha256},
         })
-        state.writer.write_json("diff.json", diff)
         state.partial = True
         if not comparable:
             raise analysis._Failure(4, diff.diagnostics)
         state.key = before_key
         state.business_status = diff.status
         state.diagnostics.extend(diff.diagnostics.items)
-        state.diagnostics.append(Diagnostic(
-            Stage.COMPARE, "ACTUAL_PATH_ONLY", "/comparison.json/path_role",
-            "本页图元、截面、曲线和最坏点来自实改单独重读的分析；原版与预测的指标另列，均非硬件测量。",
-            blocking=False,
-        ))
+        state.diagnostics.append(_ACTUAL_PATH_ONLY)
 
     roots = tuple(path for path in (base, plan, actual, base_capture, actual_capture) if path is not None)
     return _publish(out, (*source_root, *roots), work)
 
 
-def _report_evidence_mismatch(path: str) -> None:
+def _report_evidence_mismatch(path: str) -> NoReturn:
     analysis._fail(3, Stage.REPORT, "REPORT_EVIDENCE_MISMATCH", path,
                    "Published K05 provenance and the report's displayed evidence disagree")
 
@@ -678,33 +754,14 @@ def _verify_report_source(source: LoadedRun) -> None:
             or ((plan_claim or diff_claim) and {"analysis.json", "capture.json"} & files)):
         _report_evidence_mismatch("/run")
     if plan_claim:
-        marker = _json(source, "optimization.json")
-        limits = _plan_limits(source, code=3)
-        decision, point = source.run.decision, source.run.worst_point
-        mode = marker.get("input_mode")
-        snapshot = _record(source, "snapshot.json", Snapshot)
-        if (marker.get("version") != "1.0" or type(decision) is not Decision
-                or decision.status == DecisionStatus.INSUFFICIENT or len(source.run.parents) != 1
-                or mode not in ("snapshot", "raw", "capture-parent")
-                or (mode == "capture-parent") != (source.run.adapter_version is not None)
-                or (mode == "capture-parent" and snapshot.source.kind != "jlceda-cli")
-                or marker.get("path_role") != ("prediction" if decision.status == DecisionStatus.CHANGE else "baseline")
-                or not _DISPLAY_FILES <= display.keys() or marker.get("display_artifacts") != display):
-            _report_evidence_mismatch("/optimization.json")
-        if decision.status == DecisionStatus.CHANGE:
-            preferred = decision.candidates[decision.preferred_index]
-            dimensions = (preferred.width_nm / 1e9, preferred.gap_nm / 1e9)
-            edits = tuple(s for s in snapshot.segments if s.id in limits.segment_ids)
-            if (point is None or point.deviation_rel != preferred.score.worst_impedance_rel_error
-                    or {s.id for s in edits} != set(limits.segment_ids)
-                    or any((s.width_m, s.gap_m) != dimensions for s in edits)):
-                _report_evidence_mismatch("/candidates.json")
+        _verify_plan_evidence(source)
     elif diff_claim:
         marker = _json(source, "comparison.json")
         diff = _record(source, "diff.json", Diff)
         if (marker != {"version": "1.0", "mode": "r01-reconciliation", "path_role": "actual",
                        "before_directory": "roles/before", "after_directory": "roles/after",
-                       "prediction_argument": "--plan"}
+                       "prediction_argument": "--plan", "business_artifacts": _hashes(source, _DIFF_FILES)}
+                or _role_notes(source.run.diagnostics) != (_ACTUAL_PATH_ONLY,) or _role_notes(diff.diagnostics)
                 or diff.status == DiffStatus.INCOMPARABLE
                 or source.run.parents != (diff.before, diff.prediction, diff.after)
                 or source.run.comparison_key != diff.after.comparison_key
@@ -721,6 +778,8 @@ def _verify_report_source(source: LoadedRun) -> None:
                        or _record(item, "snapshot.json", Snapshot).source.kind != "jlceda-cli" for item in (before, after))
                 or source.run.adapter_version is None or before.run.parents == after.run.parents):
             _report_evidence_mismatch("/roles")
+    elif "analysis.json" in files:
+        _read_analysis(source, _analysis_marker(source, "/run"))
 
 
 def report_run(*, run: Path, out: Path, source_root: Iterable[Path] = ()) -> _Result:
