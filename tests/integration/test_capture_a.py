@@ -6,8 +6,11 @@ from hashlib import sha256
 from importlib.util import find_spec, module_from_spec, spec_from_file_location
 from io import StringIO
 import json
+import os
 from pathlib import Path
 from shutil import copyfile
+import subprocess
+import sys
 
 import pytest
 
@@ -20,6 +23,9 @@ A = Path(__file__).resolve().parents[2] / "examples/captures/A"
 spec = spec_from_file_location("d02_a", A / "capture_a.py")
 probe = module_from_spec(spec)
 spec.loader.exec_module(probe)
+poured_spec = spec_from_file_location("d02_a_poured", A / "check_poured.py")
+poured = module_from_spec(poured_spec)
+poured_spec.loader.exec_module(poured)
 
 
 @pytest.fixture
@@ -88,6 +94,161 @@ def test_saved_bounds_are_not_verified_copper(public_a):
     assert bounds == pytest.approx((0.5635, 0.5635, 69.4365, 9.4365), abs=1e-8)
     with pytest.raises(ValueError, match="closed rectangle"):
         probe.rectangle([0, 0, "L", 1, 0, 1, 1, 0, 1, 0.1, 0])
+
+
+def test_poured_witness_recomputes_the_actual_d01_revision_and_projection(public_a):
+    raw, _ = public_a
+    evidence = json.loads((A / "poured-source.json").read_bytes())
+    atoms = {(kind, id_): probe.digest(value) for kind, id_, value in evidence["native_atoms"]}
+    atoms.update({(kind, id_): value for kind, id_, value in evidence["other_pcb_atom_hashes"]})
+    assert len(atoms) == 36
+    report = poured.verify(A)
+    assert report["d01_revision"] == probe.digest(sorted(atoms.items())) == raw.revision
+    assert report["d01_input_sha256"] == probe.a_input_digest(raw) == raw.input_sha256
+    assert report["source"]["source_pcb_sha256"] == probe.PUBLISHED[probe.PCB]
+    assert (report["parent_id"], report["layer"], report["net"]) == ("8ae04fdd0c579834", "2", "GND")
+    assert report["native_solid_region_id"] == "9afffe357a1bea4b" and report["opening_arc_count"] == 4
+    assert report["native_stroke_region_ids"] == [
+        "cc03dd9589d9956a", "8ff683d36c74a9dd", "57e476facb5ab630", "01ed5bc02b3f6cc7",
+    ]
+    scale = report["scale_cross_check"]
+    assert list(map(Decimal, scale["signed_board_displacement_mm_xy"])) == [
+        Decimal("32.99999999936"), Decimal("2.99999999948"),
+    ]
+    assert list(map(float, scale["inferred_mm_per_native_path_unit_xy"])) == pytest.approx([0.254, 0.254], abs=1e-15)
+    assert list(map(Decimal, scale["signed_candidate_displacement_error_mm_xy"])) == [
+        Decimal("3.175e-16"), Decimal("2.54e-16"),
+    ]
+    offsets = scale["origin_offset_at_candidate_scale_mm_xy"]
+    assert list(map(Decimal, offsets["pad_and_stroke_joint"])) == [0, 0]
+    assert list(map(Decimal, offsets["parent_and_cache_centers"])) == [Decimal("-3.175e-16"), Decimal("-2.54e-16")]
+    assert (report["plane_coverage"], report["polarity"], report["freshness"]) == ("UNKNOWN", "UNVERIFIED", "UNVERIFIED")
+
+
+def test_poured_command_in_a_minimal_archive_has_no_git_or_package_dependency(tmp_path):
+    files = {"check_poured.py", *poured.FROZEN}
+    for name in files:
+        copyfile(A / name, tmp_path / name)
+    args = [sys.executable, "-I", "-S", "-B", "check_poured.py"]
+    env = {**os.environ, "PATH": ""}
+    ok = subprocess.run(args, cwd=tmp_path, capture_output=True, env=env, timeout=10)
+    assert ok.returncode == 0 and not ok.stderr
+    assert json.loads(ok.stdout)["source_pcb_bytes_verified"] is False
+    wrong_pcb = b"explicit wrong public PCB test double".ljust(poured.PCB_BYTES, b" ")
+    failed = subprocess.run(
+        [*args, "--source-pcb-stdin"], cwd=tmp_path, input=wrong_pcb, capture_output=True, env=env, timeout=10,
+    )
+    assert failed.returncode == 1 and not failed.stdout
+    assert failed.stderr.strip() == b"D02 POURED witness rejected: Source is not the pinned public B01 PCB bytes"
+    assert {path.name for path in tmp_path.iterdir()} == files
+
+
+@pytest.fixture
+def poured_witness_test_double(tmp_path, monkeypatch):
+    for name in poured.FROZEN:
+        copyfile(A / name, tmp_path / name)
+    witness_path = tmp_path / "poured-source.json"
+
+    def rewrite(value, *, repin_witness=False):
+        encoded = value if isinstance(value, bytes) else json.dumps(value).encode()
+        witness_path.write_bytes(encoded)
+        if repin_witness:
+            # Exercise semantic links even if a changed bundle's local digest
+            # matched. The independent capture and revision roots do not change.
+            monkeypatch.setitem(poured.FROZEN, witness_path.name, sha256(encoded).hexdigest())
+        return tmp_path
+
+    return json.loads(witness_path.read_bytes()), rewrite
+
+
+def test_poured_witness_is_pinned_instead_of_trusting_a_supplied_checksum(poured_witness_test_double):
+    evidence, rewrite = poured_witness_test_double
+    evidence["units"]["candidate_mm_per_native_path_unit"] = 0.0254
+    evidence["witness_sha256"] = poured.digest(evidence)
+    with pytest.raises(ValueError, match="Frozen poured-source.json"):
+        poured.verify(rewrite(evidence))
+
+
+@pytest.mark.parametrize("edit,reason", [
+    ("arc", "D01 logical PCB revision"),
+    ("stroke_endpoint", "D01 logical PCB revision"),
+    ("region_id_swap", "D01 logical PCB revision"),
+    ("width", "fill flags, paths or widths"),
+    ("flag", "fill flags, paths or widths"),
+    ("duplicate_id", "Duplicate A native POURED region"),
+    ("region_id", "diagnostic IDs"),
+    ("parent", "witness atoms or parent"),
+    ("parent_layer", "ground association"),
+    ("parent_net", "ground association"),
+    ("wrong_board_uuid", "source identity"),
+    ("wrong_pcb_uuid", "source identity"),
+    ("source_hash", "source identity"),
+    ("scale", "path scale or units"),
+    ("unit", "path scale or units"),
+    ("duplicate_atom", "Duplicate PCB atom"),
+    ("invalid_atom_hash", "Malformed PCB atom digest"),
+    ("replace_atom_hash", "D01 logical PCB revision"),
+    ("self_rehashed_revision", "source identity"),
+])
+def test_poured_witness_is_bound_even_if_rehashed(poured_witness_test_double, edit, reason):
+    evidence, rewrite = poured_witness_test_double
+    native = {(kind, id_): value for kind, id_, value in evidence["native_atoms"]}
+    boundary = native["POUR", "8ae04fdd0c579834"]
+    regions = native["POURED", '["POURED","8ae04fdd0c579834"]']["pourFill"]
+    if edit in {"arc", "self_rehashed_revision"}:
+        # 90 -> 45: same exterior and opening/ARC counts, different thermal geometry.
+        hole = regions[0]["path"][1]
+        assert hole[12:14] == ["ARC", 90]
+        hole[13] = 45
+        if edit == "self_rehashed_revision":
+            _, hashes = poured.atoms_from_witness(evidence)
+            evidence["source"]["revision"] = poured.digest(sorted(hashes.items()))
+    elif edit == "stroke_endpoint":
+        regions[1]["path"][0][3] += 0.1
+    elif edit == "region_id_swap":
+        regions[0]["id"], regions[1]["id"] = regions[1]["id"], regions[0]["id"]
+    elif edit == "width":
+        regions[1]["strokeWidth"] = 2
+    elif edit == "flag":
+        regions[0]["fill"] = False
+    elif edit == "duplicate_id":
+        regions[1]["id"] = regions[2]["id"]
+    elif edit == "region_id":
+        regions[1]["id"] = "0" * 16
+    elif edit == "parent":
+        next(row for row in evidence["native_atoms"] if row[0] == "POUR")[1] = "0" * 16
+    elif edit == "parent_layer":
+        boundary["layerId"] = 1
+    elif edit == "parent_net":
+        boundary["netName"] = "TX_P"
+    elif edit == "wrong_board_uuid":
+        evidence["source"]["board_uuid"] = "0" * 16
+    elif edit == "wrong_pcb_uuid":
+        evidence["source"]["pcb_uuid"] = "0" * 16
+    elif edit == "source_hash":
+        evidence["source"]["source_pcb_sha256"] = "0" * 64
+    elif edit == "scale":
+        evidence["units"]["candidate_mm_per_native_path_unit"] = 0.0254
+    elif edit == "unit":
+        evidence["units"]["poured_paths"] = "mil"
+    elif edit == "duplicate_atom":
+        evidence["other_pcb_atom_hashes"].append(["META", "META", "0" * 64])
+    else:
+        evidence["other_pcb_atom_hashes"][0][2] = "0" * (64 if edit == "replace_atom_hash" else 63)
+    with pytest.raises(ValueError, match=reason):
+        poured.verify(rewrite(evidence, repin_witness=True))
+
+
+@pytest.mark.parametrize("bad_value,reason", [
+    (b'{"format": null, "format": null}', "Duplicate JSON member"),
+    (b'{"value": NaN}', "Invalid JSON number"),
+    (b'{"value": 1e-999}', "Invalid JSON number"),
+    (b'{"value": [}', "Malformed UTF-8 JSON"),
+])
+def test_malformed_poured_witness_fails_even_with_matching_bytes(poured_witness_test_double, bad_value, reason):
+    _, rewrite = poured_witness_test_double
+    with pytest.raises(ValueError, match=reason):
+        poured.verify(rewrite(bad_value, repin_witness=True))
 
 
 @pytest.mark.parametrize("change", [
