@@ -1,0 +1,116 @@
+{
+  "version": "1.0",
+  "items": [
+    {
+      "stage": "capture",
+      "code": "UNVERIFIED_FILL_GEOMETRY",
+      "path": "/pours",
+      "message": "Native fill coordinates or polarity unverified",
+      "blocking": false,
+      "primitive_ids": [
+        "01ed5bc02b3f6cc7"
+      ],
+      "hint": null
+    },
+    {
+      "stage": "capture",
+      "code": "UNVERIFIED_FILL_GEOMETRY",
+      "path": "/pours",
+      "message": "Native fill coordinates or polarity unverified",
+      "blocking": false,
+      "primitive_ids": [
+        "57e476facb5ab630"
+      ],
+      "hint": null
+    },
+    {
+      "stage": "capture",
+      "code": "UNVERIFIED_FILL_GEOMETRY",
+      "path": "/pours",
+      "message": "Native fill coordinates or polarity unverified",
+      "blocking": false,
+      "primitive_ids": [
+        "8ff683d36c74a9dd"
+      ],
+      "hint": null
+    },
+    {
+      "stage": "capture",
+      "code": "UNVERIFIED_FILL_GEOMETRY",
+      "path": "/pours",
+      "message": "Native fill coordinates or polarity unverified",
+      "blocking": false,
+      "primitive_ids": [
+        "9afffe357a1bea4b"
+      ],
+      "hint": null
+    },
+    {
+      "stage": "capture",
+      "code": "UNVERIFIED_FILL_GEOMETRY",
+      "path": "/pours",
+      "message": "Native fill coordinates or polarity unverified",
+      "blocking": false,
+      "primitive_ids": [
+        "cc03dd9589d9956a"
+      ],
+      "hint": null
+    },
+    {
+      "stage": "capture",
+      "code": "UNKNOWN_FRESHNESS",
+      "path": "/pours",
+      "message": "Poured cache freshness unverified",
+      "blocking": false,
+      "primitive_ids": [
+        "8ae04fdd0c579834"
+      ],
+      "hint": null
+    },
+    {
+      "stage": "capture",
+      "code": "UNKNOWN_PLANE",
+      "path": "/pours",
+      "message": "No live LAYER_FILL evidence",
+      "blocking": false,
+      "primitive_ids": [],
+      "hint": null
+    },
+    {
+      "stage": "normalize",
+      "code": "UNKNOWN_PLANE",
+      "path": "/pours/0/fill_status",
+      "message": "declared board return rectangle (0.004, 0.004, 0.066, 0.006) m (x-right, y-up): 2:GND: POURED polarity, effective copper or cache freshness remains unresolved",
+      "blocking": true,
+      "primitive_ids": [
+        "aaddcabf4ddb2e20",
+        "b47df379c1f5d6b7",
+        "8ae04fdd0c579834",
+        "01ed5bc02b3f6cc7",
+        "57e476facb5ab630",
+        "8ff683d36c74a9dd",
+        "9afffe357a1bea4b",
+        "cc03dd9589d9956a"
+      ],
+      "hint": null
+    },
+    {
+      "stage": "normalize",
+      "code": "UNKNOWN_PLANE",
+      "path": "/pours/0/fill_status",
+      "message": "s1: 2:GND: POURED polarity, effective copper or cache freshness remains unresolved",
+      "blocking": true,
+      "primitive_ids": [
+        "aaddcabf4ddb2e20",
+        "b47df379c1f5d6b7",
+        "8ae04fdd0c579834",
+        "01ed5bc02b3f6cc7",
+        "57e476facb5ab630",
+        "8ff683d36c74a9dd",
+        "9afffe357a1bea4b",
+        "cc03dd9589d9956a"
+      ],
+      "hint": null
+    }
+  ]
+}
