@@ -152,10 +152,9 @@ class PreflightTests(unittest.TestCase):
 
     def run_c(self, case, common, detail):
         self.write("B0", board("B0"))
-        self.write("common", common)
         self.write("detail", detail, "C")
-        return self.invoke("c", case, "--b0", self.path("B0"), "--common", self.path("common"),
-                           "--detail", self.path("detail"))
+        extra = ("--common", self.write("common", common)) if common is not None else ()
+        return self.invoke("c", case, "--b0", self.path("B0"), "--detail", self.path("detail"), *extra)
 
     def assert_review(self, result):
         self.assertEqual(result[0], 0, result[1])
@@ -269,19 +268,55 @@ class PreflightTests(unittest.TestCase):
             with self.subTest(case=case, medium=medium):
                 self.assert_review(self.run_c(case, *control(case, medium)))
 
+    def test_c_same_source_reuses_b0_instead_of_accepting_remapped_identities(self):
+        for case, medium in (("C-no-room", None), ("C-missing-thickness", "independent-input")):
+            common, details = control(case, medium)
+            with self.subTest(case=case):
+                self.assert_review(self.run_c(case, None, details))
+            for key, edited in (
+                ("L1_layer_identity", "L1;replaced-layer"),
+                ("P_from_pad_id", "J1.1;replaced-pad"),
+                ("P_s1_primitive_id_and_endpoints", ("replaced-line;5;5.127;25;5.127", "mm")),
+                ("L2_real_fill_ids_and_check_rectangle_coverage", ("continuous;replaced-fill;4;4;66;6", "mm")),
+            ):
+                with self.subTest(case=case, key=key):
+                    self.assert_blocked(self.run_c(case, {**common, key: edited}, details),
+                                        "C-common - B0_TABLE_BYTES_REQUIRED")
+
+    def test_c_native_distinct_revision_requires_its_own_table_but_may_rebuild_ids(self):
+        case = "C-plane-slot"
+        common, details = control(case)
+        self.assert_blocked(self.run_c(case, None, details), "C-common - NATIVE_COMMON_TABLE_REQUIRED")
+        common.update(
+            L1_layer_identity="L1;new-layer",
+            P_from_pad_id="J1.1;new-pad",
+            P_s1_primitive_id_and_endpoints=("new-line;5;5.127;25;5.127", "mm"),
+            L2_real_fill_ids_and_check_rectangle_coverage=("interrupted;new-fill;4;4;66;6", "mm"),
+        )
+        details["slot_parent_fill_id_and_net"] = "new-fill;GND"
+        self.assert_review(self.run_c(case, common, details))
+
     def test_c_no_room_must_not_pretend_to_be_a_blocked_path_or_other_board(self):
         case = "C-no-room"
         common, details = control(case)
         common["source_sha256_before_read"] = common["source_sha256_after_read"] = digest("wrong-source")
-        details.update(width_cap_for_no_room=("15", "mil"),
+        details.update(width_cap_for_no_room=("0.381", "mm"),
                        whole_path_model_blocked_or_supported="blocked",
                        diagnostic_code_and_field_path="INSUFFICIENT;MISSING_THICKNESS;/layers/1/thickness",
                        branch_junction_coordinates=("25;5.127", "mm"))
-        self.assert_blocked(self.run_c(case, common, details), "source_sha256_before_read B0_SOURCE_REQUIRED",
+        self.assert_blocked(self.run_c(case, common, details), "C-common - B0_TABLE_BYTES_REQUIRED",
                             "width_cap_for_no_room NO_ROOM_NOT_PROVEN",
                             "whole_path_model_blocked_or_supported FROZEN_VALUE_CONFLICT",
                             "diagnostic_code_and_field_path DIAGNOSTIC_PATH_CONFLICT",
                             "branch_junction_coordinates NOT_APPLICABLE_MUST_BE_BLANK")
+
+    def test_c_no_room_requires_exact_millimeters_not_a_rounded_mil_equivalent(self):
+        case = "C-no-room"
+        _, details = control(case)
+        details["width_cap_for_no_room"] = ("11.4173228346456693", "mil")
+        self.assert_blocked(self.run_c(case, None, details), "width_cap_for_no_room VALUE_OR_UNIT_FORMAT")
+        details["width_cap_for_no_room"] = ("0.2900000000000001", "mm")
+        self.assert_blocked(self.run_c(case, None, details), "width_cap_for_no_room FROZEN_VALUE_CONFLICT")
 
     def test_c_missing_cannot_be_satisfied_with_zero_or_an_unrelated_field(self):
         case = "C-missing-thickness"

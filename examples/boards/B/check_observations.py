@@ -111,6 +111,7 @@ class Form:
         self.rows = {}
         self.active = set()
         self.problems = problems
+        self.data = None
         if str(path).startswith(("\\\\", "//")):
             self.issue("LOCAL_PATH_REQUIRED")
             return
@@ -126,6 +127,7 @@ class Form:
         except (OSError, UnicodeError, ValueError):
             self.issue("UNREADABLE_UTF8_FILE")
             return
+        self.data = data
         for number, line in enumerate(text.removesuffix("\n").split("\n"), 1):
             line = line.removesuffix("\r")
             if not CSV_LINE.fullmatch(line) or not line.isprintable():
@@ -190,11 +192,13 @@ class Form:
                 else:
                     self.active.add(item)
 
-    def field(self, item, layout, *expected):
+    def field(self, item, layout, *expected, unit=None):
         if item not in self.active:
             return None
         row = self.rows[item]
         try:
+            if unit is not None and row.unit != unit:
+                raise ValueError("unexpected unit for this field")
             actual = parts(row.value, row.unit, layout)
         except (ValueError, KeyError):
             self.issue("VALUE_OR_UNIT_FORMAT", item)
@@ -313,14 +317,12 @@ def check_board(form, design, case, geometry, *, d1_missing=False, slot=False):
     }
 
 
-def check_revisions(base, other, form, *, same_source):
+def check_distinct_revisions(base, other, form):
     if base["identity"] and other["identity"] and base["identity"] != other["identity"]:
         form.issue("BOARD_IDENTITY_CONFLICT", "stable_project_and_pcb_identity")
     for key, item in (("revision", "case_revision"), ("digest", DIGEST), ("archive", "local_archive_identity")):
-        if key == "archive" and same_source:
-            continue
-        if base[key] and other[key] and (base[key] == other[key]) != same_source:
-            form.issue("B0_SOURCE_REQUIRED" if same_source else "INDEPENDENT_REVISION_REQUIRED", item)
+        if base[key] and other[key] and base[key] == other[key]:
+            form.issue("INDEPENDENT_REVISION_REQUIRED", item)
 
 
 def check_c(args, problems, design, keys_b, controls, keys_c):
@@ -345,17 +347,26 @@ def check_c(args, problems, design, keys_b, controls, keys_c):
     same = case == "C-no-room" or (
         case == "C-missing-thickness" and change is not None and change[1] == "independent-input"
     )
-    common_form = Form(args.common, "C-common", keys_b, problems)
-    common = check_board(common_form, design, baseline if same else case, baseline,
-                         d1_missing=case == "C-missing-thickness" and not same,
-                         slot=case == "C-plane-slot")
-    check_revisions(base, common, common_form, same_source=same)
+    if same:
+        common = base
+        if args.common is not None:
+            common_form = Form(args.common, "C-common", keys_b, problems)
+            if common_form.data is not None and base_form.data is not None and common_form.data != base_form.data:
+                common_form.issue("B0_TABLE_BYTES_REQUIRED")
+    else:
+        if args.common is None:
+            problems.append("C-common - NATIVE_COMMON_TABLE_REQUIRED")
+            return
+        common_form = Form(args.common, "C-common", keys_b, problems)
+        common = check_board(common_form, design, case, baseline, d1_missing=case == "C-missing-thickness",
+                             slot=case == "C-plane-slot")
+        check_distinct_revisions(base, common, common_form)
 
     get("whole_path_model_blocked_or_supported", "t", "supported" if case == "C-no-room" else "blocked")
     diagnostic_item = "diagnostic_code_and_field_path"
     diag = get(diagnostic_item, "ttp", variant["expected_decision"], C_CODES[case], None)
     if case == "C-no-room":
-        cap = first(get("width_cap_for_no_room", "q", variant["max_total_width_nm"]))
+        cap = first(get("width_cap_for_no_room", "q", variant["max_total_width_nm"], unit="mm"))
         limits = design["limits"]
         if cap is not None and cap >= 2 * limits["min_width_nm"] + limits["min_gap_nm"]:
             detail.issue("NO_ROOM_NOT_PROVEN", "width_cap_for_no_room")
@@ -418,7 +429,7 @@ def main(argv=None):
         target.add_argument("--b0", type=Path, required=True, help="Local B0 observations CSV")
     b.add_argument("--wrong", type=Path, required=True, help="Local Bwrong observations CSV")
     b.add_argument("--b1", type=Path, required=True, help="Local B1 observations CSV")
-    c.add_argument("--common", type=Path, required=True, help="Local B-template CSV for this C variant")
+    c.add_argument("--common", type=Path, help="Required for a native C revision; otherwise reuse --b0 byte-for-byte")
     c.add_argument("--detail", type=Path, required=True, help="Local C-template CSV for this C variant")
     args = parser.parse_args(argv)
     try:
@@ -434,7 +445,7 @@ def main(argv=None):
             form = Form(path, case, keys_b, problems)
             observed = check_board(form, design, case, case)
             for previous in checked:
-                check_revisions(previous, observed, form, same_source=False)
+                check_distinct_revisions(previous, observed, form)
             checked.append(observed)
     else:
         check_c(args, problems, design, keys_b, controls, keys_c)
