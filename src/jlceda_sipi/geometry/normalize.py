@@ -3,11 +3,12 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
+from hashlib import sha256
 import math
 
 from jlceda_sipi.contracts import (
     ContractError, Diagnostics, RawBoard, Segment, Snapshot, SnapshotSource, Stack,
-    to_document, validate_business, validate_normalization_dk,
+    dumps, to_document, validate_business, validate_normalization_dk,
 )
 
 from .pairing import pair_routes
@@ -120,23 +121,24 @@ def _options(overrides, issues):
 
     confirmations = {}
     at = root + "/confirmed_planes"
-    fields = ("source", "board_id", "revision", "input_sha256", "net")
+    fields = ("source", "board_id", "revision", "input_sha256", "raw_sha256", "net")
     for layer, value in mapping(data.get("confirmed_planes", {}), at).items():
         if text(layer, at) is None:
             continue
         path = _pointer(at, layer)
         properties = mapping(value, path)
         keys(properties, path, {*fields, "parent_ids"})
-        info = [text(properties.get(field), path + "/" + field) for field in fields]
-        sha = info[3]
-        if sha is not None and (len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha)):
-            add(path + "/input_sha256", "Expected the captured board's lowercase SHA-256")
+        info = {field: text(properties.get(field), path + "/" + field) for field in fields}
+        for field in ("input_sha256", "raw_sha256"):
+            digest = info[field]
+            if digest is not None and (len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
+                add(path + "/" + field, "Expected a lowercase SHA-256 digest")
         parents = properties.get("parent_ids")
         if (not isinstance(parents, tuple) or not parents or any(_text(item) is None for item in parents)
                 or len(set(parents)) != len(parents)):
             add(path + "/parent_ids", "Expected a nonempty tuple of distinct captured parent IDs")
-        elif all(item is not None for item in info):
-            confirmations[layer] = _Confirmation(*info, parents)
+        elif all(item is not None for item in info.values()):
+            confirmations[layer] = _Confirmation(**info, parent_ids=parents)
 
     if not issues:
         return _Options(net, margin, materials, coat, confirmations)
@@ -217,6 +219,16 @@ def _effective_stack(raw, layout, options, issues):
         if layer.material is not None:
             layer_label += f" ({layer.material!r})"
         supplement = options.materials.get(layer.id)
+        if i in layout.coat and layer.thickness == 0:
+            # Explicitly zero exterior coating contributes no physical span
+            # or dielectric. Missing thickness and zero interior thickness
+            # are different observations, and still require evidence.
+            thicknesses[i] = Fraction(0)
+            provenance.append(f"{layer_label} has observed zero exterior thickness; no modeled span or Dk")
+            if supplement is not None:
+                issues.append(_issue("OVERRIDE_CONFLICT", at + "/thickness",
+                                     f"{layer_label} already declares zero exterior thickness"))
+            continue
         # As with D03 dimensions, sum captured decimals in their exact unit
         # ratio and only round to float64 at the SI boundary.
         z = Fraction(str(layer.thickness)) * scale if layer.thickness is not None else None
@@ -329,12 +341,15 @@ def normalize(raw: RawBoard, overrides: Mapping[str, object] | None = None) -> S
 
     Optional ``confirmed_planes`` maps an adjacent physical layer ID to
     ``{"source": label, "board_id": ..., "revision": ..., "input_sha256":
-    ..., "net": ..., "parent_ids": (...,)}``. This attests that the existing
-    candidate RawPour.fills on that layer/net are final, positively filled
-    copper (with holes/clearances), fresh for the named raw capture. It does
-    not accept new polygons or override any known gap, conflicting raw
-    evidence or unresolved D01 capture warning. Sources are portable evidence
-    labels; callers must not include local paths or credentials.
+    ..., "raw_sha256": ..., "net": ..., "parent_ids": (...,)}``. The editor's
+    source digest is ``input_sha256``. To bind the actual candidate geometry
+    and diagnostics, ``raw_sha256`` is
+    ``sha256(contracts.dumps(raw, indent=None).encode("utf-8")).hexdigest()``,
+    not a digest of arbitrary raw JSON file bytes. This attests that existing
+    candidate RawPour.fills on that layer/net are fresh positive final copper,
+    with holes/clearances. It cannot add polygons or override any known gap,
+    conflicting evidence or unresolved D01 capture warning. Sources are
+    portable evidence labels, not local paths or credentials.
 
     Diagnostics refer to raw paths, except caller option faults under
     ``/overrides`` and any final v1 Snapshot validation errors.
@@ -371,12 +386,13 @@ def normalize(raw: RawBoard, overrides: Mapping[str, object] | None = None) -> S
     import shapely as shp  # D03 has already verified availability of the optional extra.
 
     axes = board_coordinates(raw)
+    raw_sha256 = sha256(dumps(raw, indent=None).encode("utf-8")).hexdigest() if options.confirmations else None
     planes = tuple(_prepare_plane(raw, i, options.net, options.confirmations.get(raw.layers[i].id),
-                                  axes, shp, issues) for i in layout.reference_indices)
-    line_paths = {line.id: f"/lines/{i}" for i, line in enumerate(raw.lines)}
+                                  raw_sha256, axes, shp, issues) for i in layout.reference_indices)
+    line_refs = {line.id: (i, line) for i, line in enumerate(raw.lines)}
     segments = []
     for section in sections:
-        plane = _check_planes(section, planes, options.margin_m, line_paths, shp, issues)
+        plane = _check_planes(section, planes, options.margin_m, line_refs, axes, shp, issues)
         if plane is not None:
             state, evidence = plane
             segments.append(Segment(section.id, section.p, section.n, section.width_m, section.gap_m,

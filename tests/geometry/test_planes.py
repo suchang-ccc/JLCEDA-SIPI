@@ -1,6 +1,7 @@
 """D04 synthetic evidence. Explicit v1 polygons here represent final copper, not native artwork."""
 
 from dataclasses import replace
+from hashlib import sha256
 from importlib.util import find_spec
 import subprocess
 import sys
@@ -251,14 +252,32 @@ def test_rotated_return_band_uses_oriented_trace_sides_not_axis_aligned_extent()
 
 
 @needs_geometry
-def test_known_same_net_tiles_cover_but_never_fill_over_explicit_holes():
+def test_exact_sloping_common_edge_does_not_require_gap_filling_tolerance():
+    # Coordinates independently constructed with the 3-4-5 basis, device origin (9, 7) mm.
+    # Local span is x in [0,10] mm and y in [-.2,.7] mm (trace half-width .1 + margin .1).
+    direction = (((9, 7), (15, 15)), ((8.6, 7.3), (14.6, 15.3)))
+    contour = ((9.16, 6.88), (15.16, 14.88), (14.44, 15.42), (8.44, 7.42))
+    raw = _board(direction=direction, pours=(_pour(fills=(Polygon(contour),)),))
+    assert isinstance(_run(raw), Snapshot)
+    # Move only the P-side boundary inward by 0.1 µm; a real narrow gap cannot pass.
+    slit = ((9.15992, 6.88006), (15.15992, 14.88006), *contour[2:])
+    _issue(_run(replace(raw, pours=(_pour(fills=(Polygon(slit),)),))), "PLANE_GAP")
+
+
+@needs_geometry
+def test_known_same_net_tiles_can_fill_a_local_polygon_hole_but_not_a_true_gap():
     left = _pour("left", parent="one-parent", fills=(Polygon(_ring(-1, -1, 5, 2)),))
     right = _pour("right", parent="one-parent", fills=(Polygon(_ring(5, -1, 11, 2)),))
     snap = _snapshot(_run(_board(pours=(left, right))))
     assert "POURED 'left'" in snap.segments[0].evidence
     assert "POURED 'right'" in snap.segments[0].evidence
-    conflicting = _pour("known-hole", fills=(Polygon(_PLANE.outline, (_ring(4, 0.2, 6, 0.3),)),))
-    _issue(_run(_board(pours=(left, right, conflicting))), "PLANE_GAP", ids=("known-hole",))
+    with_hole = _pour("known-hole", fills=(Polygon(_PLANE.outline, (_ring(4, 0.2, 6, 0.3),)),))
+    positive_inside_hole = _pour("overlap", fills=(Polygon(_ring(4, 0.2, 6, 0.3)),))
+    _snapshot(_run(_board(pours=(with_hole, positive_inside_hole))))
+    incomplete = replace(positive_inside_hole, fills=(Polygon(_ring(4, 0.2, 5.9999, 0.3)),))
+    _issue(_run(_board(pours=(with_hole, incomplete))), "PLANE_GAP", ids=("known-hole",))
+    unknown = replace(positive_inside_hole, fill_status="unknown")
+    _issue(_run(_board(pours=(with_hole, unknown))), "PLANE_GAP", ids=("known-hole",))
 
 
 @needs_geometry
@@ -296,6 +315,7 @@ def _candidate_plane(**changes):
 def _attest(raw, **overrides):
     return {"ref": {"source": "reviewed fixture artwork source", "board_id": raw.board_id,
                     "revision": raw.revision, "input_sha256": raw.input_sha256,
+                    "raw_sha256": sha256(dumps(raw, indent=None).encode("utf-8")).hexdigest(),
                     "net": "GND", "parent_ids": ("pour-copper",)} | overrides}
 
 
@@ -312,12 +332,22 @@ def test_confirmation_is_scoped_to_existing_candidate_copper_not_a_proof_by_name
 
 @pytest.mark.parametrize("changes", [
     {"board_id": "different-board"}, {"revision": "stale"}, {"input_sha256": "b" * 64},
+    {"raw_sha256": "c" * 64},
     {"net": "PWR"}, {"parent_ids": ("other",)}, {"parent_ids": ("pour-copper", "other")},
 ])
 @needs_geometry
 def test_confirmation_cannot_be_replayed_against_different_evidence(changes):
     raw = _candidate_plane()
     _issue(_run(raw, confirmed_planes=_attest(raw, **changes)), "INVALID_PLANE_CONFIRMATION")
+
+
+@needs_geometry
+def test_confirmation_cannot_be_replayed_after_replacing_candidate_geometry_with_same_capture_hash():
+    raw = _candidate_plane()
+    previous = _attest(raw)
+    changed = replace(raw, pours=(replace(raw.pours[0], fills=(Polygon(_ring(-2, -2, 12, 3)),)),))
+    assert changed.input_sha256 == raw.input_sha256
+    _issue(_run(changed, confirmed_planes=previous), "INVALID_PLANE_CONFIRMATION")
 
 
 @needs_geometry
@@ -340,6 +370,16 @@ def test_no_confirmation_can_cover_known_gap_or_create_copper_inside_candidate_h
         _issue(result, "PLANE_GAP", ids=("p-line", "n-line", "copper"))
         if status == "known":
             _issue(result, "INVALID_PLANE_CONFIRMATION")
+
+    with_hole = replace(raw.pours[0], fills=(hole,))
+    plug = _pour("plug", fills=(Polygon(hole.holes[0]),), status="unknown")
+    mixed = replace(raw, pours=(replace(with_hole, fill_status="known"), plug))
+    refused = _run(mixed, confirmed_planes=_attest(mixed, parent_ids=("pour-plug",)))
+    _issue(refused, "INVALID_PLANE_CONFIRMATION")
+    _issue(refused, "PLANE_GAP", ids=("copper",))
+    all_candidates = replace(raw, pours=(with_hole, plug))
+    _issue(_run(all_candidates, confirmed_planes=_attest(all_candidates, parent_ids=("pour-copper", "pour-plug"))),
+           "PLANE_GAP", ids=("copper",))
 
 
 @needs_geometry
@@ -402,6 +442,22 @@ def test_multiple_dielectric_values_and_no_unsourced_real_bare_surface_assumptio
     snap = _snapshot(_run(real_kind_fixture, coat=coat))
     assert snap.stack.coat_m == 0 and "synthetic confirmation of bare surface" in snap.stack.provenance
     assert snap.source.editor_version == "fixture-only" and snap.source.input_sha256 == _SHA
+
+
+@needs_geometry
+def test_explicit_zero_exterior_is_not_missing_or_a_zero_internal_dielectric():
+    raw = _board()
+    outer = RawLayer("mask", "dielectric", 0, "fixture absent coating", 4.8, 0)
+    real_kind_fixture = replace(raw, kind="jlceda-cli", editor_version="fixture-only",
+                                input_sha256=_SHA, layers=(outer, *raw.layers))
+    snap = _snapshot(_run(real_kind_fixture))
+    assert snap.stack.coat_m == 0 and snap.stack.er == 3.4
+    assert "observed zero exterior thickness" in snap.stack.provenance
+    assert snap.stack.trace_m == pytest.approx(35e-6)
+    missing = replace(real_kind_fixture, layers=(replace(outer, thickness=None), *raw.layers))
+    _issue(_run(missing), "MISSING_THICKNESS", path="/layers/0/thickness")
+    internal = replace(raw, layers=(raw.layers[0], replace(raw.layers[1], thickness=0), raw.layers[2]))
+    _issue(_run(internal), "MISSING_THICKNESS", path="/layers/1/thickness")
 
 
 @needs_geometry

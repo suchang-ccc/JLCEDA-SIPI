@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from fractions import Fraction
 import json
 import math
 from typing import TYPE_CHECKING
@@ -27,6 +28,7 @@ class _Confirmation:
     board_id: str
     revision: str
     input_sha256: str
+    raw_sha256: str
     net: str
     parent_ids: tuple[str, ...]
 
@@ -108,7 +110,7 @@ def _polygon(shp, axes, polygon):
     return copper, tuple(shp.Polygon(ring) for ring in rings)
 
 
-def _prepare_plane(raw, layer_index, net, confirmation, axes, shp, issues):
+def _prepare_plane(raw, layer_index, net, confirmation, raw_sha256, axes, shp, issues):
     layer = raw.layers[layer_index].id
     rows = []
     parent_scopes = defaultdict(set)
@@ -141,6 +143,7 @@ def _prepare_plane(raw, layer_index, net, confirmation, axes, shp, issues):
         if (
             (confirmation.board_id, confirmation.revision, confirmation.input_sha256, confirmation.net)
             == (raw.board_id, raw.revision, raw.input_sha256, net)
+            and confirmation.raw_sha256 == raw_sha256
             and set(confirmation.parent_ids) == parents
             and capture_ids is None
             and not observed
@@ -151,7 +154,8 @@ def _prepare_plane(raw, layer_index, net, confirmation, axes, shp, issues):
         else:
             issues.append(_issue(
                 "INVALID_PLANE_CONFIRMATION", f"/layers/{layer_index}/id",
-                f"Confirmation for {layer}:{net} must match this raw board, revision, capture digest "
+                f"Confirmation for {layer}:{net} must match this raw board, revision, capture digest, "
+                "normalized raw content digest "
                 "and the exact parents of existing unambiguous candidate copper; it cannot supply "
                 "missing geometry or supersede observed copper or unresolved capture warnings",
                 *(row.pour.id for row in unresolved or observed),
@@ -175,8 +179,73 @@ def _prepare_plane(raw, layer_index, net, confirmation, axes, shp, issues):
                   tuple(patches), shp.STRtree([p.shape for p in patches]))
 
 
-def _band(section, margin_m, shp):
+def _captured_corners(section, margin_m, line_refs, axes):
+    """When provable, transform exact captured-unit corners identically to fill vertices."""
+    scale = Fraction(str(axes.scale))
+    margin = Fraction(str(margin_m)) / scale
+    corners = []
+    for trace in (section.p, section.n):
+        if len(trace.ids) != 1:
+            return None
+        _, line = line_refs[trace.ids[0]]
+        a, b = line.start, line.end
+        endpoints = (trace.start_m, trace.end_m)
+        anchors = (axes.point(a), axes.point(b))
+        if endpoints != anchors and endpoints != anchors[::-1]:
+            # A D03 projected cut is not necessarily an original raw vertex.
+            return None
+        a, b = (tuple(Fraction(str(c)) for c in point) for point in (a, b))
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length2 = dx * dx + dy * dy
+        num, den = math.isqrt(length2.numerator), math.isqrt(length2.denominator)
+        if not num or num * num != length2.numerator or den * den != length2.denominator:
+            return None
+        radius = Fraction(str(line.width)) / 2 + margin
+        factor = radius / Fraction(num, den)
+        ox, oy = -dy * factor, dx * factor
+        for x, y in (a, b):
+            corners.extend(((x + ox, y + oy), (x - ox, y - oy)))
+
+    # The inner vertices of parallel, aligned trace strips lie on the two
+    # segment caps. Discard exact collinearity before conversion: rounding
+    # those points independently can put them just outside the real caps.
+    points = sorted(set(corners))
+
+    def chain(vertices):
+        edge = []
+        for point in vertices:
+            while len(edge) >= 2:
+                a, b = edge[-2:]
+                cross = (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0])
+                if cross > 0:
+                    break
+                edge.pop()
+            edge.append(point)
+        return edge[:-1]
+
+    vertices = []
+    for corner in chain(points) + chain(reversed(points)):
+        try:
+            coords = tuple(float(c) for c in corner)
+        except OverflowError:
+            return None
+        if tuple(Fraction(str(c)) for c in coords) != corner:
+            return None
+        vertices.append(axes.point(coords))
+    return vertices
+
+
+def _band(section, margin_m, line_refs, axes, shp):
     """Hull of both finite-width trace projections, expanded transverse to routing."""
+    corners = _captured_corners(section, margin_m, line_refs, axes)
+    band = (shp.MultiPoint(_projected_corners(section, margin_m)).convex_hull
+            if corners is None else shp.Polygon(corners))
+    if not band.is_valid or not 0 < band.area < math.inf:
+        raise ValueError("Return band requires a finite, valid positive-area footprint")
+    return band
+
+
+def _projected_corners(section, margin_m):
     radius = section.width_m / 2 + margin_m
     corners = []
     for trace in (section.p, section.n):
@@ -189,21 +258,18 @@ def _band(section, margin_m, shp):
         ox, oy = -dy / length * radius, dx / length * radius
         for x, y in (trace.start_m, trace.end_m):
             outside = (x + ox, y + oy), (x - ox, y - oy)
-            if outside[0] == outside[1] or not all(math.isfinite(v) for pt in outside for v in pt):
+            if (x, y) in outside or not all(math.isfinite(v) for pt in outside for v in pt):
                 raise ValueError("Trace copper width or return margin is not representable")
             corners.extend(outside)
-    band = shp.MultiPoint(corners).convex_hull
-    if not band.is_valid or not 0 < band.area < math.inf:
-        raise ValueError("Return band requires a finite, valid positive-area footprint")
-    return band
+    return corners
 
 
-def _check_planes(section, planes, margin_m, line_paths, shp, issues):
+def _check_planes(section, planes, margin_m, line_refs, axes, shp, issues):
     """Return per-plane evidence only if all planes cover this entire D03 interval."""
     legs = section.p.ids + section.n.ids
-    path = line_paths[section.p.ids[0]]
+    path = f"/lines/{line_refs[section.p.ids[0]][0]}"
     try:
-        band = _band(section, margin_m, shp)
+        band = _band(section, margin_m, line_refs, axes, shp)
     except (ValueError, OverflowError, shp.errors.ShapelyError) as exc:
         issues.append(_issue("INVALID_RETURN_BAND", path, str(exc), *legs))
         return None
@@ -236,15 +302,25 @@ def _check_band(segment_id, legs, path, plane, band, shp, issues):
                              *legs, *(p.fill.pour.id for p in foreign)))
         return None
     cuts = [p for p in local if p.hole and p.shape.relate_pattern(band, "T********")]
-    if cuts:
-        first = cuts[0].fill
+    unresolved_evidence = plane.capture_ids is not None or (bool(plane.unresolved) and plane.confirmed is None)
+    copper = [p for p in local if not p.hole]
+    # A hole in one verified polygon is not a global keepout if another
+    # verified same-net polygon actually fills it. Untrusted/confirmed
+    # candidates are never used to close an explicit hole.
+    positive = (shp.union_all([p.shape for p in copper]) if copper and (cuts or not unresolved_evidence) else None)
+    covers = positive is not None and positive.covers(band)
+    open_cuts = cuts if plane.confirmed is not None else []
+    if cuts and not covers and plane.confirmed is None:
+        uncovered = band if positive is None else band.difference(positive)
+        open_cuts = [p for p in cuts if p.shape.relate_pattern(uncovered, "T********")]
+    if open_cuts:
+        first = open_cuts[0].fill
         issues.append(_issue("PLANE_GAP", first.path + "/fills",
-                             f"{label}: an explicit copper hole crosses the declared return band",
-                             *legs, *(p.fill.pour.id for p in cuts)))
-        return None
+                             f"{label}: a copper hole lacks proven coverage in the declared return band",
+                             *legs, *(p.fill.pour.id for p in open_cuts)))
     # Unresolved geometry (including negative artwork or stale cache) may
     # alter a purported positive fill. An outline does not bound that risk.
-    if plane.capture_ids is not None or (plane.unresolved and plane.confirmed is None):
+    if unresolved_evidence:
         unresolved = plane.unresolved
         issue_path = unresolved[0].path + "/fill_status" if unresolved else "/pours"
         kinds = "/".join(sorted({row.kind for row in unresolved})) or "fill"
@@ -254,14 +330,16 @@ def _check_band(segment_id, legs, path, plane, band, shp, issues):
             *legs, *(row.pour.id for row in unresolved), *(plane.capture_ids or ()),
         ))
         return None
-    copper = [p for p in local if not p.hole]
-    if copper and shp.union_all([p.shape for p in copper]).covers(band):
+    if open_cuts:
+        return None
+    if covers:
         details = tuple(dict.fromkeys(f"{p.fill.kind} {p.fill.pour.id!r} "
                                       f"(parent {p.fill.pour.parent_id!r})" for p in copper))
         provenance = "known effective copper" if plane.confirmed is None else (
             f"candidate copper confirmed by {plane.confirmed.source!r} "
             f"for {plane.confirmed.board_id!r}@{plane.confirmed.revision!r} "
-            f"with capture SHA-256 {plane.confirmed.input_sha256}"
+            f"with capture SHA-256 {plane.confirmed.input_sha256} "
+            f"and RawBoard content SHA-256 {plane.confirmed.raw_sha256}"
         )
         return f"{plane.label} {provenance}: " + ", ".join(details)
     if plane.observed or plane.confirmed is not None:
