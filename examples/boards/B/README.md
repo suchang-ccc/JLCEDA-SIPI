@@ -26,4 +26,29 @@
 
 在获明确授权后的独立环境，打开相应修订并**先于自动提取**填写[空白人工测量模板](manual-observation.v1.csv)的本地副本，每修订一份。原值有单位时分别写 `raw_value` / `raw_unit`；看不到的写原因，不抄表中设计标称。逐腿总长、逐段宽和边间距的 G01 比对误差门槛分别为 0.10 mm、0.01 mm、0.01 mm；身份、层、序和图元映射要一致。填好的原表、个人信息、临时路径不得进公开仓库。尚未授权 B/C 的编辑器重建、实铺或源工程副本操作。
 
+## 本地人工表预检
+
+[预检脚本](check_observations.py)仅需 Python 3.13 标准库。把下面三个参数换成填好的本地 CSV 副本路径，不要改仓库空表：
+
+```powershell
+python -I -B -X utf8 examples/boards/B/check_observations.py b --b0 "<B0.csv>" --wrong "<Bwrong.csv>" --b1 "<B1.csv>"
+python -I -B -X utf8 examples/boards/B/test_observations.py -v
+```
+
+每份表保留原表头和全部 `item`，每项只出现一次，不插空行。使用 UTF-8（可含 BOM），每个记录独占一行，文件不超过 256 KiB。`editor_observed` 填 `observed` 时填原值和证据定位；填 `missing` 时只填原因，原值和单位留空。缺失的必要项仍阻止预检，不能用零、边框或设计值代填。证据定位可复用同一份本地底稿的匿名编号；报告只列固定字段、表角色、行号和原因码，不回显表值、路径、摘要或原因原文。
+
+组合原值用半角分号分隔；ID 或匿名代号用英数及 `_.:-`，必要时在本地保留映射。一个有长度的字段只用一种 `mm` 或 `mil`，其他字段 `raw_unit` 留空；十进制小数用点，不用指数、千分号或非有限数。`x;y` 等是字段顺序，不是 CSV 列；带逗号的备注按 CSV 规则加引号。
+
+| 原表项 | `raw_value` 填法 |
+|---|---|
+| `case_revision`、`stable_project_and_pcb_identity` | `案例标签;保存修订代号`、`稳定工程代号;稳定PCB代号`。独立归档 `local_archive_identity` 各填一个代号。`editor_version` 填版本，`time_and_environment` 在一行记本地时间和环境。 |
+| `source_sha256_before_read` / `after_read` | 同一范围、同一归档算法下的 SHA-256 源摘要（64 个十六进制字符）；记录算法和源文件范围。前后须相同，三版保存修订、归档、源摘要须各自不同。 |
+| `board_outline_and_axes`、`pad_size_xy` | `xmin;ymin;xmax;ymax;board-lower-left;right;up`、`x尺寸;y尺寸`。坐标按记录的板原点和方向表达。 |
+| 两腿的网、焊盘、线段 | `*_net` 填网名；`*_pad_id` 为 `位号.引脚;现场ID`；`*_pad_center` 为 `x;y`；`*_primitive_id_and_endpoints` 为 `现场ID;起点x;起点y;终点x;终点y`，始终按 TX→RX；不得拿设计图元名冒充现场 ID。 |
+| 两腿的宽度、锁定、边距、总长 | `*_width`、`*_gap` 填单个长度；`*_lock` 填 `locked` 或 `unlocked`；`*_length_and_segment_count` 填 `所选直通路径总长;段数`。 |
+| 三层和材料 | `L1_layer_identity` 为 `L1;现场层ID`，L1 铜厚和等效涂层厚各填单个长度；`D1_thickness_and_end_surfaces` 为 `D1;现场层ID;L1-lower;L2-inner;厚度`；`D1_Dk_and_source` 为 `D1;Dk`；`L2_layer_identity_and_copper_thickness` 为 `L2;现场层ID;铜厚`。材料及等效涂层来源写证据列。 |
+| L2 GND 和实铺检查带 | `L2_reference_net_and_ground_pad` 为 `GND;接地焊盘ID;x;y`；`L2_real_fill_ids_and_check_rectangle_coverage` 为 `continuous;实铺ID列表;xmin;ymin;xmax;ymax`，多个 ID 用 `\|` 分隔。C 开槽用 `interrupted`；实铺未知写 `missing` 和原因。 |
+
+预检按冻结设计精确对照宽、边距及层厚；坐标/直线路径对齐容许 0.001 mm，总长对照容许 0.10 mm，不舍入跨过边界。它**不**比较现场提取与人工测量，因而未执行 G01 的逐段 0.01 mm 误差检查。B0、Bwrong 符合各自的故意缺陷设计，也仍违反最小线宽；只有 B1 目标尺寸符合已声明的几何尺寸组合。即便得出 `REVIEW_REQUIRED`（退出码 0），材料出处、实铺、归档摘要真实性、同一电气工况和独立重读仍须人工和对应流程复核。`PRECHECK_BLOCKED`（退出码 2）表示表有缺项或冲突，保留原证据并调查；没有自动合格、签字或发布状态。
+
 来源与权限：本例几何、尺寸限制、预期和模板由本项目原创，仅继承 B01 A 已公开开发的名义尺度与端点约定，可随本项目公开开发资料分发。不含 A 原生工程内容、第三方库/模型、商业工具产物、私有数据或硬件结果；未来采集、分发原生工程或填写后的实测记录需另经维护者授权并脱敏。
