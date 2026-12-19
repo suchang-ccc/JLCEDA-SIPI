@@ -2,25 +2,25 @@
 
 import argparse
 import copy
+import csv
 from hashlib import sha256
+from io import StringIO
 import json
 from math import hypot, isfinite, radians, sin
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile, ZipInfo
 
 from generate_project import (
-    BOTTOM, NAME, PCB, encode, generate, load_spec, native_records, original_id, project_index,
+    BOARD, BOTTOM, NAME, PCB, encode, generate, load_spec, native_records, original_id, project_index,
 )
+from verify_rebuild import INDEX, PCB_FILE, compare, expect, fingerprint, layout_digest, project_files, records
 
 
 POUR_ID = original_id("ground.pour")
 POURED_KEY = encode(["POURED", POUR_ID])
 FILL_MM_PER_UNIT = 0.254  # Saved POURED paths on 4.1.128, unlike LINE/PAD/POUR (mil).
-
-
-def expect(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def number(value):
@@ -98,28 +98,18 @@ def check_fill(cache, spec):
     return copper, len(holes), len(fills) - len(solid)
 
 
-def read_cache(pcb_path):
-    document = None
-    data = {}
-    for line in pcb_path.read_text(encoding="utf-8-sig").splitlines():
-        if not line.strip():
-            continue
-        head, payload = line.split("||", 1)
-        head = json.loads(head)
-        value = payload.removesuffix("|")
-        if head["type"] == "DOCHEAD":
-            document = json.loads(value)
-        elif (head["type"] in ("POUR", "POURED") and document
-              and (document["docType"], document["uuid"]) == ("PCB", PCB)):
-            key = (head["type"], head["id"])
-            if key not in data or data[key][0] <= head["ticket"]:
-                data[key] = (head["ticket"], json.loads(value) if value else None)
-    _, parent = data.get(("POUR", POUR_ID), (None, None))
+def _cache_from_bytes(pcb):
+    _, data = records(pcb)
+    parent = data.get(("PCB", PCB, "POUR", POUR_ID))
     expect(parent and (parent["layerId"], parent["netName"], parent["name"]) == (BOTTOM, "GND", "A_L2_GND"),
            "no verified B01 L2 GND parent")
-    _, cache = data.get(("POURED", POURED_KEY), (None, None))
+    cache = data.get(("PCB", PCB, "POURED", POURED_KEY))
     expect(cache and set(cache) == {"pourFill"}, "no editor-computed POURED record for B01")
     return cache
+
+
+def read_cache(pcb_path):
+    return _cache_from_bytes(pcb_path.read_bytes())
 
 
 def pcb_file(root):
@@ -128,8 +118,13 @@ def pcb_file(root):
 
 def export_public_copy(saved, dest):
     expect(saved.name == NAME, f"expected the dedicated {NAME} editor save")
-    cache = read_cache(pcb_file(saved))
-    check_fill(cache, load_spec())
+    index, pcb = project_files(saved)
+    spec = load_spec()
+    seed = "\n".join(native_records(spec)).encode()
+    expect(fingerprint(index, pcb)["layout_sha256"] == layout_digest(BOARD, PCB, *records(seed)),
+           "saved layout differs from the original B01 design")
+    cache = _cache_from_bytes(pcb)
+    check_fill(cache, spec)
     # Rebuild only from original inputs and the allowlisted compiled copper atom;
     # never copy a user's project, app session settings, or raw editor save.
     generate(dest)
@@ -178,35 +173,75 @@ def verify_public_copy(root):
         else:
             raise ValueError("invalid copper data unexpectedly passed")
 
-    print(f"PASS: B01 solid bounds mm [{', '.join(f'{v:.6f}' for v in copper)}]; "
+    print(f"PASS (public fixture only): B01 solid bounds mm [{', '.join(f'{v:.6f}' for v in copper)}]; "
           f"{holes} void(s) outside band; {strokes} stroke(s) excluded from proof; 3 negative checks")
     for path in (index_path, pcb_path):
         print(f"SHA-256 {path.relative_to(root).as_posix()} {sha256(path.read_bytes()).hexdigest()}")
 
 
 def compare_rebuilt(public, rebuilt):
-    spec = load_spec()
-    before, after = (read_cache(pcb_file(root)) for root in (public, rebuilt))
-    expect(check_fill(before, spec) == check_fill(after, spec), "rebuilt coverage changed")
+    expect(not pcb_file(public).samefile(pcb_file(rebuilt)), "use a separate B01 project copy")
+    compare(fingerprint(*project_files(rebuilt)), fingerprint(*project_files(public)))
+    print("B01 layout and copper match; not independent verification or manual measurement.")
 
-    def geometry(cache):
-        return [{k: v for k, v in fill.items() if k != "id"} for fill in cache["pourFill"]]
 
-    expect(geometry(before) == geometry(after), "rebuilt shape or stroke widths differ")
-    print("PASS: Saved rebuild reproduces published fill paths and stroke widths, ignoring cache IDs.")
+def make_kit(public, dest):
+    """Ship only a freshly generated no-cache project and explicit reviewer materials."""
+    expect(dest.suffix.lower() == ".zip" and not dest.resolve().is_relative_to(public),
+           "choose a new .zip outside the published project")
+    expect(not dest.exists(), "review kit already exists; choose a new file")
+    fixture = Path(__file__).resolve().parent
+    docs = fixture.parents[2] / "examples/boards/A"
+    with TemporaryDirectory() as temp:
+        working = Path(temp) / NAME
+        generate(working)
+        index, pcb = project_files(working)
+    expect(b'"POURED"' not in pcb, "the initial project must not contain a pour cache")
+    reference = {
+        "published": fingerprint(*project_files(public)),
+        "initial_sha256": [sha256(data).hexdigest() for data in (index, pcb)],
+    }
+    # Keep the v1 column order, but do not suggest any measurements.
+    blank = StringIO(newline="")
+    with (fixture / "manual-observation-v1.csv").open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        writer = csv.DictWriter(blank, fieldnames=reader.fieldnames)
+        writer.writeheader()
+        for row in reader:
+            writer.writerow({key: row[key] for key in ("id", "unit", "read_from")})
+    files = {
+        "START.md": (docs / "independent-rebuild.md").read_bytes(),
+        "field-observation.md": (docs / "field-observation.md").read_bytes(),
+        "manual-observation-v1.csv": blank.getvalue().encode("utf-8-sig"),
+        "verify_rebuild.py": (fixture / "verify_rebuild.py").read_bytes(),
+        "reference.json": (json.dumps(reference, indent=2) + "\n").encode(),
+        f"{NAME}/{INDEX}": index,
+        f"{NAME}/{PCB_FILE}": pcb,
+    }
+    with ZipFile(dest, mode="x") as archive:
+        for name, content in files.items():
+            info = ZipInfo(name)  # stable timestamp; no source paths, user names or editor saves
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, content)
+    print(f"B01 no-cache review kit SHA-256 {sha256(dest.read_bytes()).hexdigest()}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path, help="the sanitized B01 project directory")
-    parser.add_argument("--from-editor", type=Path, help="freshly saved B01 project directory to export")
-    parser.add_argument("--rebuilt", type=Path, help="compare a separately rebuilt and saved copy")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--from-editor", type=Path, help="freshly saved B01 project directory to export")
+    action.add_argument("--rebuilt", type=Path, help="compare a separately rebuilt and saved copy")
+    action.add_argument("--kit", type=Path, help="new ZIP for an independent, cache-free rebuild")
     args = parser.parse_args()
     if args.from_editor:
         export_public_copy(args.from_editor.resolve(), args.project.resolve())
     verify_public_copy(args.project.resolve())
     if args.rebuilt:
         compare_rebuilt(args.project.resolve(), args.rebuilt.resolve())
+    if args.kit:
+        make_kit(args.project.resolve(), args.kit)
 
 
 if __name__ == "__main__":

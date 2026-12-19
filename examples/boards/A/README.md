@@ -21,6 +21,16 @@
 
 ## 复建与独立记录
 
+**交给另一环境时，优先生成无实铺缓存的复建包。** 从仓库根执行以下命令，目标 ZIP 必须不存在。工具不会启动专业版。核对输出的 ZIP 摘要，再把 ZIP 和摘要分别交给复核者。
+
+```powershell
+python -B tests/fixtures/board_a/check_project.py examples/boards/A/SIPI_A_Uniform --kit B01-rebuild.zip
+```
+
+解压后从 [START.md](independent-rebuild.md) 开始。包中只有一个可打开的工程，来自相同的原创设计输入，不带 `POURED`；44 行表格清空了标称值和读数，不含本机自动观察结果。核验只说明保存内容与发布版是否相符；不证明谁在何处重铺，也不证明独立测量。不要将复核者的工作副本或填好的原表提交进仓库。
+
+### 已发布工程的复开对照
+
 1. 将完整的 `SIPI_A_Uniform/` 复制到新的本地目录，用专业版打开副本的同名 `.eprj3` 索引，再选同名 PCB。不要打开同名但路径不同的项目；重铺与保存只对副本进行。自动复建时，按[复建说明](local-editor-evidence.md#复建)执行。
 2. 在专业版重建 L2 GND 铺铜。查看 L2 的**实际填充**，检查参考网络、整条回流检查带和热焊开口的位置；边框、描边或缓存未知都不能替代实铜证据。
 3. 将 [手工核对表](../../../tests/fixtures/board_a/manual-observation-v1.csv) 和[独立复建记录模板](field-observation.md)复制到本地。在**未运行提取代码**前量取数值，填写 `editor_observed`，能读到原始值时另填 `raw_value` 和 `raw_unit`。不要把标称值或本机自动观测抄成人工读数。线宽和边距均为 5 mil；10 mil 是中心距，不是边距。
@@ -33,6 +43,7 @@
 ```powershell
 python tests/fixtures/board_a/check_spec.py
 python tests/fixtures/board_a/check_project.py examples/boards/A/SIPI_A_Uniform
+python -I -B tests/fixtures/board_a/test_rebuild.py
 pwsh -NoProfile -File tests/check_design.ps1
 python tools/dispatch.py
 ```
@@ -40,5 +51,7 @@ python tools/dispatch.py
 `check_spec.py` 只校验设计规格和空白数值模板，不确认任何实铺、板材或现场测量。检查带的 X 向包络包含端点焊盘外延；Y 向包络按线宽与焊盘宽度中较大者计算。六个反例包括中心距误填、参考铜范围不够、端点重复、预填观察值，以及检查带仅罩住窄焊盘却遗漏上侧或下侧走线铜边。
 
 `check_project.py` 检查公开原生文件的来源、实铺记录与检查带，并拒绝仅有描边、实铜范围不足、带内有洞三个反例。不运行编辑器、D01/D02 或求解器。
+
+`--rebuilt` 要求分开的已保存副本，拒绝自比、PCB 字节未变、索引关联或设计记录变化。对照会保留图元身份，忽略临时实铺 ID 和此版本已见的 `PRIMITIVE` 显示偏好。`test_rebuild.py` 使用明确构造的模拟保存件，仅测离线工具，并不产生现场证据。
 
 来源与分发：工程几何、封装、器件和原生文件来自本项目原创设计，铺铜由专业版计算。依 Issue #3 的维护者授权，本目录的脱敏板例与复建说明可随 PR #34 和本仓库公开；不包含原始编辑器工作目录、账户字段、私板、第三方库资产或实际制造资料。该授权不延伸到其他工程。
