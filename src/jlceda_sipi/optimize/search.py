@@ -148,16 +148,19 @@ def _band_metrics(
     # extremum comparisons retain the earliest sample when tied.
     i11 = i21 = indices.start
     s11, s21 = -1.0, float("inf")
-    passive_bound = 1 + 128 * float_info.epsilon * segment_count
+    roundoff = (128 * float_info.epsilon) * segment_count  # Same lossless tolerance as C01.
     for i, (reflection, transmission) in enumerate(zip(f.sdd11, f.sdd21, strict=True)):
         try:
             reflected, transmitted = abs(reflection), abs(transmission)
         except (OverflowError, TypeError):
             raise _error("UNREPRESENTABLE_BAND_METRIC", f"/frequency/frequency_hz/{i}",
                          "Channel must provide usable raw complex samples") from None
-        if max(reflected, transmitted) > passive_bound or transmitted == 0:
+        if max(reflected, transmitted) > 1 + roundoff or transmitted == 0:
             raise _error("UNQUALIFIED_CHANNEL_MAGNITUDE", f"/frequency/frequency_hz/{i}",
                          f"Invalid passive-cascade magnitude or zero transmission at {axis[i]:g} Hz")
+        if abs(reflected * reflected + transmitted * transmitted - 1) > roundoff:
+            raise _error("CHANNEL_POWER_IMBALANCE", f"/frequency/frequency_hz/{i}",
+                         f"The v1 lossless two-port does not conserve incident power at {axis[i]:g} Hz")
         if i in indices:
             if reflected > s11:
                 i11, s11 = i, reflected

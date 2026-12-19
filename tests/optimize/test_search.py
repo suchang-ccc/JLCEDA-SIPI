@@ -384,13 +384,17 @@ def test_explicit_band_endpoints_must_be_covered(compact, start, stop, edge):
     ("short_axis", "CHANNEL_AXIS_MISMATCH"), ("wrong_axis", "CHANNEL_AXIS_MISMATCH"),
     ("short_column", "SHAPE_MISMATCH"), ("wrong_model", "CHANNEL_MODEL_MISMATCH"),
     ("mutable_series", "INVALID_CONTRACT_RECORD"), ("nonpassive", "UNQUALIFIED_CHANNEL_MAGNITUDE"),
-    ("zero_s21", "UNQUALIFIED_CHANNEL_MAGNITUDE"), ("blocked", "TEST_BAD_CHANNEL"),
+    ("zero_s21", "UNQUALIFIED_CHANNEL_MAGNITUDE"), ("power_imbalance", "CHANNEL_POWER_IMBALANCE"),
+    ("blocked", "TEST_BAD_CHANNEL"),
     ("empty_exception", "CHANNEL_EVALUATION_FAILED"), ("nonblocking_exception", "CHANNEL_EVALUATION_FAILED"),
 ])
 def test_unusable_channel_evidence_is_not_a_pass(compact, install_section_test_double, stage, malformed, code):
     snapshot, setup, limits = compact
-    install_section_test_double({85_000: 120.0, 100_000: 100.0, 127_000: 100.0})
+    z_neck = 100.0 if malformed == "power_imbalance" and stage == "baseline" else 120.0
+    install_section_test_double({85_000: z_neck, 100_000: 100.0, 127_000: 100.0})
     limits = replace(limits, width_nm=(100_000,), gap_nm=(154_000,))
+    if malformed == "power_imbalance":
+        limits = replace(limits, band=BandLimit(1e9, 1e9, min_return_loss_db=10, max_insertion_loss_db=0.1))
     notes = Diagnostics((Diagnostic(Stage.CHANNEL, "TEST_BAD_CHANNEL", "/frequency", "Test-only diagnostic",
                                     blocking=malformed != "nonblocking_exception"),))
 
@@ -413,6 +417,15 @@ def test_unusable_channel_evidence_is_not_a_pass(compact, install_section_test_d
             return replace(real, frequency=replace(f, sdd21=(1.01 + 0j, *f.sdd21[1:])))
         if malformed == "zero_s21":
             return replace(real, frequency=replace(f, sdd21=(0j, *f.sdd21[1:])))
+        if malformed == "power_imbalance":
+            # 0.18 reflection passes the return loss threshold. The physical
+            # paired transmission fails insertion loss; a forged unity SDD21
+            # would conceal that failure without exceeding 1 individually.
+            physical = _frequency_response_test_double(setup, (0j, 0.18j, 0j, 0j))
+            f = physical.frequency
+            assert -20 * log10(abs(f.sdd11[1])) >= limits.band.min_return_loss_db
+            assert -20 * log10(abs(f.sdd21[1])) > limits.band.max_insertion_loss_db
+            return replace(physical, frequency=replace(f, sdd21=(f.sdd21[0], 1 + 0j, *f.sdd21[2:])))
         if malformed == "empty_exception":
             raise ContractError(Diagnostics())
         if malformed == "nonblocking_exception":
@@ -431,6 +444,9 @@ def test_unusable_channel_evidence_is_not_a_pass(compact, install_section_test_d
         assert not result.decision.candidates
         path = result.baseline
     assert path.band is None and code in {d.code for d in path.diagnostics.items}
+    if malformed == "power_imbalance":
+        issue, = path.diagnostics.items
+        assert issue.path == "/frequency/frequency_hz/1" and issue.blocking
     if malformed == "nonblocking_exception":
         assert notes.items[0] in path.diagnostics.items
     _assert_wire(result.decision)
