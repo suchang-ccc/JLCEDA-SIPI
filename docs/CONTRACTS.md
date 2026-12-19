@@ -74,7 +74,7 @@ else:
 - `raw_sha256` 固定为 `sha256(jlceda_sipi.contracts.dumps(raw, indent=None).encode("utf-8")).hexdigest()`，和 D04 一致。使用 v1 的字段顺序、数值表示、默认空格及 UTF-8，不是通用规范 JSON，也不是 `raw.json` 的文件摘要。回归测试固定了含非 ASCII 字符的黄金向量。
 - `pcb_uuid` 是选定 PCB 的 `DOCHEAD` 文档 UUID，`pcb_sha256` 是原件字节的 SHA-256，不是解析后的对象摘要。不要把附证自身的 UUID/SHA 再传回当作独立证据。绑定只检查元数据及 v1 对应关系；D01 还要从显式原件独立提取并比较完整区域与路径（包括顺序和数值类型）。
 
-`pours[]` 非空，逐条记录 `kind: "POURED"`、`id`、`parent_id`、`layer`、`net`、`regions[]`，与全部 v1 `pours` 一一对应。`id` 与 `parent_id` 可相同或不同，不可重复归属。`regions[]` 可为空；每个区域 `id` 全板唯一，保留布尔 `fill`、非负 `strokeWidth` 和有序 `path` 子数组。子路径以原生 `x,y` 开始；`L` 后是至少一对 `x,y`，`ARC` 后是单个 `角度,x,y` 三元组；然后可接下一个命令。未支持的编码明确拒绝。`units` 固定为 `native`，`scale`、`axes`、`polarity`、`freshness` 均固定为 `UNVERIFIED`，`coverage` 固定为 `UNKNOWN`。不换算单位、不将弧替为弦、不丢弃任何子路径；不根据描边、子路径顺序或绕向推断实铜或孔洞。
+`pours[]` 非空，逐条记录 `kind: "POURED"`、`id`、`parent_id`、`layer`、`net`、`regions[]`，与全部 v1 `pours` 一一对应。同一条覆铜的 `id` 与 `parent_id` 可相同或不同，但任一标识不能出现在另一条覆铜的 `id` 或 `parent_id`。`regions[]` 可为空；区域 `id` 全板唯一，也不能等于任何覆铜的 `id` 或 `parent_id`。这样仅含 ID 的采集告警就不会混淆归属。区域保留布尔 `fill`、非负 `strokeWidth` 和有序 `path` 子数组。子路径以原生 `x,y` 开始；`L` 后是至少一对 `x,y`，`ARC` 后是单个 `角度,x,y` 三元组；然后可接下一个命令。未支持的编码明确拒绝。`units` 固定为 `native`，`scale`、`axes`、`polarity`、`freshness` 均固定为 `UNVERIFIED`，`coverage` 固定为 `UNKNOWN`。不换算单位、不将弧替为弦、不丢弃任何子路径；不根据描边、子路径顺序或绕向推断实铜或孔洞。
 
 绑定只接受 v1 对应行 `fill_status: unknown` 且 `fills: []`。对应的非阻断 `capture` `/pours` 告警必须齐全：每个覆铜 ID 一个 `UNKNOWN_FRESHNESS`，每个区域 ID 一个 `UNVERIFIED_FILL_GEOMETRY`。实际 `LAYER_FILL`、普通覆铜与内电层混合、冲突或歧义告警均阻断；D01 无 ID 的 `UNKNOWN_PLANE / No live LAYER_FILL evidence` 信息不是内电层记录。v1 告警仅够核对区域 ID 的全集，不能证明所属父记录及完整原生内容，这一步仍由 D01 对原件独立校验。
 

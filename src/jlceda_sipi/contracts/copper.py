@@ -132,21 +132,25 @@ def _validate_path(tokens, at, id_):
 
 def _validate_content(document: dict) -> None:
     _validate_document(document)
-    pours, parents, regions = set(), set(), set()
+    owners = {}
     for i, pour in enumerate(document["pours"]):
         at = ("pours", i)
         id_, parent_id = pour["id"], pour["parent_id"]
         _reject_layer_fill(id_, parent_id, at)
-        for key, value, seen in (("id", id_, pours), ("parent_id", parent_id, parents)):
-            if value in seen:
-                _fail("DUPLICATE_ID", (*at, key), "Each POURED identity must be unique", (value,))
-            seen.add(value)
+        for key, value in (("id", id_), ("parent_id", parent_id)):
+            if owners.setdefault(value, i) != i:
+                _fail("DUPLICATE_ID", (*at, key), "A native POURED ID cannot identify two cache rows", (value,))
+
+    # Check every region against every cache identity, including later rows.
+    occupied = set(owners)
+    for i, pour in enumerate(document["pours"]):
         for j, region in enumerate(pour["regions"]):
-            row = (*at, "regions", j)
+            row = ("pours", i, "regions", j)
             region_id = region["id"]
-            if region_id in regions:
-                _fail("DUPLICATE_ID", (*row, "id"), "Native region ID is repeated", (region_id,))
-            regions.add(region_id)
+            if region_id in occupied:
+                _fail("DUPLICATE_ID", (*row, "id"),
+                      "Region ID cannot match a POURED ID, parent ID or another region", (region_id,))
+            occupied.add(region_id)
             for k, path in enumerate(region["path"]):
                 _validate_path(path, (*row, "path", k), region_id)
 

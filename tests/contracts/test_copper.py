@@ -169,9 +169,38 @@ def test_duplicate_poured_boundaries_or_ids(document, field):
     rejects(lambda: copper.from_document(document), "DUPLICATE_ID", f"/pours/1/{field}", Stage.BUSINESS)
 
 
+@pytest.mark.parametrize(("first_field", "second_field"), [("id", "parent_id"), ("parent_id", "id")])
+def test_poured_id_and_parent_share_one_namespace_even_if_raw_matches(witness, raw, first_field, second_field):
+    value = getattr(raw.pours[0], first_field)
+    changed = replace(raw, pours=(raw.pours[0], replace(raw.pours[1], **{second_field: value})))
+    if second_field == "id":
+        items = tuple(replace(item, primitive_ids=(value,)) if item.primitive_ids == (raw.pours[1].id,)
+                      else item for item in raw.diagnostics.items)
+        changed = replace(changed, diagnostics=replace(raw.diagnostics, items=items))
+    # v1 still accepts this record; rebinding a matching sidecar must not hide
+    # that a native ID now refers to different cache rows.
+    assert contracts.loads(RawBoard, contracts.dumps(changed)) == changed
+    bad = replace(witness, raw_sha256=copper.raw_sha256(changed),
+                  pours=(witness.pours[0], replace(witness.pours[1], **{second_field: value})))
+    rejects(lambda: copper.validate_binding(bad, changed, **PCB), "DUPLICATE_ID",
+            f"/pours/1/{second_field}", Stage.BUSINESS)
+
+
 def test_duplicate_region_across_pours_fails(document):
     document["pours"][1]["regions"].append(deepcopy(document["pours"][0]["regions"][0]))
     rejects(lambda: copper.from_document(document), "DUPLICATE_ID", "/pours/1/regions/0/id", Stage.BUSINESS)
+
+
+@pytest.mark.parametrize(("region_row", "owner_row"), [(0, 0), (0, 1), (1, 0)])
+@pytest.mark.parametrize("field", ["id", "parent_id"])
+def test_region_id_cannot_match_any_poured_id_or_parent(document, region_row, owner_row, field):
+    pours = document["pours"]
+    pours[1]["parent_id"] = "boundary-b"
+    region = deepcopy(pours[0]["regions"][0])
+    region["id"] = pours[owner_row][field]
+    pours[region_row]["regions"] = [region]
+    rejects(lambda: copper.from_document(document), "DUPLICATE_ID",
+            f"/pours/{region_row}/regions/0/id", Stage.BUSINESS)
 
 
 def test_named_inner_layer_encoding_is_not_supported(document):
