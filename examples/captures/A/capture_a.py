@@ -1,0 +1,421 @@
+"""D02: replay public A offline, or opt into a new headless, read-only fixture copy."""
+
+import argparse
+import csv
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+import json
+from math import isfinite
+from pathlib import Path
+import subprocess
+import time
+
+from jlceda_sipi.adapters.jlceda import Session, capture, discover
+from jlceda_sipi.adapters.jlceda._project import saved_state
+from jlceda_sipi.contracts import (
+    ContractError, RawBoard, Selection, dumps, loads, validate_normalization_dk,
+)
+
+
+B01 = "571cc3f2c61559a70a8125651961ddcf625d3c10"
+NAME = "SIPI_A_Uniform"
+UUID = "8549831a35e597f3"
+PCB = f"pcb/{NAME}.epcb2"
+INDEX = f"{NAME}.eprj3"
+PUBLISHED = {
+    INDEX: "8ed0ddafc647147b628c3b82e8b13821015c1e1b4fc43ce278a090562c404709",
+    PCB: "7050016bff60bb08b6f359a6f0662d7b4e560a39bc9e5191611bca82b74d7937",
+}
+SELECTION_HASH = "8c79e4b553cff424b7411f8666870109b0077674b8d3055e80fdb4a85acb2999"
+REVISION = "42b61c54b2b6760892add3cbd0a8673b6acfdcd4bd449ae3c24a741c58cbc7de"
+ROOT = Path(__file__).resolve().parents[3]
+LENGTH_TO_MM = {"mil": Decimal("0.0254"), "mm": Decimal(1)}
+MAX_ERROR_MM = {key: Decimal("0.10") if key.endswith("LENGTH") else Decimal("0.01")
+                for key in ("P_LENGTH", "N_LENGTH", "P_WIDTH", "N_WIDTH", "GAP")}
+
+# Activate only the public document in a newly created headless copy. All
+# subsequent data collection is through D01's fixed, read-only adapter.
+SELECT_A = """
+const {projectPath, uuid} = __CLI__.args;
+if (!await eda.dmt_Project.waitForReady(projectPath, 12000)) return false;
+const tab = await eda.dmt_EditorControl.openDocument(uuid);
+if (!tab || !await eda.dmt_EditorControl.waitForDocumentReady(tab, 8000)) return false;
+const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+return doc?.documentType === 3 && doc.uuid === uuid && doc.tabId === tab;
+"""
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def public_file(relative, expected):
+    result = subprocess.run(
+        ["git", "show", f"{B01}:examples/boards/A/{relative}"], cwd=ROOT,
+        capture_output=True, stdin=subprocess.DEVNULL, timeout=15,
+    )
+    require(not result.returncode and sha256(result.stdout).hexdigest() == expected,
+            f"Missing or different B01 {relative}; obtain the pinned public commit")
+    return result.stdout
+
+
+def public_copy(directory):
+    selection = loads(Selection, public_file("selection.v1.json", SELECTION_HASH))
+    (directory / "pcb").mkdir(parents=True, exist_ok=False)
+    for relative, expected in PUBLISHED.items():
+        data = public_file(f"{NAME}/{relative}", expected)
+        with (directory / relative).open("xb") as stream:
+            stream.write(data)
+    return directory / INDEX, selection
+
+
+def hashes(index):
+    return {name: sha256((index.parent / name).read_bytes()).hexdigest() for name in PUBLISHED}
+
+
+def cli(*args):
+    result = subprocess.run(["lceda-pro", *args], capture_output=True, stdin=subprocess.DEVNULL, timeout=35)
+    envelope = json.loads(result.stdout)
+    if result.returncode or envelope.get("ok") is not True:
+        if "notLoaded" in json.dumps(envelope.get("error")):
+            raise BlockingIOError("Project still loading")
+        raise ValueError(f"Editor {args[0]} failed")
+    return envelope["value"]
+
+
+def sessions():
+    rows = cli("session", "list")
+    if isinstance(rows, dict):
+        rows = rows["sessions"]
+    require(isinstance(rows, list), "Invalid session inventory")
+    return rows
+
+
+def session_id(row):
+    return str(row.get("sessionId", row.get("id")) or "")
+
+
+def owned_session(sid, index, previous):
+    require(sid and sid not in previous, "Not a new session")
+    matches = [row for row in sessions() if session_id(row) == sid]
+    require(len(matches) == 1, "Missing or ambiguous new session")
+    row, = matches
+    require(row.get("origin") == "cli" and row.get("headless") is True and row.get("status") != "closed"
+            and Path(row.get("projectPath") or row.get("path") or "").resolve() == index,
+            "The session is not the isolated public A copy")
+
+
+def activate_copy(sid, index, previous):
+    for attempt in range(3):
+        owned_session(sid, index, previous)
+        try:
+            ready = cli("invoke", "--session", sid, "--timeout", "25000", "--code", SELECT_A,
+                        "--args", json.dumps({"projectPath": index.as_posix(), "uuid": UUID}))
+        except BlockingIOError:
+            ready = False
+        if ready is True:
+            return
+        if attempt != 2:
+            time.sleep(2)
+    raise ValueError("The public A document did not become ready")
+
+
+def selected_board(index):
+    inventory = discover(index)
+    require(len(inventory) == 1, "Expected exactly one public PCB")
+    board, = inventory
+    require((board.relative_path, board.document.uuid, board.document.title) == (PCB, UUID, NAME)
+            and board.file_sha256 == PUBLISHED[PCB] and board.document.state_sha256 == REVISION,
+            "Wrong PCB or modified public source")
+    return board
+
+
+def capture_twice(index, selection, sid, snapshots):
+    board = selected_board(index)
+    snapshots["stable"] = hashes(index)
+    session = Session(sid, board, timeout_ms=30_000)
+    samples = []
+    for stage in ("after_first", "after_second"):
+        samples.append(capture(session, selection))
+        snapshots[stage] = hashes(index)
+        require(snapshots[stage] == snapshots["stable"], "A source changed during capture")
+    first, second = samples
+    require(first == second and first.selection == selection and first.revision == board.document.state_sha256,
+            "The two reads disagree or belong to a different PCB")
+    return first
+
+
+def rectangle(path):
+    """Only the pinned A board's axis-aligned outline; not a general pour parser."""
+    require(len(path) == 11 and path[2] == "L", "Unexpected A outline")
+    xy = path[:2] + path[3:]
+    points = list(zip(xy[::2], xy[1::2], strict=True))
+    # Same serializer roundoff as B01 outline_rect. Never round measurements
+    # for comparing physical dimensions against G01 limits.
+    corners = [(round(a, 9), round(b, 9)) for a, b in points]
+    require(corners[0] == corners[-1] and len(set(corners[:-1])) == 4
+            and all((a == x) != (b == y) for (a, b), (x, y) in zip(corners, corners[1:])),
+            "A outline is not a closed rectangle")
+    x, y = zip(*points, strict=True)
+    return [min(x), min(y), max(x), max(y)]
+
+
+def source_bounds(index, raw):
+    """Additional *disk* evidence, not filled polygons or a fresh-copper assertion."""
+    require(raw.editor_version == "4.1.128", "Uncalibrated serializer version")
+    board = selected_board(index)
+    require(raw.revision == board.document.state_sha256, "Different PCB revision")
+    state = saved_state(board)
+    outline, = (value for (kind, _), value in state.items()
+                if kind == "POLY" and value.get("polyType") == "BOARD_OUTLINE")
+    pour, = raw.pours
+    parent = state["POUR", pour.parent_id]
+    require((str(parent["layerId"]), parent["netName"]) == (pour.layer, pour.net) == ("2", "GND"),
+            "A reference does not match its parent")
+    regions = state["POURED", json.dumps(["POURED", pour.parent_id], separators=(",", ":"))]["pourFill"]
+    solid, = (part for part in regions if part["fill"] is True)
+    require(solid["strokeWidth"] == 0, "Expected a solid fill, not strokes")
+    return {
+        "board_outline_mil": rectangle(outline["path"]),
+        "pour_parent_id": pour.parent_id,
+        "cache_exterior_native": rectangle(solid["path"][0]),
+        "candidate_mm_per_cache_unit": 0.254,  # B01 observation only, not a general conversion
+        "openings": len(solid["path"]) - 1, "excluded_strokes": len(regions) - 1,
+    }
+
+
+def measurements(raw, saved):
+    """Public A only. Report wire/stack readings separately from the unverified cache."""
+    require(raw.kind == "jlceda-cli" and raw.editor_version == "4.1.128" and raw.revision == REVISION,
+            "Unsupported capture source or A revision")
+    require((raw.x_positive, raw.y_positive) == ("right", "up"), "Unexpected A axes")
+    require(len(raw.lines) == 2 and len(raw.pads) == 4 and not raw.vias and not raw.arcs, "Unexpected A routing")
+    require([(layer.id, layer.kind) for layer in raw.layers] == [
+        ("5", "dielectric"), ("1", "copper"), ("361", "dielectric"), ("2", "copper"),
+    ], "Unexpected A stack order")
+    require(not validate_normalization_dk(raw, layer_indices=(0, 2)).blocking, "Missing dielectric Dk")
+    require(all(layer.thickness is not None and layer.thickness > 0 for layer in raw.layers), "Missing thickness")
+    require(len(raw.pours) == 1 and raw.pours[0].parent_id == saved["pour_parent_id"]
+            and (raw.pours[0].layer, raw.pours[0].net) == ("2", "GND")
+            and raw.pours[0].fill_status == "unknown" and not raw.pours[0].fills,
+            "Wrong plane association or unsupported coverage claim")
+    xy = LENGTH_TO_MM[raw.coordinates_unit]
+    thickness = LENGTH_TO_MM[raw.stack_unit]
+
+    def mm(value):
+        return Decimal(str(value)) * xy
+
+    fields = {"SIGNAL_LAYER": "L1", "REFERENCE_LAYER": "L2", "REFERENCE_NET": raw.pours[0].net}
+    for name, layer in zip(("COAT", "L1_COPPER", "LOWER_DIELECTRIC", "L2_COPPER"), raw.layers, strict=True):
+        fields[name] = Decimal(str(layer.thickness)) * thickness
+    fields["ER"] = Decimal(str(raw.layers[2].er))
+    lines = {line.net: line for line in raw.lines}
+    pads = {pad.endpoint: pad for pad in raw.pads}
+    sizes = set()
+    for name, number, leg in (("P", 1, raw.selection.pair.p), ("N", 2, raw.selection.pair.n)):
+        require((leg.net, leg.from_pad, leg.to_pad) == (f"TX_{name}", f"J1.{number}", f"J2.{number}"),
+                "Wrong directed P/N selection")
+        line = lines[leg.net]
+        require(line.layer == "1" and line.end[0] > line.start[0] and line.start[1] == line.end[1],
+                "Unexpected A line direction or layer")
+        fields[f"{name}_NET"] = leg.net
+        fields[f"{name}_LINES"] = Decimal(1)
+        fields[f"{name}_LENGTH"] = mm(line.end[0]) - mm(line.start[0])
+        fields[f"{name}_WIDTH"] = mm(line.width)
+        for port, pad_name in (("TX", leg.from_pad), ("RX", leg.to_pad)):
+            pad = pads[pad_name]
+            require(pad.net == leg.net and pad.layers == ("1",) and len(pad.copper) == 1,
+                    "Missing endpoint copper or wrong endpoint identity")
+            fields[f"{name}_{port}_PAD"] = pad_name
+            fields[f"{name}_{port}_X"], fields[f"{name}_{port}_Y"] = map(mm, pad.center)
+            sizes.add(tuple(round(mm(max(axis)) - mm(min(axis)), 10)
+                            for axis in zip(*pad.copper[0].outline, strict=True)))
+    require(len(sizes) == 1, "Inconsistent A pads")
+    fields["PAD_X"], fields["PAD_Y"] = sizes.pop()
+    p, n = lines["TX_P"], lines["TX_N"]
+    require(p.start[0] == n.start[0] and p.end[0] == n.end[0], "Misaligned A stations")
+    pitch = mm(p.start[1]) - mm(n.start[1])
+    half = (fields["P_WIDTH"] + fields["N_WIDTH"]) / 2
+    require(pitch > half, "Wrong P/N side or nonpositive gap")
+    fields.update(PITCH=pitch, GAP=pitch - half, PAIR_WIDTH=pitch + half)
+    require(saved["candidate_mm_per_cache_unit"] == 0.254
+            and saved["openings"] == 1 and saved["excluded_strokes"] == 4, "Unrecognized B01 cache evidence")
+    for key in ("board_outline_mil", "cache_exterior_native"):
+        box = saved[key]
+        require(len(box) == 4 and all(type(v) in (int, float) and isfinite(v) for v in box)
+                and box[0] < box[2] and box[1] < box[3], "Invalid B01 bounding box")
+    x0, y0, x1, y1 = map(lambda value: Decimal(str(value)), saved["board_outline_mil"])
+    fields.update(BOARD_X=(x1 - x0) * LENGTH_TO_MM["mil"], BOARD_Y=(y1 - y0) * LENGTH_TO_MM["mil"])
+    scale = Decimal(str(saved["candidate_mm_per_cache_unit"]))
+    for key, value in zip(("FILL_X_MIN", "FILL_Y_MIN", "FILL_X_MAX", "FILL_Y_MAX"),
+                          saved["cache_exterior_native"], strict=True):
+        fields[key] = Decimal(str(value)) * scale
+    return fields
+
+
+def read_run(directory):
+    meta = json.loads((directory / "capture.json").read_bytes())
+    data = (directory / "raw.json").read_bytes()
+    require(sha256(data).hexdigest() == meta["raw_file_sha256"], "RawBoard file digest mismatch")
+    raw = loads(RawBoard, data)
+    require((meta["fixture_commit"], meta["pcb_uuid"], meta["relative_pcb"], meta["selection_sha256"])
+            == (B01, UUID, PCB, SELECTION_HASH), "Unexpected fixture or PCB")
+    require((raw.editor_version, raw.input_sha256, raw.revision)
+            == (meta["editor_version"], meta["input_sha256"], meta["revision"]), "Capture identity mismatch")
+    snapshots = meta["source_sha256"]
+    require(snapshots["unopened"] == PUBLISHED and set(snapshots["stable"]) == set(PUBLISHED)
+            and snapshots["stable"][PCB] == PUBLISHED[PCB] and len(snapshots["stable"][INDEX]) == 64
+            and all(snapshots[k] == snapshots["stable"] for k in ("after_first", "after_second", "closed"))
+            and meta["equal_reads"] == 2, "Source hashes or repeated-read evidence disagree")
+    require((meta["manual_status"], meta["plane_coverage"]) == ("PENDING", "UNKNOWN"),
+            "Unsupported acceptance claim")
+    return raw, measurements(raw, meta["saved_source"])
+
+
+def compare_form(fields, stream):
+    """Compare independent readings, never the design_nominal or raw_value columns."""
+    # These four limits describe where to inspect, not observed copper or a
+    # substitute for the operator's account of the rebuild and actual fill.
+    band = {"CHECK_X_MIN": 4, "CHECK_X_MAX": 66, "CHECK_Y_MIN": 4, "CHECK_Y_MAX": 6}
+    expected = {**fields, **band, "FILL_CONTINUITY": "continuous"}
+    units = {"ER": "ratio", "FILL_CONTINUITY": "state"}
+    for suffix, unit in (("_NET", "net"), ("_PAD", "pad"), ("_LAYER", "layer"), ("_LINES", "count")):
+        units.update({name: unit for name in expected if name.endswith(suffix)})
+    rows = csv.DictReader(stream)
+    require(rows.fieldnames and len(set(rows.fieldnames)) == len(rows.fieldnames)
+            and {"id", "unit", "editor_observed"} <= set(rows.fieldnames), "Invalid observation header")
+    seen, pending, conflicts, differences = set(), [], [], {}
+    readings, raw_mm = {}, {}
+    for row in rows:
+        key = row["id"]
+        require(key in expected and key not in seen and None not in row, "Invalid or duplicate observation ID")
+        seen.add(key)
+        require(row["unit"] == units.get(key, "mm"), f"Wrong observation unit: {key}")
+        observed = (row["editor_observed"] or "").strip()
+        if observed.lower() in ("", "unknown", "未知"):
+            pending.append(key)
+            continue
+        if isinstance(expected[key], str):
+            if observed != expected[key]:
+                conflicts.append(key)
+            continue
+        try:
+            reading = Decimal(observed)
+        except InvalidOperation:
+            raise ValueError(f"Invalid observation: {key}") from None
+        require(reading.is_finite(), f"Invalid observation: {key}")
+        readings[key] = reading
+        original = (row.get("raw_value") or "").strip()
+        raw_unit = (row.get("raw_unit") or "").strip()
+        if row["unit"] == "mm" and original.lower() not in ("", "unknown", "未知"):
+            require(raw_unit in LENGTH_TO_MM, f"Wrong raw unit: {key}")
+            try:
+                value = Decimal(original)
+            except InvalidOperation:
+                raise ValueError(f"Invalid raw observation: {key}") from None
+            require(value.is_finite(), f"Invalid raw observation: {key}")
+            raw_mm[key] = value * LENGTH_TO_MM[raw_unit]
+        delta = abs(reading - expected[key])
+        differences[key] = str(delta)
+        if ((key in MAX_ERROR_MM and delta > MAX_ERROR_MM[key])
+                or ((key.endswith("_LINES") or key in band) and delta != 0)):
+            conflicts.append(key)
+    # The form's normalized mm coordinates use the board axes. Preserve raw
+    # signed differences independently; never swap ports or nets to fix a sign.
+    directions = (("P_RX_X", "P_TX_X"), ("N_RX_X", "N_TX_X"),
+                  ("P_TX_Y", "N_TX_Y"), ("P_RX_Y", "N_RX_Y"))
+    signed = {}
+    for end, start in directions:
+        label = f"{end}-{start}"
+        if end in readings and start in readings and readings[end] <= readings[start]:
+            conflicts.append(label)
+        if end in raw_mm and start in raw_mm:
+            signed[label] = str(raw_mm[end] - raw_mm[start])
+    pending.extend(set(expected) - seen)
+    return {
+        "status": "MISMATCH" if conflicts else "INCOMPLETE" if pending else "REVIEW_REQUIRED",
+        "missing": sorted(pending), "conflicts": sorted(conflicts),
+        "absolute_deltas_in_form_units": differences, "signed_raw_differences_mm": signed,
+    }
+
+
+def live_capture(directory):
+    # Keep the isolated editor directory local; it may acquire private metadata.
+    directory.mkdir(exist_ok=False)
+    index, selection = public_copy(directory / NAME)
+    snapshots = {"unopened": hashes(index)}
+    require(snapshots["unopened"] == PUBLISHED, "Initial byte hashes differ")
+    selected_board(index)
+    previous = {session_id(row) for row in sessions()}
+    opened = cli("open", "--headless", "true", "--path", index.as_posix())
+    sid = session_id(opened)
+    require(Path(opened["path"]).resolve() == index and opened["headless"] is True,
+            "Unexpected project returned by open")
+    owned_session(sid, index, previous)
+    try:
+        activate_copy(sid, index, previous)
+        raw = capture_twice(index, selection, sid, snapshots)
+        bounds = source_bounds(index, raw)
+    finally:
+        # Never close on path, ownership or identity ambiguity.
+        owned_session(sid, index, previous)
+        cli("session", "close", "--session", sid, "--destroy", "true")
+    require(all(session_id(row) != sid or row.get("status") == "closed" for row in sessions()),
+            "Could not confirm closure of the isolated session")
+    snapshots["closed"] = hashes(index)
+    require(snapshots["closed"] == snapshots["stable"], "Source changed at close")
+    measurements(raw, bounds)
+    raw_bytes = (dumps(raw) + "\n").encode("utf-8")
+    require(loads(RawBoard, raw_bytes) == raw, "RawBoard round-trip failed")
+    metadata = {
+        "fixture_commit": B01, "pcb_uuid": UUID, "relative_pcb": PCB,
+        "editor_version": raw.editor_version, "source_sha256": snapshots,
+        "selection_sha256": SELECTION_HASH, "equal_reads": 2, "revision": raw.revision,
+        "input_sha256": raw.input_sha256, "raw_file_sha256": sha256(raw_bytes).hexdigest(),
+        "saved_source": bounds,
+        "manual_status": "PENDING", "plane_coverage": "UNKNOWN",
+    }
+    with (directory / "raw.json").open("xb") as stream:
+        stream.write(raw_bytes)
+    with (directory / "capture.json").open("x", encoding="utf-8", newline="\n") as stream:
+        stream.write(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
+    print(json.dumps(metadata, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", help="open a new headless A copy")
+    parser.add_argument("--out", type=Path, help="new live directory directly under ignored out/")
+    parser.add_argument("--run", type=Path, help="offline capture directory; default: published example")
+    parser.add_argument("--manual", type=Path, help="local B01 CSV with independently observed values")
+    args = parser.parse_args()
+    if not args.live:
+        require(args.out is None, "Only --live accepts --out")
+        raw, fields = read_run(args.run or Path(__file__).resolve().parent)
+        report = {"editor_version": raw.editor_version, "measurements_in_form_units": fields,
+                  "fill_bounds_basis": "candidate only: 0.254 mm per native cache unit",
+                  "plane_coverage": "UNKNOWN", "manual_comparison": {"status": "NOT_PROVIDED"}}
+        if args.manual:
+            with args.manual.open("r", encoding="utf-8-sig", newline="") as stream:
+                report["manual_comparison"] = compare_form(fields, stream)
+        print(json.dumps(report, indent=2, allow_nan=False, default=str))
+        if report["manual_comparison"]["status"] in ("INCOMPLETE", "MISMATCH"):
+            raise SystemExit(2)
+        return
+    require(args.out is not None and not args.run and not args.manual, "Use --live --out out/NEW_NAME")
+    out = args.out.resolve()
+    require(out.parent == ROOT / "out", "Use a new direct subdirectory of the local out/ folder")
+    out.parent.mkdir(exist_ok=True)
+    live_capture(out)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ContractError as error:
+        raise SystemExit("Capture rejected: " + ", ".join(d.code for d in error.diagnostics.items)) from None
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, KeyError, TypeError) as error:
+        raise SystemExit(f"D02 stopped ({type(error).__name__}); no fallback session") from None
+    except ValueError as error:
+        raise SystemExit(f"D02 stopped: {error}") from None

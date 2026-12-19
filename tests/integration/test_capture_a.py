@@ -1,0 +1,233 @@
+"""D02 offline regression on public A. No live editor calls or manual sign-off."""
+
+from dataclasses import replace
+from decimal import Decimal
+from importlib.util import find_spec, module_from_spec, spec_from_file_location
+from io import StringIO
+import json
+from pathlib import Path
+from shutil import copyfile
+
+import pytest
+
+from jlceda_sipi.adapters.jlceda import Session, capture, discover
+from jlceda_sipi.contracts import ContractError, RawBoard, dumps, loads
+from jlceda_sipi.geometry.pairing import pair_routes
+
+
+A = Path(__file__).resolve().parents[2] / "examples/captures/A"
+spec = spec_from_file_location("d02_a", A / "capture_a.py")
+probe = module_from_spec(spec)
+spec.loader.exec_module(probe)
+
+
+@pytest.fixture
+def public_a():
+    return probe.read_run(A)
+
+
+def test_real_a_capture_replays_without_editor_or_b01_checkout(monkeypatch):
+    def offline_only(*args, **kwargs):
+        pytest.fail("Offline replay attempted to call a subprocess")
+
+    monkeypatch.setattr(probe.subprocess, "run", offline_only)
+    raw, values = probe.read_run(A)
+    assert loads(RawBoard, dumps(raw)) == raw
+    assert raw.kind == "jlceda-cli" and raw.editor_version == "4.1.128"
+    assert raw.coordinates_unit == raw.stack_unit == "mil"
+    assert (raw.x_positive, raw.y_positive) == ("right", "up")
+    assert (values["P_TX_PAD"], values["P_RX_PAD"], values["N_TX_PAD"], values["N_RX_PAD"]) == (
+        "J1.1", "J2.1", "J1.2", "J2.2",
+    )
+    # Compare only to the public design here. Not an independent hand reading.
+    for leg in "PN":
+        assert abs(values[leg + "_LENGTH"] - 60) <= Decimal("0.10")
+        assert abs(values[leg + "_WIDTH"] - Decimal("0.127")) <= Decimal("0.01")
+        assert values[f"{leg}_RX_X"] > values[f"{leg}_TX_X"]
+    for port in ("TX", "RX"):
+        assert values[f"P_{port}_Y"] - values[f"N_{port}_Y"] == Decimal("0.254")
+    assert values["PITCH"] == Decimal("0.254")
+    assert values["GAP"] == Decimal("0.127")
+    assert values["PAIR_WIDTH"] == Decimal("0.381")
+    assert values["L1_COPPER"] == values["L2_COPPER"] == Decimal("0.03556")
+    assert values["LOWER_DIELECTRIC"] == Decimal("0.1016")
+    assert values["COAT"] == Decimal("0.02032") and values["ER"] == Decimal("3.4")
+    assert len(values) == 39  # 4 check-band limits and continuity are not measured by D01.
+
+
+@pytest.mark.skipif(find_spec("shapely") is None, reason="D03 requires the optional geometry extra")
+def test_d03_preserves_the_four_actual_landings_and_trace_identity(public_a):
+    raw, values = public_a
+    route = pair_routes(raw)
+    assert route.full_geometry_supported and route.pair == raw.selection.pair
+    (segment,), = route.runs
+    assert segment.layer == "1" and not segment.locked
+    assert segment.p.ids == ("aaddcabf4ddb2e20",)
+    assert segment.n.ids == ("b47df379c1f5d6b7",)
+    assert route.p.endpoint_ids == ("adde17e6d6c14e1e311e8ffedef6a912", "67204d8b80ee1e29311e8ffedef6a912")
+    assert route.n.endpoint_ids == ("adde17e6d6c14e1e21de2cf833c6a51f", "67204d8b80ee1e2921de2cf833c6a51f")
+    assert segment.p.end_m[0] > segment.p.start_m[0]
+    assert segment.n.end_m[0] > segment.n.start_m[0]
+    assert segment.p.start_m[1] > segment.n.start_m[1]
+    assert segment.width_m * 1000 == pytest.approx(float(values["P_WIDTH"]))
+    assert segment.gap_m * 1000 == pytest.approx(float(values["GAP"]))
+    for name, leg in (("P", route.p), ("N", route.n)):
+        assert leg.path_lengths.line_count == 1
+        assert leg.path_lengths.line_length_m * 1000 == pytest.approx(float(values[name + "_LENGTH"]))
+
+
+def test_saved_bounds_are_not_verified_copper(public_a):
+    raw, fields = public_a
+    pour, = raw.pours
+    assert (pour.parent_id, pour.layer, pour.net) == ("8ae04fdd0c579834", "2", "GND")
+    assert pour.fill_status == "unknown" and not pour.fills
+    assert {"UNKNOWN_FRESHNESS", "UNVERIFIED_FILL_GEOMETRY"} <= {d.code for d in raw.diagnostics.items}
+    assert "FILL_CONTINUITY" not in fields
+    bounds = tuple(float(fields[name]) for name in ("FILL_X_MIN", "FILL_Y_MIN", "FILL_X_MAX", "FILL_Y_MAX"))
+    assert bounds == pytest.approx((0.5635, 0.5635, 69.4365, 9.4365), abs=1e-8)
+    with pytest.raises(ValueError, match="closed rectangle"):
+        probe.rectangle([0, 0, "L", 1, 0, 1, 1, 0, 1, 0.1, 0])
+
+
+@pytest.mark.parametrize("change", [
+    {"candidate_mm_per_cache_unit": 0.0254}, {"cache_exterior_native": [0, 1, 0, 2]},
+    {"openings": 0}, {"excluded_strokes": 0}, {"pour_parent_id": "another"},
+])
+def test_unexpected_cache_evidence_is_not_used_for_calibration(public_a, change):
+    saved = json.loads((A / "capture.json").read_bytes())["saved_source"]
+    with pytest.raises(ValueError):
+        probe.measurements(public_a[0], {**saved, **change})
+
+
+def test_stack_and_geometry_units_are_independent(public_a):
+    raw, fields = public_a
+    saved = json.loads((A / "capture.json").read_bytes())["saved_source"]
+    layers = tuple(replace(layer, thickness=float(Decimal(str(layer.thickness)) * Decimal("0.0254")))
+                   for layer in raw.layers)
+    converted = probe.measurements(replace(raw, stack_unit="mm", layers=layers), saved)
+    assert fields == converted
+    with pytest.raises(ValueError, match="dielectric Dk"):
+        probe.measurements(replace(raw, layers=(*raw.layers[:2], replace(raw.layers[2], er=0), raw.layers[3])), saved)
+    with pytest.raises(ValueError, match="axes"):
+        probe.measurements(replace(raw, y_positive="down"), saved)
+
+
+@pytest.mark.parametrize("before,after,code", [
+    ("different", "different", "WRONG_BOARD"),
+    (probe.UUID, "different", "BOARD_CHANGED"),
+])
+def test_wrong_active_pcb_is_rejected_even_with_a_successful_transport(
+    public_a, tmp_path, monkeypatch, before, after, code,
+):
+    raw, _ = public_a
+    index = tmp_path / probe.INDEX
+    index.write_text("{}", encoding="utf-8")
+    (tmp_path / "pcb").mkdir()
+    (tmp_path / probe.PCB).write_text(
+        '{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"' + probe.UUID + '"}|\n'
+        '{"type":"META","id":"META"}||{"title":"SIPI_A_Uniform"}|\n'
+        '{"type":"LINE","id":"dummy"}||{"netName":"TX_P"}|', encoding="utf-8",
+    )
+    board, = discover(index)
+    session = Session("explicit-test-session", board)
+
+    def switched_pcb_transport_test_double(target, *args):
+        assert target == session
+        if args == ("session", "list"):
+            return [{"sessionId": session.session_id, "path": str(index)}]
+        assert args[:3] == ("invoke", "--session", session.session_id)
+        return {"errors": [], "before": ["A", before, "tab"], "after": ["A", after, "tab"]}
+
+    monkeypatch.setattr("jlceda_sipi.adapters.jlceda._capture._run", switched_pcb_transport_test_double)
+    with pytest.raises(ContractError) as error:
+        capture(session, raw.selection)
+    assert error.value.diagnostics.blocking
+    assert error.value.diagnostics.items[0].code == code
+
+
+@pytest.mark.parametrize("change", ["preexisting", "user", "visible", "wrong_path", "ambiguous"])
+def test_never_use_or_close_an_unowned_session(tmp_path, monkeypatch, change):
+    index = tmp_path / probe.INDEX
+    record = {"sessionId": "owned", "path": str(index), "origin": "cli", "headless": True}
+    if change == "user":
+        record["origin"] = "user"
+    if change == "visible":
+        record["headless"] = False
+    if change == "wrong_path":
+        record["path"] = str(tmp_path / "other" / probe.INDEX)
+    monkeypatch.setattr(probe, "sessions", lambda: [record] * (2 if change == "ambiguous" else 1))
+    with pytest.raises(ValueError, match="session|isolated"):
+        probe.owned_session("owned", index, {"owned"} if change == "preexisting" else set())
+
+
+@pytest.mark.parametrize("stage", ["stable", "after_first", "after_second", "closed"])
+def test_stale_byte_evidence_blocks_replay(tmp_path, stage):
+    copyfile(A / "raw.json", tmp_path / "raw.json")
+    evidence = json.loads((A / "capture.json").read_bytes())
+    evidence["source_sha256"][stage][probe.PCB] = "a" * 64
+    (tmp_path / "capture.json").write_text(json.dumps(evidence), encoding="utf-8")
+    with pytest.raises(ValueError, match="Source hashes"):
+        probe.read_run(tmp_path)
+
+
+def test_changed_raw_bytes_are_not_replayed(tmp_path):
+    copyfile(A / "capture.json", tmp_path / "capture.json")
+    (tmp_path / "raw.json").write_bytes((A / "raw.json").read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="file digest"):
+        probe.read_run(tmp_path)
+
+
+def manual_form_test_double(rows):
+    return StringIO("id,unit,design_nominal,editor_observed,raw_value\n" + rows)
+
+
+def test_never_grade_from_nominal_or_raw_placeholders(public_a):
+    _, fields = public_a
+    check = probe.compare_form(fields, manual_form_test_double("P_LENGTH,mm,60,,60\n"))
+    assert check["status"] == "INCOMPLETE" and len(check["missing"]) == 44
+    assert not check["absolute_deltas_in_form_units"]
+
+
+def test_manual_signed_coordinates_are_not_reordered(public_a):
+    form = StringIO("id,unit,editor_observed,raw_value,raw_unit\n"
+                    "P_TX_X,mm,65,100,mil\nP_RX_X,mm,5,1,mm\n"
+                    "N_TX_Y,mm,5,0.5,mm\nP_TX_Y,mm,4,10,mil\n")
+    result = probe.compare_form(public_a[1], form)
+    assert result["status"] == "MISMATCH"
+    assert set(result["conflicts"]) == {"P_RX_X-P_TX_X", "P_TX_Y-N_TX_Y"}
+    assert Decimal(result["signed_raw_differences_mm"]["P_RX_X-P_TX_X"]) == Decimal("-1.54")
+    assert Decimal(result["signed_raw_differences_mm"]["P_TX_Y-N_TX_Y"]) == Decimal("-0.246")
+
+
+def test_even_a_complete_synthetic_form_cannot_sign_off(public_a):
+    fields = public_a[1]
+    # Test double only; no filled observation table is written to disk.
+    form = {**fields, "CHECK_X_MIN": 4, "CHECK_X_MAX": 66, "CHECK_Y_MIN": 4,
+            "CHECK_Y_MAX": 6, "FILL_CONTINUITY": "continuous"}
+    units = {"ER": "ratio", "FILL_CONTINUITY": "state"}
+    for name in form:
+        for suffix, unit in (("_NET", "net"), ("_PAD", "pad"), ("_LAYER", "layer"), ("_LINES", "count")):
+            if name.endswith(suffix):
+                units[name] = unit
+    stream = manual_form_test_double("".join(f"{name},{units.get(name, 'mm')},,{value},\n"
+                                             for name, value in form.items()))
+    assert probe.compare_form(fields, stream)["status"] == "REVIEW_REQUIRED"
+
+
+@pytest.mark.parametrize("key", ["P_LENGTH", "N_LENGTH", "P_WIDTH", "N_WIDTH", "GAP"])
+def test_inclusive_g01_limits_and_just_outside(public_a, key):
+    _, fields = public_a
+    tolerance = Decimal("0.10") if key.endswith("LENGTH") else Decimal("0.01")
+    for extra in (Decimal(0), Decimal("0.00000001")):
+        observed = fields[key] + tolerance + extra
+        result = probe.compare_form(fields, manual_form_test_double(f"{key},mm,,{observed},\n"))
+        assert (key in result["conflicts"]) == bool(extra)
+        assert result["status"] == ("MISMATCH" if extra else "INCOMPLETE")
+
+
+@pytest.mark.parametrize("rows", [
+    "P_WIDTH,mil,,5,\n", "N_LENGTH,mm,,NaN,\n", "GAP,mm,,0.127,\nGAP,mm,,0.127,\n",
+])
+def test_malformed_manual_rows_are_not_guessed(public_a, rows):
+    with pytest.raises(ValueError):
+        probe.compare_form(public_a[1], manual_form_test_double(rows))
