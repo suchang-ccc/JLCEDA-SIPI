@@ -739,19 +739,22 @@ def compare_run(
 
 def _report_evidence_mismatch(path: str) -> NoReturn:
     analysis._fail(3, Stage.REPORT, "REPORT_EVIDENCE_MISMATCH", path,
-                   "Published K05 provenance and the report's displayed evidence disagree")
+                   "Expected one supported analyze, optimize or compare source with matching published evidence")
 
 
 def _verify_report_source(source: LoadedRun) -> None:
-    """Bind K05 report views without resolving external parents or rerunning physics."""
+    """Require one verified product source for a complete report, without replaying physics."""
     if source.run.status != RunStatus.COMPLETE:
         return  # H01 displays only the checked failure evidence in this case.
     files = _paths(source)
     display = _display_hashes(source)
+    analysis_markers = {"analysis.json", "conditions.json"}
+    analysis_claim = bool(analysis_markers & files)
     plan_claim, diff_claim = _claims(source, files)
-    if ((plan_claim and diff_claim) or (plan_claim and "optimization.json" not in files)
-            or (diff_claim and "comparison.json" not in files)
-            or ((plan_claim or diff_claim) and {"analysis.json", "capture.json"} & files)):
+    if (sum((analysis_claim, plan_claim, diff_claim)) != 1 or "capture.json" in files
+            or (analysis_claim and not analysis_markers <= files)
+            or (plan_claim and "optimization.json" not in files)
+            or (diff_claim and "comparison.json" not in files)):
         _report_evidence_mismatch("/run")
     if plan_claim:
         _verify_plan_evidence(source)
@@ -778,7 +781,7 @@ def _verify_report_source(source: LoadedRun) -> None:
                        or _record(item, "snapshot.json", Snapshot).source.kind != "jlceda-cli" for item in (before, after))
                 or source.run.adapter_version is None or before.run.parents == after.run.parents):
             _report_evidence_mismatch("/roles")
-    elif "analysis.json" in files:
+    else:  # The analysis identity requires both markers and all read-only K04 checks.
         _read_analysis(source, _analysis_marker(source, "/run"))
 
 

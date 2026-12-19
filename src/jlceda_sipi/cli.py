@@ -74,11 +74,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     _outputs(compare)
 
     report = commands.add_parser(
-        "report", help="Render a verified run as self-contained offline HTML",
+        "report", help="Render verified product evidence as self-contained offline HTML",
         epilog="Example: jlcsipi report --run runs/B-diff --out runs/B-report",
         allow_abbrev=False,
     )
-    report.add_argument("--run", type=Path, required=True, help="Published source run; may contain failure evidence")
+    report.add_argument("--run", type=Path, required=True,
+                        help="Published analyze, optimize or compare run; published failures show diagnostics")
     _outputs(report)
 
     args = parser.parse_args(argv)

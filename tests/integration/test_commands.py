@@ -224,6 +224,48 @@ def test_analysis_report_checks_original_setup_without_replaying_physics_or_pare
     assert not (refused / "report.html").exists()
 
 
+@pytest.mark.parametrize(("omit", "extra", "change_setup"), [
+    (("analysis.json",), None, True),
+    (("analysis.json",), None, False),
+    (("conditions.json",), None, False),
+    (("analysis.json", "conditions.json"), None, False),
+    (("analysis.json",), "optimization.json", False),
+    ((), "comparison.json", False),
+    ((), "capture.json", False),
+])
+def test_report_requires_one_complete_product_source(tmp_path, capsys, baseline, omit, extra, change_setup):
+    source = baseline
+    changes = {}
+    if change_setup:
+        original = replace(loads(Setup, baseline.read_bytes("setup.json")), load_ohm=125)
+        observed = analysis.analyze_run(snapshot=SNAPSHOT, setup=_file(tmp_path / "load-125.json", original),
+                                        out=tmp_path / "analysis-125")
+        assert observed.exit_code == 0, observed.diagnostics
+        source = observed.run
+        changes["setup.json"] = dumps(replace(original, load_ohm=75)).encode()
+    if extra is not None:
+        changes[extra] = b'{"version":"1.0"}'
+    inconsistent = _republish(source, tmp_path / "reissued", files=changes, omit=omit)
+    assert load_run(inconsistent.directory, expected=inconsistent.ref) == inconsistent
+    output = tmp_path / "refused-report"
+    code, summary = _report(capsys, inconsistent, output)
+    assert (code, summary["status"]) == (3, "FAILED")
+    assert "REPORT_EVIDENCE_MISMATCH" in _codes(summary)
+    assert not (output / "report.html").exists()
+
+
+def test_published_failed_analysis_can_show_diagnostics_but_stays_failed(tmp_path, capsys):
+    result = analysis.analyze_run(snapshot=tmp_path / "missing.snapshot.json", setup=SETUP, out=tmp_path / "failed")
+    assert result.exit_code == 3 and result.run.run.status == RunStatus.FAILED
+    output = tmp_path / "failure-report"
+    code, summary = _report(capsys, result.run, output)
+    assert (code, summary["status"]) == (3, "FAILED")
+    report = load_run(output, allow_incomplete=True)
+    assert report.run.parents == ()
+    assert "INPUT_IO" in report.read_bytes("report.html").decode()
+    assert load_run(output / "evidence", allow_incomplete=True).manifest_sha256 == result.run.manifest_sha256
+
+
 @pytest.mark.parametrize(("kind", "reason"), [
     ("setup", "ANALYSIS_INPUT_MISMATCH"),
     ("conditions", "ANALYSIS_CONDITIONS_MISMATCH"),
