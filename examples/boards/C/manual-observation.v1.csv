@@ -1,0 +1,12 @@
+item,editor_observed,raw_value,raw_unit,evidence_or_missing_reason
+case_variant,,,,
+base_revision_and_source_digest,,,,
+changed_input_and_provenance,,,,
+width_cap_for_no_room,,,,
+dielectric_thickness_field_and_source,,,,
+branch_primitive_id_net_layer_and_ends,,,,
+branch_junction_coordinates,,,,
+slot_parent_fill_id_and_net,,,,
+slot_hole_bounds_and_check_rectangle,,,,
+diagnostic_code_and_field_path,,,,
+whole_path_model_blocked_or_supported,,,,

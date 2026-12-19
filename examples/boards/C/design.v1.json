@@ -1,0 +1,37 @@
+{
+  "format": "B02.negative-design.v1",
+  "baseline": {"path": "../B/design.v1.json", "revision": "B0"},
+  "variants": {
+    "C-no-room": {
+      "change": "width-cap-only",
+      "max_total_width_nm": 290000,
+      "expected_decision": "INFEASIBLE",
+      "expected_evidence": "all declared geometry pairs rejected; 2*min_width_nm + min_gap_nm exceeds the cap"
+    },
+    "C-missing-thickness": {
+      "change": "remove-layer-thickness",
+      "layer_id": "D1",
+      "expected_decision": "INSUFFICIENT",
+      "expected_evidence": "used dielectric layer D1 has no thickness; no successful whole-path Snapshot"
+    },
+    "C-t-branch": {
+      "change": "add-t-branch",
+      "branch": {
+        "design_id": "C-P-T1",
+        "net": "TX_P",
+        "layer": "L1",
+        "start_nm": [25000000, 5127000],
+        "end_nm": [25000000, 6500000],
+        "width_nm": 127000
+      },
+      "expected_decision": "INSUFFICIENT",
+      "expected_evidence": "unsupported T junction on TX_P at the shared s1/s2 endpoint; no successful whole-path Snapshot"
+    },
+    "C-plane-slot": {
+      "change": "add-hole-to-known-fill",
+      "hole_rect_nm": [29900000, 3750000, 30100000, 6250000],
+      "expected_decision": "INSUFFICIENT",
+      "expected_evidence": "known gap in the L2:GND fill within s2 and the return check rectangle; no whole-path pass"
+    }
+  }
+}
