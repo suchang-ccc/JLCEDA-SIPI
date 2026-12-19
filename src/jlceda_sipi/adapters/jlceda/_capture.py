@@ -7,7 +7,7 @@ import re
 import subprocess
 
 from jlceda_sipi.contracts import (
-    ContractError, RawBoard, Selection, from_document, to_document,
+    ContractError, Diagnostic, Diagnostics, RawBoard, Selection, Stage, from_document, to_document,
 )
 from jlceda_sipi.contracts.copper import CopperWitness, raw_sha256
 
@@ -71,11 +71,22 @@ def _safe_name(value):
     return "unknown"
 
 
-def _check_result(result, board, pair):
+_READ_SCRIPT_CODES = frozenset({
+    "AMBIGUOUS_PAD", "API_FAILED", "BOARD_CHANGED", "EMPTY_RESULT", "INVALID_PARENT",
+    "MISSING_API", "UNSUPPORTED_PAD", "WRONG_BOARD",
+})
+
+
+def _check_result(result, board, pair, *, portable_errors=False):
     if not isinstance(result, dict) or not isinstance(result.get("errors"), list):
         reject("INVALID_RESPONSE", "Missing invocation status")
     if result["errors"]:
         problem = result["errors"][0]
+        if portable_errors:
+            code = problem.get("code") if isinstance(problem, dict) else None
+            if type(code) is not str or code not in _READ_SCRIPT_CODES:
+                code = "CAPTURE_FAILED"
+            reject(code, "Read script did not return a complete capture")
         code = _safe_name(problem.get("code"))
         method = _safe_name(problem.get("method"))
         version = _safe_name(result.get("version"))
@@ -94,8 +105,7 @@ def _check_result(result, board, pair):
     return verify_sources(result, board, pair)
 
 
-def capture(session: Session, selection: Selection) -> RawBoard:
-    """Read one previously discovered PCB; never open or switch a document."""
+def _capture_once(session: Session, selection: Selection, *, portable_errors=False) -> RawBoard:
     if not isinstance(session, Session) or not isinstance(session.board, Board):
         reject("BOARD_REQUIRED", "Select an explicit discovered PCB")
     if (not isinstance(session.session_id, str)
@@ -118,7 +128,7 @@ def capture(session: Session, selection: Selection) -> RawBoard:
             str(Path(__file__).with_name("read.js")), "--args", args,
             "--timeout", str(session.timeout_ms),
         )
-        fills = _check_result(result, board, request["pair"])
+        fills = _check_result(result, board, request["pair"], portable_errors=portable_errors)
         _verify_session(session)
         if inventory != discover(board.index):
             reject("SOURCE_CHANGED", "Source files changed during capture")
@@ -139,13 +149,73 @@ def capture(session: Session, selection: Selection) -> RawBoard:
         reject("INVALID_RESPONSE", "Incomplete or malformed JLCEDA result")
 
 
+def capture(session: Session, selection: Selection) -> RawBoard:
+    """Read one previously discovered PCB; never open or switch a document."""
+    return _capture_once(session, selection)
+
+
+_CAPTURE_RECOVERY = (
+    ({"SOURCE_CHANGED", "STALE_BOARD", "WRONG_BOARD", "BOARD_CHANGED"},
+     "Confirm the intended PCB is open and saved, rediscover it, and capture again."),
+    ({"BOARD_REQUIRED", "PROJECT_REQUIRED", "PROJECT_MISMATCH", "SESSION_REQUIRED"},
+     "Discover the intended PCB and explicitly select its live session."),
+    ({"SELECTION_REQUIRED", "SELECTION_MISMATCH", "SAME_NET", "SHARED_ENDPOINT", "INVALID_ENDPOINT"},
+     "Verify the selected pair and its four directed endpoints."),
+    ({"TIMEOUT"}, "Check whether the editor is still running the read before trying again."),
+    ({"CLI_UNAVAILABLE", "CLI_FAILED", "EMPTY_RESULT", "INVALID_RESPONSE", "MISSING_API", "API_FAILED"},
+     "Check the local CLI, editor version, session, and read API availability."),
+    ({"AMBIGUOUS_BOARD", "BAD_INDEX", "BAD_RECORD", "EMPTY_BOARD", "MISSING_META", "NO_PCB",
+      "PROJECT_BOUNDARY", "PROJECT_IO"},
+     "Verify the local project files and rediscover the intended PCB."),
+    ({"AMBIGUOUS_PAD", "FILL_MISMATCH", "INCOMPLETE_ROUTES", "INVALID_ARC", "INVALID_LAYER",
+      "INVALID_LAYER_FILL", "INVALID_PARENT", "INVALID_STACK_ORDER", "STACKUP_MISMATCH", "UNEXPECTED_NET",
+      "UNKNOWN_LAYER", "UNKNOWN_UNITS", "UNSUPPORTED_PAD", "UNSUPPORTED_VIA"},
+     "Review the reported geometry or layer category in the saved PCB."),
+    ({"CAPTURE_INCOMPLETE", "DRILL_EXCEEDS_PAD", "DUPLICATE_ID", "ILLEGAL_LAYER", "INVALID_FIELD",
+      "INVALID_UTF8", "MISSING_FIELD", "MISSING_PROVENANCE", "NON_FINITE", "UNKNOWN_FIELD"},
+     "Check the affected capture input section locally."),
+)
+_CAPTURE_FIELDS = frozenset({
+    "arcs", "coordinates_unit", "diagnostics", "editor_version", "layers", "lines",
+    "pads", "pair", "pours", "selection", "stack_unit", "vias", "x_positive", "y_positive",
+})
+
+
+def _portable_capture_error(item=None):
+    code = item.code if item else None
+    hint = next((hint for codes, hint in _CAPTURE_RECOVERY if code in codes), None)
+    if hint is None:
+        code = "CAPTURE_FAILED"
+        hint = "Verify the intended saved PCB, selection, and CLI session locally."
+    # A contract pointer may include an input-controlled member name; keep
+    # only the fixed top-level field. Never propagate text, hints or IDs.
+    field = item.path.removeprefix("/").partition("/")[0] if item else ""
+    path = "/" + field if field in _CAPTURE_FIELDS else ""
+    return ContractError(Diagnostics((
+        Diagnostic(Stage.CAPTURE, code, path, "Read-only PCB capture failed", hint=hint),
+    )))
+
+
+def _capture_for_witness(session, selection):
+    try:
+        return _capture_once(session, selection, portable_errors=True)
+    except ContractError as exc:
+        safe = _portable_capture_error(next(iter(exc.diagnostics.items), None))
+    except (TypeError, ValueError, RecursionError, ArithmeticError, OSError):
+        safe = _portable_capture_error()
+    # Leave the old exception context behind, not just its rendered traceback.
+    raise safe from None
+
+
 def capture_with_copper(session: Session, selection: Selection) -> tuple[RawBoard, CopperWitness]:
     """Perform one ordinary capture and opt in to unverified native evidence."""
-    raw = capture(session, selection)
+    raw = _capture_for_witness(session, selection)
     board = session.board  # capture required this exact Board token and verified its sources.
     try:
         content = saved_bytes(board)
     except OSError:
+        content = None
+    if content is None:
         reject("PROJECT_IO", "Cannot reread the selected PCB for native copper evidence")
     witness = verify_copper_source(content, raw, pcb_uuid=board.document.uuid,
                                    pcb_sha256=board.file_sha256, raw_sha256=raw_sha256(raw))
