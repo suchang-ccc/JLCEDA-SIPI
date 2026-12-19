@@ -2,18 +2,20 @@
 
 import argparse
 import csv
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
 from math import isfinite
 from pathlib import Path
+import re
 import subprocess
 import time
 
 from jlceda_sipi.adapters.jlceda import Session, capture, discover
-from jlceda_sipi.adapters.jlceda._project import saved_state
+from jlceda_sipi.adapters.jlceda._project import decode, digest, saved_state
 from jlceda_sipi.contracts import (
-    ContractError, RawBoard, Selection, dumps, loads, validate_normalization_dk,
+    ContractError, RawBoard, Selection, dumps, loads, to_document, validate_normalization_dk,
 )
 
 
@@ -29,6 +31,13 @@ PUBLISHED = {
 SELECTION_HASH = "8c79e4b553cff424b7411f8666870109b0077674b8d3055e80fdb4a85acb2999"
 REVISION = "42b61c54b2b6760892add3cbd0a8673b6acfdcd4bd449ae3c24a741c58cbc7de"
 ROOT = Path(__file__).resolve().parents[3]
+CAPTURE_DIR = Path(__file__).resolve().parent
+PUBLISHED_CAPTURE = {
+    "raw.json": "b27aba4d79a3ee83056a1f2cf493f435e27368b7bfa8eaf8b5ee1bc317178aba",
+    "capture.json": "db6fc3f5b43997f0772976a38300264a511de5782c3780dddba9e72dce64740b",
+}
+STABLE_STAGES = ("stable", "after_first", "after_second", "closed")
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 LENGTH_TO_MM = {"mil": Decimal("0.0254"), "mm": Decimal(1)}
 MAX_ERROR_MM = {key: Decimal("0.10") if key.endswith("LENGTH") else Decimal("0.01")
                 for key in ("P_LENGTH", "N_LENGTH", "P_WIDTH", "N_WIDTH", "GAP")}
@@ -254,20 +263,65 @@ def measurements(raw, saved):
     return fields
 
 
+def a_input_digest(raw):
+    """Reconstruct the D01 projection *only* for this A sample on EDA 4.1.128."""
+    require((raw.kind, raw.editor_version, raw.revision) == ("jlceda-cli", "4.1.128", REVISION),
+            "Unsupported capture source or A revision")
+    document = to_document(raw)
+    del document["input_sha256"]
+    # K02 expands these fields, absent from the original projection of this A.
+    for pad in document["pads"]:
+        for polygon in pad["copper"]:
+            if not polygon["holes"]:
+                del polygon["holes"]
+    for pour in document["pours"]:
+        if not pour["outline"]:
+            del pour["outline"]
+    # At these positions the editor's JS transport uses JSON integer literals
+    # for whole numbers; the contract materializes them as floats.
+    for rows, fields in ((document["layers"], ("thickness", "er", "df")), (document["lines"], ("width",))):
+        for row in rows:
+            for field in fields:
+                value = row[field]
+                if isinstance(value, float) and value.is_integer():
+                    row[field] = int(value)
+    return digest(document)
+
+
 def read_run(directory):
-    meta = json.loads((directory / "capture.json").read_bytes())
-    data = (directory / "raw.json").read_bytes()
+    # The committed evidence anchors both default replay and other A captures.
+    reference = {name: (CAPTURE_DIR / name).read_bytes() for name in PUBLISHED_CAPTURE}
+    require(all(sha256(blob).hexdigest() == PUBLISHED_CAPTURE[name] for name, blob in reference.items()),
+            "Published A reference file digest mismatch")
+    published = directory.resolve() == CAPTURE_DIR
+    meta = decode(reference["capture.json"] if published else (directory / "capture.json").read_bytes())
+    data = reference["raw.json"] if published else (directory / "raw.json").read_bytes()
     require(sha256(data).hexdigest() == meta["raw_file_sha256"], "RawBoard file digest mismatch")
     raw = loads(RawBoard, data)
     require((meta["fixture_commit"], meta["pcb_uuid"], meta["relative_pcb"], meta["selection_sha256"])
             == (B01, UUID, PCB, SELECTION_HASH), "Unexpected fixture or PCB")
     require((raw.editor_version, raw.input_sha256, raw.revision)
             == (meta["editor_version"], meta["input_sha256"], meta["revision"]), "Capture identity mismatch")
+    require(SHA256_HEX.fullmatch(raw.board_id), "Invalid D01 board ID digest")
+    require(a_input_digest(raw) == raw.input_sha256, "D01 input digest mismatch")
+    if not published:
+        pinned = loads(RawBoard, reference["raw.json"])
+        # New copies have their own board ID and D01 input digest. The complete
+        # projection, including four pad outlines and their trace IDs, must match.
+        require(replace(raw, board_id=pinned.board_id, input_sha256=pinned.input_sha256) == pinned,
+                "Pinned A projection mismatch")
+        expected_saved = decode(reference["capture.json"])["saved_source"]
+        require(digest(meta["saved_source"]) == digest(expected_saved), "Pinned A saved source mismatch")
     snapshots = meta["source_sha256"]
-    require(snapshots["unopened"] == PUBLISHED and set(snapshots["stable"]) == set(PUBLISHED)
-            and snapshots["stable"][PCB] == PUBLISHED[PCB] and len(snapshots["stable"][INDEX]) == 64
-            and all(snapshots[k] == snapshots["stable"] for k in ("after_first", "after_second", "closed"))
-            and meta["equal_reads"] == 2, "Source hashes or repeated-read evidence disagree")
+    require(isinstance(snapshots, dict) and set(snapshots) == {"unopened", *STABLE_STAGES},
+            "Source hashes or repeated-read evidence disagree")
+    stable = snapshots["stable"]
+    require(snapshots["unopened"] == PUBLISHED and isinstance(stable, dict) and set(stable) == set(PUBLISHED)
+            and stable[PCB] == PUBLISHED[PCB] and isinstance(stable[INDEX], str)
+            and SHA256_HEX.fullmatch(stable[INDEX])
+            and all(snapshots[k] == stable for k in STABLE_STAGES[1:])
+            and type(meta["equal_reads"]) is int and meta["equal_reads"] == 2,
+            "Source hashes or repeated-read evidence disagree")
     require((meta["manual_status"], meta["plane_coverage"]) == ("PENDING", "UNKNOWN"),
             "Unsupported acceptance claim")
     return raw, measurements(raw, meta["saved_source"])
@@ -331,7 +385,10 @@ def compare_form(fields, stream):
         if end in readings and start in readings and readings[end] <= readings[start]:
             conflicts.append(label)
         if end in raw_mm and start in raw_mm:
-            signed[label] = str(raw_mm[end] - raw_mm[start])
+            delta = raw_mm[end] - raw_mm[start]
+            signed[label] = str(delta)
+            if delta <= 0:
+                conflicts.append(f"raw:{label}")
     pending.extend(set(expected) - seen)
     return {
         "status": "MISMATCH" if conflicts else "INCOMPLETE" if pending else "REVIEW_REQUIRED",
@@ -392,7 +449,7 @@ def main():
     args = parser.parse_args()
     if not args.live:
         require(args.out is None, "Only --live accepts --out")
-        raw, fields = read_run(args.run or Path(__file__).resolve().parent)
+        raw, fields = read_run(args.run or CAPTURE_DIR)
         report = {"editor_version": raw.editor_version, "measurements_in_form_units": fields,
                   "fill_bounds_basis": "candidate only: 0.254 mm per native cache unit",
                   "plane_coverage": "UNKNOWN", "manual_comparison": {"status": "NOT_PROVIDED"}}

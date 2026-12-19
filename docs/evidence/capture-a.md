@@ -23,6 +23,8 @@ uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.p
 
 `--live` 仅从固定提交读取索引、PCB 和四端点选择，逐个检查字节摘要。仅接受刚创建、路径相符、CLI 所有的无界面会话。明确打开 `pcb/SIPI_A_Uniform.epcb2` 中的 PCB `8549831a35e597f3`；D01 核对编辑器选板、活动源、落盘记录和 API 结果。连续读取两次，拒绝不一致或来源变化的记录。只关闭再次确认归属的会话，不保存、不重铺、不切换现有用户工程。目标目录存在时停止。`out/` 中的副本可能含编辑器元数据，**不要上传**。
 
+离线回放先核对仓库内两份发布证据的固定字节摘要，并复算 A/4.1.128 的 D01 投影摘要。对 `--run` 的外部副本，还会对照图元 ID、端点焊盘、绝对坐标、层及其余投影字段，只允许副本身份 `board_id` 及其对应 `input_sha256` 不同。保存源的板框、父覆铜和缓存外缘等证据须与固定公开 PCB 的发布采集摘要一致。稳定、两次读取后和关闭阶段的索引摘要须相同，各含 64 个小写十六进制字符；PCB 摘要须一直匹配固定文件。新副本稳定后的索引摘要可以与发布样本不同。离线只验证这些记录的一致性，不能证明另一环境确实打开了工程或进行了双读。
+
 ## 实采结果
 
 | 检查项 | 本机观测 / 计算 | 证据与限制 |
@@ -40,7 +42,7 @@ uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.p
 
 - 两份全新本机副本各连续读取两次。每份副本内两次 `RawBoard` 完全相等。跨副本逐字段比较，仅 `board_id` 和依赖它的 `input_sha256` 不同；不复写这两个字段。此处不能据此宣称独立环境验收。
 - `capture.json` 记录两份源文件在未打开、稳定、两次读取后和关闭后的 SHA-256。加载时索引从 `8ed0ddaf…` 变为 `81f91425…`，PCB 一直是 `7050016b…`。稳定至关闭两者均未变化。`raw_file_sha256` 是投影文件字节摘要，不等于 `input_sha256` 或已保存的 PCB 逻辑修订 `revision`。
-- `WRONG_BOARD` 和 `BOARD_CHANGED` 反例通过明确标注的替身替换 CLI 传输，调用实际 D01 校验；没有切换用户工程。离线测试还覆盖错误会话归属、采集与回放期间改动、错误缓存刻度、缺介质参数及 G01 数值边界。
+- `WRONG_BOARD` 和 `BOARD_CHANGED` 反例通过明确标注的替身替换 CLI 传输，调用实际 D01 校验；没有切换用户工程。离线测试还覆盖错误会话归属、回放中重算摘要但更换图元或平移走线、篡改保存源外缘和索引摘要、合法的新副本身份、错误缓存刻度、缺介质参数及 G01 数值边界。
 
 ## 独立读数回填后的对照
 
@@ -50,4 +52,4 @@ uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.p
 uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.py --manual out/review/manual-observation-v1.csv
 ```
 
-按 ID 对照 `editor_observed`，不从 `design_nominal` 或 `raw_value` 补缺。长度以 mm 比较，原始坐标的带符号差单独按 `raw_unit` 换算。逐腿长度绝对差 ≤0.10 mm，两线宽和边距绝对差分别 ≤0.01 mm；其他物理量列出差值供复核，不自行设置验收容差。检查带四个边界是指定检查区域，连续性必须由复核者另证。缺项 `INCOMPLETE`、冲突 `MISMATCH` 均退出 2；完整且未发现自动冲突也只到 `REVIEW_REQUIRED`。还需核对独立环境、实际图元选择、原点与方向、实铺和材料证据。当前 `manual_status=PENDING`、`plane_coverage=UNKNOWN`。
+按 ID 对照 `editor_observed`，不从 `design_nominal` 或 `raw_value` 补缺。长度以 mm 比较，原始坐标的带符号差单独按 `raw_unit` 换算。对各腿 RX−TX 的 X 差、以及各端 P−N 的 Y 差，成对原始坐标若得到零或负差，即使归一化栏方向正确也列为 `raw:` 方向冲突；显示坐标系不同须由人工说明原点、轴向及换算依据，不自动翻转或交换端口。逐腿长度绝对差 ≤0.10 mm，两线宽和边距绝对差分别 ≤0.01 mm；其他物理量列出差值供复核，不自行设置验收容差。检查带四个边界是指定检查区域，连续性必须由复核者另证。缺项 `INCOMPLETE`、冲突 `MISMATCH` 均退出 2；完整且未发现自动冲突也只到 `REVIEW_REQUIRED`。还需核对独立环境、实际图元选择、原点与方向、实铺和材料证据。当前 `manual_status=PENDING`、`plane_coverage=UNKNOWN`。

@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from decimal import Decimal
+from hashlib import sha256
 from importlib.util import find_spec, module_from_spec, spec_from_file_location
 from io import StringIO
 import json
@@ -177,6 +178,101 @@ def test_changed_raw_bytes_are_not_replayed(tmp_path):
         probe.read_run(tmp_path)
 
 
+@pytest.fixture
+def replay_test_double(tmp_path):
+    raw = json.loads((A / "raw.json").read_bytes())
+    meta = json.loads((A / "capture.json").read_bytes())
+
+    def write():
+        data = json.dumps(raw).encode("utf-8")
+        meta["raw_file_sha256"] = sha256(data).hexdigest()
+        (tmp_path / "raw.json").write_bytes(data)
+        (tmp_path / "capture.json").write_text(json.dumps(meta), encoding="utf-8")
+        return tmp_path
+
+    return raw, meta, write
+
+
+@pytest.mark.parametrize("filename", ["raw.json", "capture.json"])
+def test_published_reference_checks_both_file_digests(tmp_path, monkeypatch, filename):
+    for name in ("raw.json", "capture.json"):
+        copyfile(A / name, tmp_path / name)
+    changed = tmp_path / filename
+    changed.write_bytes(changed.read_bytes() + b"\n")
+    monkeypatch.setattr(probe, "CAPTURE_DIR", tmp_path)
+    with pytest.raises(ValueError, match="Published A reference file digest"):
+        probe.read_run(tmp_path)
+
+
+@pytest.mark.parametrize("edit", ["line_id", "translated_lines", "pad_id"])
+@pytest.mark.parametrize("recalculate_input", [False, True])
+def test_replay_rejects_rehashed_raw_of_a_different_projection(replay_test_double, edit, recalculate_input):
+    raw, meta, write = replay_test_double
+    if edit == "line_id":
+        raw["lines"][0]["id"] = "changed-line"
+    elif edit == "pad_id":
+        raw["pads"][0]["id"] = "changed-pad"
+    else:
+        for line in raw["lines"]:
+            line["start"][0] += 100
+            line["end"][0] += 100
+    if recalculate_input:
+        meta["input_sha256"] = raw["input_sha256"] = probe.a_input_digest(
+            loads(RawBoard, json.dumps(raw)),
+        )
+    with pytest.raises(ValueError, match="Pinned A projection" if recalculate_input else "input digest"):
+        probe.read_run(write())
+
+
+def test_replay_rejects_same_forged_input_digest_in_both_files(replay_test_double):
+    raw, meta, write = replay_test_double
+    meta["input_sha256"] = raw["input_sha256"] = "d" * 64
+    with pytest.raises(ValueError, match="input digest"):
+        probe.read_run(write())
+
+
+def test_replay_accepts_new_copy_identity_with_matching_input_digest(public_a, replay_test_double):
+    raw, meta, write = replay_test_double
+    # Explicit clone test double, not a third actual capture. Its index digest
+    # may differ once opened, while PCB bytes and projected geometry may not.
+    for stage in ("stable", "after_first", "after_second", "closed"):
+        meta["source_sha256"][stage][probe.INDEX] = "c" * 64
+    raw["board_id"] = "b" * 64
+    # Independently computed expected D01 digest for this projected content.
+    meta["input_sha256"] = raw["input_sha256"] = "aad45a17231ac90d5cb654155a7a4d7c9fb910d769a6aee7a5a5374ea34423b9"
+    result, fields = probe.read_run(write())
+    assert (result.board_id, result.input_sha256) == (raw["board_id"], raw["input_sha256"])
+    assert fields == public_a[1]
+
+
+@pytest.mark.parametrize("change", [
+    {"cache_exterior_native": [1, 1, 2, 2]}, {"board_outline_mil": [1, 1, 2, 2]},
+    {"openings": True}, {"unrecognized_field": "not saved"},
+])
+def test_replay_rejects_an_unbound_saved_source(replay_test_double, change):
+    _, meta, write = replay_test_double
+    meta["saved_source"].update(change)
+    with pytest.raises(ValueError, match="Pinned A saved source"):
+        probe.read_run(write())
+
+
+@pytest.mark.parametrize("index_hash", ["!" * 64, "A" * 64, "a" * 63])
+def test_replay_rejects_malformed_index_digest_even_if_all_stages_agree(replay_test_double, index_hash):
+    _, meta, write = replay_test_double
+    for stage in ("stable", "after_first", "after_second", "closed"):
+        meta["source_sha256"][stage][probe.INDEX] = index_hash
+    with pytest.raises(ValueError, match="Source hashes"):
+        probe.read_run(write())
+
+
+@pytest.mark.parametrize("stage", ["after_first", "after_second", "closed"])
+def test_replay_requires_stable_index_digest_through_close(replay_test_double, stage):
+    _, meta, write = replay_test_double
+    meta["source_sha256"][stage][probe.INDEX] = "d" * 64
+    with pytest.raises(ValueError, match="Source hashes"):
+        probe.read_run(write())
+
+
 def manual_form_test_double(rows):
     return StringIO("id,unit,design_nominal,editor_observed,raw_value\n" + rows)
 
@@ -194,9 +290,28 @@ def test_manual_signed_coordinates_are_not_reordered(public_a):
                     "N_TX_Y,mm,5,0.5,mm\nP_TX_Y,mm,4,10,mil\n")
     result = probe.compare_form(public_a[1], form)
     assert result["status"] == "MISMATCH"
-    assert set(result["conflicts"]) == {"P_RX_X-P_TX_X", "P_TX_Y-N_TX_Y"}
+    assert set(result["conflicts"]) == {
+        "P_RX_X-P_TX_X", "P_TX_Y-N_TX_Y", "raw:P_RX_X-P_TX_X", "raw:P_TX_Y-N_TX_Y",
+    }
     assert Decimal(result["signed_raw_differences_mm"]["P_RX_X-P_TX_X"]) == Decimal("-1.54")
     assert Decimal(result["signed_raw_differences_mm"]["P_TX_Y-N_TX_Y"]) == Decimal("-0.246")
+
+
+@pytest.mark.parametrize("original_rx, original_p_y, expected_status, expected_conflicts", [
+    ("1", "10", "MISMATCH", ["raw:P_RX_X-P_TX_X", "raw:P_TX_Y-N_TX_Y"]),
+    ("2.54", "20", "MISMATCH", ["raw:P_RX_X-P_TX_X"]),
+    ("6", "20", "INCOMPLETE", []),
+])
+def test_raw_observation_checks_direction_even_when_normalized_mm_agrees(
+    public_a, original_rx, original_p_y, expected_status, expected_conflicts,
+):
+    form = StringIO("id,unit,editor_observed,raw_value,raw_unit\n"
+                    f"P_TX_X,mm,5,100,mil\nP_RX_X,mm,65,{original_rx},mm\n"
+                    f"N_TX_Y,mm,4.873,0.5,mm\nP_TX_Y,mm,5.127,{original_p_y},mil\n")
+    result = probe.compare_form(public_a[1], form)
+    assert result["status"] == expected_status
+    assert result["conflicts"] == expected_conflicts
+    assert Decimal(result["signed_raw_differences_mm"]["P_RX_X-P_TX_X"]) == Decimal(original_rx) - Decimal("2.54")
 
 
 def test_even_a_complete_synthetic_form_cannot_sign_off(public_a):
