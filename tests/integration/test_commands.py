@@ -1,0 +1,453 @@
+"""K05 product-command evidence and synthetic-only reconciliation wiring."""
+
+import csv
+from dataclasses import dataclass, replace
+from io import StringIO
+import json
+from pathlib import Path
+
+import pytest
+
+from jlceda_sipi import channel
+from jlceda_sipi.cli import main
+from jlceda_sipi.contracts import (
+    CandidateStatus, ContractError, Decision, Diagnostic, Diagnostics, Diff, DiffStatus, FrequencySweep,
+    Limits, Response, RunStatus, SectionResult, SegmentMatch, Setup, Snapshot, Stage, dumps, loads,
+)
+from jlceda_sipi.pipeline import analysis, decisions
+from jlceda_sipi.report import render
+from jlceda_sipi.storage import LoadedRun, RunWriter, StorageError, comparison_key, load_run
+
+
+EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
+SNAPSHOT = EXAMPLES / "design/neck.snapshot.json"
+SETUP = EXAMPLES / "contracts/setup.v1.json"
+LIMITS = EXAMPLES / "contracts/limits.v1.json"
+
+
+def _file(path, value):
+    path.write_bytes(dumps(value).encode("utf-8"))
+    return path
+
+
+def _command(capsys, *args):
+    code = main(list(map(str, args)))
+    streams = capsys.readouterr()
+    assert bool(streams.err) == bool(code)
+    return code, json.loads(streams.out)
+
+
+def _optimize(capsys, before, limits, out, *extra):
+    return _command(capsys, "optimize", "--run", before.directory, "--limits", limits, "--out", out, *extra)
+
+
+def _compare(capsys, before, plan, after, out, *extra):
+    return _command(capsys, "compare", "--base", before.directory, "--plan", plan.directory,
+                    "--actual", after.directory, "--out", out, *extra)
+
+
+def _report(capsys, source, out, *extra):
+    return _command(capsys, "report", "--run", source.directory, "--out", out, *extra)
+
+
+def _codes(summary):
+    return {item["code"] for item in summary["diagnostics"]["items"]}
+
+
+def _never(*args, **kwargs):
+    pytest.fail("An unverified input reached a later stage")
+
+
+@pytest.fixture(scope="module")
+def baseline(tmp_path_factory):
+    root = tmp_path_factory.mktemp("synthetic-baseline")
+    setup = replace(loads(Setup, SETUP.read_bytes()), frequency=FrequencySweep(0, 3e9, 1e9))
+    original = analysis.analyze_run(snapshot=SNAPSHOT, setup=_file(root / "setup.json", setup), out=root / "analyzed")
+    assert original.exit_code == 0, original.diagnostics
+    return load_run(original.run.directory)
+
+
+def _indexed(run):
+    return {
+        row["segment_id"]: loads(SectionResult, run.read_bytes(row["section_path"]))
+        for row in json.loads(run.read_bytes("section-index.json"))["segments"]
+    }
+
+
+@pytest.fixture(scope="module")
+def plan(tmp_path_factory, baseline):
+    out = tmp_path_factory.mktemp("synthetic-plan") / "optimization"
+    result = decisions.optimize_run(run=baseline.directory, limits=LIMITS, out=out)
+    assert result.exit_code == 0 and result.business_status == "CHANGE", result.diagnostics
+    return load_run(out)
+
+
+def test_change_uses_selected_path_and_preserves_original_bytes(tmp_path, capsys, baseline):
+    limits_bytes = LIMITS.read_bytes() + b"\n\n"
+    limits = tmp_path / "limits.json"
+    limits.write_bytes(limits_bytes)
+    out = tmp_path / "optimized"
+    code, summary = _optimize(capsys, baseline, limits, out)
+    run = load_run(out)
+    assert (code, summary["status"], summary["decision"]) == (0, "COMPLETE", "CHANGE")
+    assert summary["manifest_sha256"] == run.manifest_sha256
+    assert run.run.parents == (baseline.ref,)
+    assert load_run(baseline.directory, expected=run.run.parents[0]) == baseline
+    assert run.read_bytes("inputs/limits.json") == limits_bytes == limits.read_bytes()
+    status = json.loads(run.read_bytes("optimization.json"))
+    assert status["path_role"] == "prediction" and status["selected_segment_ids"] == ["neck"]
+    decision = loads(Decision, run.read_bytes("candidates.json"))
+    assert decision == run.run.decision and len(decision.candidates) == 9
+    preferred = decision.candidates[decision.preferred_index]
+    assert preferred.status == CandidateStatus.FEASIBLE
+    original = loads(Snapshot, baseline.read_bytes("snapshot.json"))
+    predicted = loads(Snapshot, run.read_bytes("snapshot.json"))
+    assert (preferred.width_nm, preferred.gap_nm) == (127000, 127000)
+    assert predicted == replace(original, segments=(
+        original.segments[0], replace(original.segments[1], width_m=127e-6, gap_m=127e-6), original.segments[2],
+    ))
+    assert status["baseline"]["worst_point"]["segment_id"] == "neck"
+    assert status["baseline"]["worst_point"]["deviation_rel"] == baseline.run.worst_point.deviation_rel
+    assert run.run.worst_point.deviation_rel == preferred.score.worst_impedance_rel_error
+    sections = _indexed(run)
+    assert tuple(sections) == ("in", "neck", "out")
+    assert sections["in"] == sections["neck"] == sections["out"]
+    setup = loads(Setup, run.read_bytes("setup.json"))
+    response = loads(Response, run.read_bytes("response.json"))
+    assert channel.evaluate(predicted, sections, setup) == response
+    assert response != loads(Response, baseline.read_bytes("response.json"))
+    sdd = list(csv.DictReader(StringIO(run.read_bytes("sdd.csv").decode())))
+    assert [complex(float(row["sdd11_re"]), float(row["sdd11_im"])) for row in sdd] == list(response.frequency.sdd11)
+    assert run.read_bytes("tdr.csv").startswith(b"time_s,rho,impedance_ohm\n")
+    assert run.read_bytes("eye.csv").startswith(b"ui_index,phase_s,differential_v\n")
+
+    package = tmp_path / "report"
+    code, summary = _report(capsys, run, package)
+    assert code == 0 and summary["status"] == "COMPLETE"
+    rendered = load_run(package)
+    assert rendered.run.parents == (run.ref,)
+    html = rendered.read_bytes("report.html").decode()
+    assert "<html lang=\"zh-CN\">" in html and "首选方案的计算预测" in html
+    assert "建议修改" in html and run.manifest_sha256 in html
+    assert "原版最坏区段 neck" in html and "线宽 0.085 → 0.127 mm" in html
+    assert not (out / "report.html").exists()
+    assert load_run(out, expected=run.ref) == run
+
+
+@pytest.mark.parametrize(("changes", "status", "code"), [
+    ({"max_impedance_rel_error": 0.20}, "KEEP", 0),
+    ({"max_total_width_nm": 290000}, "INFEASIBLE", 0),
+    ({"max_candidates": 8}, "INSUFFICIENT", 2),
+    ({"move_centerlines": True, "width_nm": (100000,), "gap_nm": (155000,)}, "INSUFFICIENT", 3),
+])
+def test_optimize_distinguishes_completed_decisions_and_unknowns(tmp_path, capsys, baseline, changes, status, code):
+    original = loads(Limits, LIMITS.read_bytes())
+    limits = _file(tmp_path / "limits.json", replace(original, **changes))
+    out = tmp_path / "optimization"
+    actual_code, summary = _optimize(capsys, baseline, limits, out)
+    run = load_run(out, allow_incomplete=True)
+    assert (actual_code, summary["decision"]) == (code, status)
+    assert run.run.parents == (baseline.ref,)
+    assert run.run.decision == loads(Decision, run.read_bytes("candidates.json"))
+    assert run.read_bytes("inputs/limits.json") == limits.read_bytes()
+    if code == 0:
+        assert summary["status"] == "COMPLETE"
+        assert run.read_bytes("response.json") == baseline.read_bytes("response.json")
+        assert json.loads(run.read_bytes("optimization.json"))["path_role"] == "baseline"
+        if status == "KEEP":
+            assert not run.run.decision.candidates
+        else:
+            assert len(run.run.decision.candidates) == 9
+            assert all(candidate.status == CandidateStatus.REJECTED for candidate in run.run.decision.candidates)
+    else:
+        assert summary["status"] == "PARTIAL"
+        with pytest.raises(StorageError):
+            load_run(out)
+        if code == 2:
+            assert "CANDIDATE_BUDGET_EXCEEDED" in _codes(summary) and not run.run.decision.candidates
+        else:
+            assert "SEARCH_HAS_UNKNOWN" in _codes(summary)
+            assert [c.status for c in run.run.decision.candidates] == [CandidateStatus.UNKNOWN]
+
+        package = tmp_path / "failure-report"
+        report_code, report_summary = _report(capsys, run, package)
+        assert (report_code, report_summary["status"]) == (3, "PARTIAL")
+        wrapper = load_run(package, allow_incomplete=True)
+        assert wrapper.run.parents == ()
+        frozen = load_run(package / "evidence", allow_incomplete=True)
+        assert frozen.run == run.run and frozen.manifest_sha256 == run.manifest_sha256
+        assert "证据不足" in wrapper.read_bytes("report.html").decode()
+
+
+def _republish(before, output, *, files=None, omit=(), **changes):
+    """Create a new internally checksum-consistent negative or wiring fixture."""
+    writer = RunWriter(output)
+    files = files or {}
+    for artifact in before.run.artifacts:
+        name = artifact.path
+        if name != "diagnostics.json" and name not in omit and name not in files:
+            writer.write_bytes(name, before.read_bytes(name))
+    for name, data in files.items():
+        writer.write_bytes(name, data)
+    return writer.finish(replace(before.run, id="synthetic-test-" + output.name, artifacts=(), **changes))
+
+
+@pytest.mark.parametrize(("kind", "reason"), [
+    ("setup", "ANALYSIS_INPUT_MISMATCH"),
+    ("conditions", "ANALYSIS_CONDITIONS_MISMATCH"),
+    ("response", "ANALYSIS_RESPONSE_MISMATCH"),
+    ("snapshot", "ANALYSIS_INPUT_MISMATCH"),
+    ("csv", "CURVE_CSV_MISMATCH"),
+])
+def test_manifest_valid_but_inconsistent_analysis_cannot_enter_search(tmp_path, capsys, baseline, monkeypatch, kind, reason):
+    monkeypatch.setattr(decisions, "search_with_evidence", _never)
+    if kind == "setup":
+        setup = loads(Setup, baseline.read_bytes("setup.json"))
+        name, data = "inputs/setup.json", dumps(replace(setup, load_ohm=123)).encode()
+    elif kind == "conditions":
+        changed = json.loads(baseline.read_bytes("conditions.json"))
+        changed["algorithms"]["channel"] = "inconsistent-test-double"
+        name, data = "conditions.json", json.dumps(changed).encode()
+    elif kind == "response":
+        response = loads(Response, baseline.read_bytes("response.json"))
+        changed = replace(response.eye, height_v=response.eye.height_v + 0.25)
+        name, data = "response.json", dumps(replace(response, eye=changed)).encode()
+    elif kind == "csv":
+        name, data = "eye.csv", baseline.read_bytes("eye.csv") + b"\n"
+    else:
+        name, data = "inputs/snapshot.json", baseline.read_bytes("snapshot.json") + b"\n"
+    stale = _republish(baseline, tmp_path / "negative", files={name: data})
+    assert load_run(stale.directory, expected=stale.ref) == stale
+    code, summary = _optimize(capsys, stale, LIMITS, tmp_path / "refused")
+    assert (code, summary["status"], summary["decision"]) == (3, "FAILED", None)
+    assert reason in _codes(summary)
+
+
+@pytest.mark.parametrize(("kind", "reason"), [
+    ("limits", "PLAN_INPUT_MISMATCH"), ("decision", "PLAN_INPUT_MISMATCH"),
+    ("response", "REPORT_EVIDENCE_MISMATCH"),
+])
+def test_report_refuses_mixed_optimization_evidence_without_recomputation(
+    tmp_path, capsys, baseline, plan, monkeypatch, kind, reason,
+):
+    monkeypatch.setattr(analysis, "_response", _never)
+    if kind == "limits":
+        restrictions = loads(Limits, plan.read_bytes("limits.json"))
+        name, data = "limits.json", dumps(replace(restrictions, target_ohm=111)).encode()
+    elif kind == "decision":
+        recorded = plan.run.decision
+        note = Diagnostic(Stage.OPTIMIZE, "SYNTHETIC_CONFLICT", "", "Test double", blocking=False)
+        name, data = "candidates.json", dumps(replace(recorded, diagnostics=Diagnostics((note,)))).encode()
+    else:
+        name, data = "response.json", baseline.read_bytes("response.json")
+    mixed = _republish(plan, tmp_path / "wrong-view", files={name: data})
+    output = tmp_path / "report-refused"
+    code, summary = _report(capsys, mixed, output)
+    assert (code, summary["status"]) == (3, "FAILED")
+    assert reason in _codes(summary)
+    assert not (output / "report.html").exists()
+
+
+def test_interruption_half_written_tampered_and_output_protection(tmp_path, capsys, baseline, monkeypatch):
+    output = tmp_path / "interrupted"
+
+    def interrupted_search(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(decisions, "search_with_evidence", interrupted_search)
+    code, summary = _optimize(capsys, baseline, LIMITS, output)
+    assert (code, summary["manifest_sha256"]) == (3, None) and "INTERRUPTED" in _codes(summary)
+    assert not (output / "manifest.json").exists()
+    code, summary = _optimize(capsys, baseline, LIMITS, output)
+    assert code == 2 and "OUTPUT_EXISTS" in _codes(summary)
+    with pytest.raises(StorageError):
+        load_run(output, allow_incomplete=True)
+    code, summary = _report(capsys, LoadedRun(output, baseline.run, baseline.manifest_sha256), tmp_path / "no-preview")
+    assert code == 3 and not (tmp_path / "no-preview/report.html").exists()
+
+    for target, flags in (
+        (baseline.directory / "embedded", ()),
+        (tmp_path / "source" / "inside", ("--source-root", tmp_path / "source")),
+    ):
+        code, summary = _optimize(capsys, baseline, LIMITS, target, *flags)
+        assert code == 2 and "UNSAFE_OUTPUT" in _codes(summary)
+        assert not target.exists()
+    assert load_run(baseline.directory, expected=baseline.ref) == baseline
+
+    altered = _republish(baseline, tmp_path / "tampered")
+    (altered.directory / "sdd.csv").write_bytes(b"modified after publication")
+    code, summary = _optimize(capsys, altered, LIMITS, tmp_path / "tamper-refused")
+    assert code == 3 and "INVALID_INPUT_RUN" in _codes(summary)
+    code, summary = _report(capsys, altered, tmp_path / "tamper-report")
+    assert code == 3 and not (tmp_path / "tamper-report/report.html").exists()
+
+
+def test_compare_never_treats_an_offline_analysis_as_actual(tmp_path, capsys, baseline, plan, monkeypatch):
+    monkeypatch.setattr(decisions, "_r01", _never)
+    code, summary = _compare(capsys, baseline, plan, baseline, tmp_path / "no-observation")
+    assert (code, summary["status"], summary["diff"]) == (4, "FAILED", "INCOMPARABLE")
+    assert "LIVE_CAPTURE_REQUIRED" in _codes(summary)
+    assert not (tmp_path / "no-observation/diff.json").exists()
+
+
+def _synthetic_capture_chain(tmp_path, name, evidence):
+    # A deliberately ineligible capture stand-in for wiring, not a RawBoard or
+    # live capture marker. Production R01 must reject it, not grant provenance.
+    writer = RunWriter(tmp_path / f"{name}-capture-double")
+    writer.write_json("inputs/synthetic.json", {"mode": "explicit-synthetic-test-double"})
+    writer.write_bytes("snapshot.json", evidence.read_bytes("snapshot.json"))
+    capture = writer.finish(replace(
+        evidence.run, id=f"synthetic-capture-double-{name}", artifacts=(), worst_point=None,
+        adapter_version="synthetic-adapter-test-double", diagnostics=Diagnostics(),
+    ))
+    marker = json.loads(evidence.read_bytes("analysis.json"))
+    marker["mode"] = "capture-parent"
+    computed = _republish(
+        evidence, tmp_path / f"{name}-analysis-double", files={"analysis.json": json.dumps(marker).encode()},
+        omit=("inputs/snapshot.json",), adapter_version=capture.run.adapter_version, parents=(capture.ref,),
+    )
+    return computed, capture
+
+
+@dataclass(frozen=True)
+class SyntheticAnalysisEvidenceTestDouble:
+    role: LoadedRun
+    analysis: LoadedRun
+    capture: LoadedRun
+
+
+class SyntheticReconciliationTestDouble:
+    AnalysisEvidence = SyntheticAnalysisEvidenceTestDouble
+
+    def __init__(self, status):
+        self.status = status
+        self.key = comparison_key({"synthetic-test-double": "no capture provenance"})
+        self.calls = []
+
+    def comparison_key(self, computed, capture, limits, *, normalize, baseline=None):
+        assert normalize is analysis.replay_normalization
+        assert computed.run.parents == (capture.ref,)
+        assert "inputs/synthetic.json" in {artifact.path for artifact in capture.run.artifacts}
+        self.calls.append(("key", computed.ref))
+        if baseline is not None and self.status == DiffStatus.INCOMPARABLE:
+            raise ContractError(Diagnostics((Diagnostic(Stage.COMPARE, "SYNTHETIC_UNALIGNED", "", "Test double"),)))
+        return self.key
+
+    def reconcile(self, before, prediction, actual, *, normalize):
+        assert normalize is analysis.replay_normalization
+        assert before.role.run.parents == (before.analysis.ref,)
+        assert actual.role.run.parents == (actual.analysis.ref,)
+        assert prediction.run.parents == (before.analysis.ref,)
+        assert before.role.ref.comparison_key == prediction.ref.comparison_key == self.key
+        self.calls.append(("reconcile", actual.analysis.ref))
+        refs = before.role.ref, prediction.ref, actual.role.ref
+        if self.status == DiffStatus.INCOMPARABLE:
+            assert actual.role.ref.comparison_key == actual.analysis.ref.comparison_key != self.key
+            reason = Diagnostic(Stage.COMPARE, "SYNTHETIC_UNALIGNED", "/after", "Induced mismatch test double")
+            return Diff(self.status, *refs, (), diagnostics=Diagnostics((reason,)))
+        assert actual.role.ref.comparison_key == self.key
+        d0, want, found = (run.run.worst_point.deviation_rel for run in (before.analysis, prediction, actual.analysis))
+        return Diff(self.status, *refs, (SegmentMatch(("neck",), ("neck",)),),
+                    d0, want, found, (d0 - want) / d0, (d0 - found) / d0)
+
+
+@pytest.fixture
+def synthetic_comparison_chain(tmp_path, baseline, plan):
+    before, capture = _synthetic_capture_chain(tmp_path, "original", baseline)
+    # Distinct but still explicitly synthetic; no claims about an editor or board.
+    actual, actual_capture = _synthetic_capture_chain(tmp_path, "modified", baseline)
+    key = comparison_key({"synthetic-test-double": "no capture provenance"})
+    prediction = _republish(plan, tmp_path / "prediction-double", parents=(before.ref,),
+                            adapter_version=capture.run.adapter_version, comparison_key=key)
+    return before, capture, prediction, actual, actual_capture
+
+
+@pytest.mark.parametrize(("status", "expected_code"), [(DiffStatus.PLAN_MISMATCH, 0), (DiffStatus.INCOMPARABLE, 4)])
+def test_compare_publishes_distinct_roles_and_html(tmp_path, capsys, synthetic_comparison_chain,
+                                                monkeypatch, status, expected_code):
+    before, capture, prediction, actual, actual_capture = synthetic_comparison_chain
+    test_double = SyntheticReconciliationTestDouble(status)
+    monkeypatch.setattr(decisions, "_r01", lambda: test_double)
+    output = tmp_path / "comparison"
+    code, summary = _compare(capsys, before, prediction, actual, output,
+                             "--base-capture", capture.directory, "--actual-capture", actual_capture.directory)
+    assert (code, summary["diff"]) == (expected_code, status)
+    assert len(test_double.calls) == 3
+    outer = load_run(output, allow_incomplete=True)
+    diff = loads(Diff, outer.read_bytes("diff.json"))
+    assert outer.run.parents == (diff.before, diff.prediction, diff.after)
+    roles = tuple(load_run(output / "roles" / role, expected=ref)
+                  for role, ref in (("before", diff.before), ("after", diff.after)))
+    assert tuple(role.run.parents for role in roles) == ((before.ref,), (actual.ref,))
+    assert diff.prediction == prediction.ref
+    assert len({role.id for role in (*outer.run.parents, before.ref, actual.ref, capture.ref, actual_capture.ref)}) == 7
+    assert not any((item.directory / "report.html").exists() for item in synthetic_comparison_chain)
+    html_dir = tmp_path / "compare-report"
+    code, report_summary = _report(capsys, outer, html_dir)
+    if expected_code == 0:
+        # The wiring double exercises a comparable R01 return, but it cannot
+        # be packaged as a verified actual-revision report by the product.
+        assert (code, report_summary["status"]) == (3, "FAILED")
+        assert "REPORT_EVIDENCE_MISMATCH" in _codes(report_summary)
+        assert not (html_dir / "report.html").exists()
+        html = render(outer)
+        assert outer.read_bytes("response.json") == actual.read_bytes("response.json")
+        assert json.loads(roles[-1].read_bytes("analysis-artifacts.json"))["response.json"] == next(
+            art.sha256 for art in outer.run.artifacts if art.path == "response.json"
+        )
+        assert loads(Snapshot, outer.read_bytes("snapshot.json")) == loads(Snapshot, actual.read_bytes("snapshot.json"))
+        assert "实际改版偏离方案" in html and "方案预测" in html and "均非硬件测量" in html
+        assert diff.predicted_improvement_frac != diff.actual_improvement_frac
+    else:
+        assert (code, report_summary["status"]) == (3, "PARTIAL")
+        html = load_run(html_dir, allow_incomplete=True).read_bytes("report.html").decode()
+        assert "证据不足" in html and diff.predicted_improvement_frac is diff.actual_improvement_frac is None
+
+
+def test_invalid_plan_curve_cannot_publish_comparable_diff(tmp_path, capsys, synthetic_comparison_chain, monkeypatch):
+    before, capture, prediction, actual, actual_capture = synthetic_comparison_chain
+    invalid = _republish(prediction, tmp_path / "stale-csv", files={"eye.csv": before.read_bytes("eye.csv")})
+    test_double = SyntheticReconciliationTestDouble(DiffStatus.PLAN_MISMATCH)
+    monkeypatch.setattr(decisions, "_r01", lambda: test_double)
+    output = tmp_path / "compare-refused"
+    code, summary = _compare(capsys, before, invalid, actual, output,
+                             "--base-capture", capture.directory, "--actual-capture", actual_capture.directory)
+    assert (code, summary["status"], summary["diff"]) == (3, "FAILED", None)
+    assert "CURVE_CSV_MISMATCH" in _codes(summary) and len(test_double.calls) == 3
+    assert not (output / "diff.json").exists()
+
+
+def test_capture_arguments_pin_exact_parents_and_missing_r01_is_explicit(tmp_path, capsys,
+                                                                    synthetic_comparison_chain, monkeypatch):
+    before, capture, prediction, actual, actual_capture = synthetic_comparison_chain
+    monkeypatch.setattr(decisions, "_r01", _never)
+    code, summary = _optimize(capsys, before, LIMITS, tmp_path / "no-cap")
+    assert code == 2 and "CAPTURE_PARENT_REQUIRED" in _codes(summary)
+    code, summary = _optimize(capsys, before, LIMITS, tmp_path / "other-cap", "--capture", actual_capture.directory)
+    assert code == 3 and "INVALID_PARENT_RUN" in _codes(summary)
+    code, summary = _compare(capsys, before, prediction, actual, tmp_path / "swapped-capture",
+                             "--base-capture", actual_capture.directory, "--actual-capture", capture.directory)
+    assert code == 3 and "INVALID_PARENT_RUN" in _codes(summary)
+    code, summary = _compare(capsys, actual, prediction, before, tmp_path / "wrong-plan-parent",
+                             "--base-capture", actual_capture.directory, "--actual-capture", capture.directory)
+    assert code == 3 and "INVALID_PARENT_RUN" in _codes(summary)
+    with pytest.raises(SystemExit) as error:
+        main(list(map(str, ("compare", "--base", before.directory, "--plan", prediction.directory,
+                            "--actual", actual.directory, "--out", tmp_path / "half-flags",
+                            "--base-capture", capture.directory))))
+    assert error.value.code == 2 and not (tmp_path / "half-flags").exists()
+    assert not capsys.readouterr().out
+
+    def absent_r01(name, package):
+        assert (name, package) == ("..compare", "jlceda_sipi.pipeline")
+        raise ModuleNotFoundError(name="jlceda_sipi.compare")
+
+    monkeypatch.undo()
+    monkeypatch.setattr(decisions, "import_module", absent_r01)
+    code, summary = _compare(capsys, before, prediction, actual, tmp_path / "r01-unavailable",
+                             "--base-capture", capture.directory, "--actual-capture", actual_capture.directory)
+    assert (code, summary["status"], summary["diff"]) == (3, "FAILED", None)
+    assert "R01_UNAVAILABLE" in _codes(summary)
+    code, summary = _optimize(capsys, before, LIMITS, tmp_path / "r01-optimize", "--capture", capture.directory)
+    assert (code, summary["status"], summary["decision"]) == (3, "FAILED", None)
+    assert "R01_UNAVAILABLE" in _codes(summary)

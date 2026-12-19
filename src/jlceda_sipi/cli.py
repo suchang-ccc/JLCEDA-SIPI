@@ -1,4 +1,4 @@
-"""Command-line entry point for explicit, read-only channel analysis."""
+"""Command-line entry point for explicit, read-only channel workflows."""
 
 import argparse
 from collections.abc import Sequence
@@ -50,6 +50,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     analyze.add_argument("--mesh", type=Path, help="v1 MeshPolicy JSON; omitted uses the recorded K04 default")
     _outputs(analyze)
 
+    optimize = commands.add_parser(
+        "optimize", help="Evaluate a finite process grid from a verified analysis",
+        epilog="Example: jlcsipi optimize --run runs/B0 --limits limits.json --out runs/B-plan",
+        allow_abbrev=False,
+    )
+    optimize.add_argument("--run", type=Path, required=True, help="Complete K04 analysis directory")
+    optimize.add_argument("--limits", type=Path, required=True, help="Original v1 Limits JSON")
+    optimize.add_argument("--capture", type=Path, help="Explicit pinned parent of a capture-backed analysis")
+    _outputs(optimize)
+
+    compare = commands.add_parser(
+        "compare", help="Compare an original, a plan and a distinctly captured actual revision",
+        epilog=("Example: jlcsipi compare --base runs/B0 --plan runs/B-plan --actual runs/B1 "
+                "--base-capture runs/B0-input --actual-capture runs/B1-input --out runs/B-diff"),
+        allow_abbrev=False,
+    )
+    compare.add_argument("--base", type=Path, required=True, help="Original K04 analysis directory")
+    compare.add_argument("--plan", type=Path, required=True, help="K05 KEEP or CHANGE plan directory")
+    compare.add_argument("--actual", type=Path, required=True, help="Independently captured K04 analysis directory")
+    compare.add_argument("--base-capture", type=Path, help="Explicit pinned capture parent of --base")
+    compare.add_argument("--actual-capture", type=Path, help="Explicit pinned capture parent of --actual")
+    _outputs(compare)
+
+    report = commands.add_parser(
+        "report", help="Render a verified run as self-contained offline HTML",
+        epilog="Example: jlcsipi report --run runs/B-diff --out runs/B-report",
+        allow_abbrev=False,
+    )
+    report.add_argument("--run", type=Path, required=True, help="Published source run; may contain failure evidence")
+    _outputs(report)
+
     args = parser.parse_args(argv)
     if args.command is None:
         parser.print_help()
@@ -57,22 +88,33 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "analyze" and (args.overrides is None) != (args.raw is None):
         analyze.error("--raw requires --overrides; the other source modes do not take --overrides")
+    if args.command == "compare" and (args.base_capture is None) != (args.actual_capture is None):
+        compare.error("--base-capture and --actual-capture must be provided together")
 
     # Help, version and usage errors do not import the solver or the adapter.
     from .contracts import to_document
-    from .pipeline.analysis import analyze_run, capture_run
 
     options = vars(args).copy()
     command = options.pop("command")
-    result = capture_run(**options) if command == "capture" else analyze_run(**options)
+    if command in ("capture", "analyze"):
+        from .pipeline.analysis import analyze_run, capture_run
+
+        result = (capture_run if command == "capture" else analyze_run)(**options)
+    else:
+        from .pipeline.decisions import compare_run, optimize_run, report_run
+
+        result = {"optimize": optimize_run, "compare": compare_run, "report": report_run}[command](**options)
     loaded = result.run
-    print(json.dumps({
+    summary = {
         "id": loaded.run.id if loaded else None,
         "status": loaded.run.status if loaded else "FAILED",
         "comparison_key": loaded.run.comparison_key if loaded else None,
         "manifest_sha256": loaded.manifest_sha256 if loaded else None,
         "diagnostics": to_document(result.diagnostics),
-    }, allow_nan=False))
+    }
+    if command in ("optimize", "compare"):
+        summary["decision" if command == "optimize" else "diff"] = result.business_status
+    print(json.dumps(summary, allow_nan=False))
     if result.exit_code:
         codes = ", ".join(dict.fromkeys(item.code for item in result.diagnostics.items if item.blocking))
         print(f"jlcsipi {command}: error: {codes}", file=sys.stderr)
