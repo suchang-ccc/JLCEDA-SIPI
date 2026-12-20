@@ -3,17 +3,19 @@
 import csv
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from importlib.util import find_spec
 from io import StringIO
 import json
 from pathlib import Path
 
 import pytest
 
-from jlceda_sipi import channel
+from jlceda_sipi import channel, report
 from jlceda_sipi.cli import main
 from jlceda_sipi.contracts import (
     CandidateStatus, ContractError, Decision, Diagnostic, Diagnostics, Diff, DiffStatus, FrequencySweep,
-    Limits, Response, RunStatus, SectionResult, SegmentMatch, Setup, Snapshot, Stage, dumps, loads,
+    Limits, Polygon, RawBoard, Response, RunStatus, SectionResult, SegmentMatch, Setup, Snapshot, Stage,
+    copper, dumps, loads,
 )
 from jlceda_sipi.pipeline import analysis, decisions
 from jlceda_sipi.report import render
@@ -24,6 +26,9 @@ EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 SNAPSHOT = EXAMPLES / "design/neck.snapshot.json"
 SETUP = EXAMPLES / "contracts/setup.v1.json"
 LIMITS = EXAMPLES / "contracts/limits.v1.json"
+WITNESS = EXAMPLES / "contracts/synthetic-copper-witness.v1.json"
+WITNESS_RAW = EXAMPLES / "contracts/synthetic-copper-witness.raw-board.v1.json"
+needs_geometry = pytest.mark.skipif(find_spec("shapely") is None, reason="requires the geometry extra")
 
 
 def _file(path, value):
@@ -197,6 +202,11 @@ def _republish(before, output, *, files=None, omit=(), **changes):
     return writer.finish(replace(before.run, id="synthetic-test-" + output.name, artifacts=(), **changes))
 
 
+def _publication_bytes(run):
+    paths = {"manifest.json", "run.json", *(artifact.path for artifact in run.run.artifacts)}
+    return {name: (run.directory / name).read_bytes() for name in paths}
+
+
 def test_analysis_report_checks_original_setup_without_replaying_physics_or_parents(
     tmp_path, capsys, baseline, monkeypatch,
 ):
@@ -264,6 +274,158 @@ def test_published_failed_analysis_can_show_diagnostics_but_stays_failed(tmp_pat
     assert report.run.parents == ()
     assert "INPUT_IO" in report.read_bytes("report.html").decode()
     assert load_run(output / "evidence", allow_incomplete=True).manifest_sha256 == result.run.manifest_sha256
+
+
+@pytest.fixture
+def blocked_capture_at_d01_test_boundary(tmp_path, capsys, monkeypatch):
+    """Use invented saved records and a named D01 substitute; run K04 and D04 unchanged."""
+    projection = loads(RawBoard, WITNESS_RAW.read_bytes())
+    attachment = copper.loads(WITNESS.read_bytes())
+    project = tmp_path / "synthetic-project" / "fixture.eprj3"
+    pcb_file = "pcb/witness.epcb2"
+    pcb = project.parent / pcb_file
+    pcb.parent.mkdir(parents=True)
+    project.write_bytes(b"{}")
+    records = (
+        ({"type": "DOCHEAD"}, {"docType": "PCB", "uuid": "synthetic-pcb-doc"}),
+        ({"type": "META", "id": "META"}, {"title": "K05 test project"}),
+        ({"type": "POUR", "id": "boundary-a"}, {"layerId": 2, "netName": "GND"}),
+    )
+    pcb.write_bytes("".join(f"{json.dumps(h)}||{json.dumps(r)}|\n" for h, r in records).encode())
+
+    def with_pad_shape(pad):
+        x, y = pad.center
+        outline = ((x - 2, y - 2), (x + 2, y - 2), (x + 2, y + 2), (x - 2, y + 2))
+        return replace(pad, copper=(Polygon(outline),))
+
+    def projection_test_double(session, selection):
+        assert session.session_id == "synthetic-d01-boundary" and selection == projection.selection
+        assert session.board.document.uuid == "synthetic-pcb-doc"
+        return replace(projection, kind="jlceda-cli", revision=session.board.document.state_sha256,
+                       board_id=sha256(b"K05 test board").hexdigest(),
+                       pads=tuple(map(with_pad_shape, projection.pads)))
+
+    def witness_projection_test_double(session, selection):
+        raw = projection_test_double(session, selection)
+        return raw, replace(attachment, kind=raw.kind, board_id=raw.board_id, revision=raw.revision,
+                            raw_sha256=copper.raw_sha256(raw), pcb_sha256=sha256(pcb.read_bytes()).hexdigest())
+
+    selection = _file(tmp_path / "selection.json", projection.selection)
+    overrides = tmp_path / "overrides.json"
+    overrides.write_bytes(b'{"reference_net":"GND","return_margin_m":0,'
+                          b'"coat":{"source":"synthetic example","thickness_m":0}}')
+    monkeypatch.setattr(analysis, "solve", _never)
+    monkeypatch.setattr(analysis, "_response", _never)
+
+    def capture(*, with_witness):
+        monkeypatch.setattr(analysis, "read_editor", _never if with_witness else projection_test_double)
+        monkeypatch.setattr(analysis, "read_editor_with_copper",
+                            witness_projection_test_double if with_witness else _never)
+        out = tmp_path / "capture"
+        flags = ("--with-copper-witness",) if with_witness else ()
+        code, summary = _command(capsys, "capture", "--session", "synthetic-d01-boundary",
+                                 "--project", project, "--board-uuid", "synthetic-pcb-doc",
+                                 "--board-file", pcb_file, "--selection", selection, "--overrides", overrides,
+                                 "--out", out, *flags)
+        assert (code, summary["status"]) == (2, "PARTIAL")
+        assert any(item["code"] == "UNKNOWN_PLANE" and item["blocking"]
+                   for item in summary["diagnostics"]["items"])
+        return load_run(out, allow_incomplete=True)
+
+    return capture
+
+
+@needs_geometry
+@pytest.mark.parametrize("with_witness", [False, True], ids=["default", "opt-in"])
+def test_capture_failure_report_preserves_exact_opaque_evidence(
+    tmp_path, capsys, monkeypatch, blocked_capture_at_d01_test_boundary, with_witness,
+):
+    capture = blocked_capture_at_d01_test_boundary(with_witness=with_witness)
+    names = {artifact.path for artifact in capture.run.artifacts}
+    assert ("copper-witness.json" in names) == with_witness
+    assert not {"snapshot.json", "response.json", "candidates.json", "diff.json"} & names
+    assert not capture.run.parents and capture.run.comparison_key is None
+    with pytest.raises(StorageError, match="Incomplete runs"):
+        _ = capture.ref
+    original = _publication_bytes(capture)
+
+    for name in ("discover", "read_editor", "read_editor_with_copper", "normalize", "replay_normalization"):
+        monkeypatch.setattr(analysis, name, _never)
+    monkeypatch.setattr(decisions, "search_with_evidence", _never)
+    monkeypatch.setattr(copper, "loads", _never)
+    refused = tmp_path / "refused-analysis"
+    code, summary = _command(capsys, "analyze", "--capture", capture.directory, "--setup", SETUP, "--out", refused)
+    assert (code, summary["status"]) == (3, "FAILED") and _codes(summary) == {"INVALID_CAPTURE_PARENT"}
+
+    output = tmp_path / "failure-report"
+    code, summary = _report(capsys, capture, output)
+    assert (code, summary["status"]) == (3, "PARTIAL")
+    wrapper = load_run(output, allow_incomplete=True)
+    assert not wrapper.run.parents and wrapper.run.comparison_key is None
+    assert wrapper.run.diagnostics == capture.run.diagnostics
+    with pytest.raises(StorageError, match="Incomplete runs"):
+        _ = wrapper.ref
+    frozen = load_run(output / "evidence", allow_incomplete=True)
+    assert frozen.run == capture.run and frozen.manifest_sha256 == capture.manifest_sha256
+    assert {artifact.path for artifact in wrapper.run.artifacts} == {
+        "report.html", "report.json", "diagnostics.json", *(f"evidence/{name}" for name in original),
+    }
+    for name, data in original.items():
+        assert wrapper.read_bytes(f"evidence/{name}") == data == (capture.directory / name).read_bytes()
+    assert json.loads(wrapper.read_bytes("report.json")) == {
+        "version": "1.0", "source_id": capture.run.id, "source_status": "PARTIAL",
+        "source_manifest_sha256": capture.manifest_sha256, "source_evidence_directory": "evidence",
+    }
+    html = wrapper.read_bytes("report.html").decode()
+    assert "证据不足" in html and "UNKNOWN_PLANE" in html
+    assert "9007199254740993" not in html and "strokeWidth" not in html and str(capture.directory) not in html
+
+    damaged = "copper-witness.json" if with_witness else "raw.json"
+    (capture.directory / damaged).write_bytes(original[damaged] + b"\n")
+    rejected = tmp_path / "tampered-report"
+    code, summary = _report(capsys, capture, rejected)
+    assert (code, summary["status"]) == (3, "FAILED") and _codes(summary) == {"INVALID_INPUT_RUN"}
+    assert not any((rejected / name).exists() for name in ("report.html", "report.json", "evidence"))
+
+
+@needs_geometry
+def test_witness_changed_after_rendering_does_not_publish_a_report(
+    tmp_path, capsys, monkeypatch, blocked_capture_at_d01_test_boundary,
+):
+    capture = blocked_capture_at_d01_test_boundary(with_witness=True)
+    render_before_change = report.render
+
+    def render_then_change_source_test_double(run):
+        html = render_before_change(run)
+        (run.directory / "copper-witness.json").write_bytes(run.read_bytes("copper-witness.json") + b"\n")
+        return html
+
+    monkeypatch.setattr(report, "render", render_then_change_source_test_double)
+    output = tmp_path / "no-stale-report"
+    code, summary = _report(capsys, capture, output)
+    assert (code, summary["status"]) == (3, "FAILED")
+    assert _codes(summary) == {"RUN_ARTIFACT_UNAVAILABLE"}
+    assert not any((output / name).exists() for name in ("report.html", "report.json", "evidence/manifest.json"))
+
+
+@pytest.mark.parametrize("role", ["analysis", "plan"])
+def test_complete_witness_is_not_accepted_as_analysis_or_plan(tmp_path, capsys, baseline, plan, monkeypatch, role):
+    source = baseline if role == "analysis" else plan
+    contaminated = _republish(source, tmp_path / "sealed-with-capture-evidence",
+                              files={"copper-witness.json": WITNESS.read_bytes()})
+    assert load_run(contaminated.directory, expected=contaminated.ref) == contaminated
+    monkeypatch.setattr(analysis, "_response", _never)
+    monkeypatch.setattr(decisions, "search_with_evidence", _never)
+    monkeypatch.setattr(copper, "loads", _never)
+    if role == "analysis":
+        out = tmp_path / "no-new-plan"
+        code, summary = _optimize(capsys, contaminated, LIMITS, out)
+        assert (code, summary["status"], summary["decision"]) == (2, "FAILED", None)
+        assert _codes(summary) == {"K04_ANALYSIS_REQUIRED"} and not (out / "candidates.json").exists()
+    out = tmp_path / "no-complete-report"
+    code, summary = _report(capsys, contaminated, out)
+    assert (code, summary["status"]) == (3, "FAILED") and _codes(summary) == {"REPORT_EVIDENCE_MISMATCH"}
+    assert not any((out / name).exists() for name in ("report.html", "report.json", "evidence"))
 
 
 @pytest.mark.parametrize(("kind", "reason"), [
@@ -453,8 +615,7 @@ class SyntheticReconciliationTestDouble:
                     d0, want, found, (d0 - want) / d0, (d0 - found) / d0)
 
 
-@pytest.fixture
-def synthetic_comparison_chain(tmp_path, baseline, plan):
+def _synthetic_comparison_chain(tmp_path, baseline, plan):
     before, capture = _synthetic_capture_chain(tmp_path, "original", baseline)
     # Distinct but still explicitly synthetic; no claims about an editor or board.
     actual, actual_capture = _synthetic_capture_chain(tmp_path, "modified", baseline)
@@ -467,9 +628,14 @@ def synthetic_comparison_chain(tmp_path, baseline, plan):
     return before, capture, prediction, actual, actual_capture
 
 
+@pytest.fixture
+def synthetic_comparison_chain(tmp_path, baseline, plan):
+    return _synthetic_comparison_chain(tmp_path, baseline, plan)
+
+
 @pytest.mark.parametrize("case", [
     "offline-mode", "wrong-role", "stale-display", "business-bytes", "missing-note", "replaced-note",
-    "conflicting-note",
+    "conflicting-note", "copper-witness",
 ])
 def test_compare_refuses_republished_plan_with_conflicting_role_or_evidence(
     tmp_path, capsys, synthetic_comparison_chain, monkeypatch, case,
@@ -486,6 +652,8 @@ def test_compare_refuses_republished_plan_with_conflicting_role_or_evidence(
         marker["display_artifacts"]["response.json"] = "0" * 64
     elif case == "business-bytes":
         changes["inputs/limits.json"] = prediction.read_bytes("inputs/limits.json") + b"\n"
+    elif case == "copper-witness":
+        changes["copper-witness.json"] = WITNESS.read_bytes()
     else:
         metadata["diagnostics"] = _alter_role_diagnostics(prediction, "PREDICTION_ONLY", case)
     changes["optimization.json"] = json.dumps(marker).encode()
@@ -498,6 +666,87 @@ def test_compare_refuses_republished_plan_with_conflicting_role_or_evidence(
     assert (code, summary["status"], summary["diff"]) == (4, "FAILED", "INCOMPARABLE")
     assert "PLAN_EVIDENCE_MISMATCH" in _codes(summary)
     assert not (output / "diff.json").exists()
+
+
+@pytest.mark.parametrize("role", ["optimize", "base", "actual"])
+def test_explicit_capture_parent_cannot_carry_witness_even_if_resealed(
+    tmp_path, capsys, synthetic_comparison_chain, monkeypatch, role,
+):
+    before, capture, prediction, actual, actual_capture = synthetic_comparison_chain
+    observed = actual_capture if role == "actual" else capture
+    contaminated = _republish(observed, tmp_path / "resealed-capture",
+                              files={"copper-witness.json": WITNESS.read_bytes()})
+    assert load_run(contaminated.directory, expected=contaminated.ref) == contaminated
+    monkeypatch.setattr(decisions, "_r01", _never)
+    out = tmp_path / "no-new-result"
+    if role == "actual":
+        actual = _republish(actual, tmp_path / "actual-bound-to-resealed", parents=(contaminated.ref,))
+        actual_capture = contaminated
+    else:
+        before = _republish(before, tmp_path / "base-bound-to-resealed", parents=(contaminated.ref,))
+        capture = contaminated
+        prediction = _republish(prediction, tmp_path / "plan-with-resealed-base", parents=(before.ref,))
+    if role == "optimize":
+        code, summary = _optimize(capsys, before, LIMITS, out, "--capture", capture.directory)
+    else:
+        code, summary = _compare(capsys, before, prediction, actual, out,
+                                 "--base-capture", capture.directory, "--actual-capture", actual_capture.directory)
+    assert (code, summary["status"]) == (3, "FAILED")
+    assert _codes(summary) == {"INVALID_CAPTURE_PARENT"}
+    assert summary["diagnostics"]["items"][0]["path"] == ("/capture" if role == "optimize" else f"/{role}-capture")
+    assert not any((out / name).exists() for name in ("candidates.json", "diff.json", "roles"))
+
+
+@pytest.mark.parametrize("placement", ["top-level", "nested-role-case-variant"])
+def test_complete_comparison_report_rejects_witness_role_contamination(
+    tmp_path, capsys, baseline, plan, monkeypatch, placement,
+):
+    # Shape-only substitute for H01's checks on archived comparison roles.
+    # The snapshot and R01 below are synthetic, not an independent reread.
+    snapshot = loads(Snapshot, baseline.read_bytes("snapshot.json"))
+    view = dumps(replace(snapshot, source=replace(
+        snapshot.source, kind="jlceda-cli", editor_version="synthetic-report-structure-test-double",
+        input_sha256=sha256(b"report structure test double").hexdigest(),
+    ))).encode()
+    observation = _republish(baseline, tmp_path / "report-structure-test-double", files={"snapshot.json": view})
+    before, capture, prediction, actual, actual_capture = _synthetic_comparison_chain(tmp_path, observation, plan)
+    double = SyntheticReconciliationTestDouble(DiffStatus.PLAN_MISMATCH)
+    monkeypatch.setattr(decisions, "_r01", lambda: double)
+    output = tmp_path / "comparison-structure-test-double"
+    code, summary = _compare(capsys, before, prediction, actual, output,
+                             "--base-capture", capture.directory, "--actual-capture", actual_capture.directory)
+    assert (code, summary["status"]) == (0, "COMPLETE")
+    source = load_run(output)
+    monkeypatch.setattr(analysis, "_response", _never)
+    monkeypatch.setattr(copper, "loads", _never)
+    code, summary = _report(capsys, source, tmp_path / "expected-comparison-report")
+    assert (code, summary["status"]) == (0, "COMPLETE")
+
+    if placement == "top-level":
+        altered = _republish(source, tmp_path / "sealed-with-witness",
+                             files={"copper-witness.json": WITNESS.read_bytes()})
+    else:
+        # Re-seal the nested actual role as well as the outer comparison so
+        # neither K03 identity check can explain the expected refusal.
+        diff = loads(Diff, source.read_bytes("diff.json"))
+        after = load_run(source.directory / "roles/after", expected=diff.after)
+        altered_role = _republish(after, tmp_path / "sealed-comparison-role",
+                                  files={"COPPER-WITNESS.JSON": WITNESS.read_bytes()})
+        assert load_run(altered_role.directory, expected=altered_role.ref) == altered_role
+        diff = replace(diff, after=altered_role.ref)
+        diff_bytes = dumps(diff).encode()
+        marker = json.loads(source.read_bytes("comparison.json"))
+        marker["business_artifacts"]["diff.json"] = sha256(diff_bytes).hexdigest()
+        files = {f"roles/after/{name}": data for name, data in _publication_bytes(altered_role).items()}
+        files.update({"diff.json": diff_bytes, "comparison.json": json.dumps(marker).encode()})
+        altered = _republish(source, tmp_path / "sealed-with-witness", files=files,
+                             parents=(diff.before, diff.prediction, diff.after))
+        assert load_run(altered.directory / "roles/after", expected=diff.after).run == altered_role.run
+    assert load_run(altered.directory, expected=altered.ref) == altered
+    refused = tmp_path / "no-comparison-report"
+    code, summary = _report(capsys, altered, refused)
+    assert (code, summary["status"]) == (3, "FAILED") and _codes(summary) == {"REPORT_EVIDENCE_MISMATCH"}
+    assert not any((refused / name).exists() for name in ("report.html", "report.json", "evidence"))
 
 
 @pytest.mark.parametrize(("status", "expected_code"), [(DiffStatus.PLAN_MISMATCH, 0), (DiffStatus.INCOMPARABLE, 4)])

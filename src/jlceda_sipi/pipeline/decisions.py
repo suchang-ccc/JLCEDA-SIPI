@@ -161,6 +161,12 @@ def _paths(run: LoadedRun) -> set[str]:
     return {item.path for item in run.run.artifacts}
 
 
+def _has_copper_witness(files: Iterable[str]) -> bool:
+    # The K04 attachment is failure evidence only, even when re-sealed,
+    # nested or spelled with different case. Its contents need not be read.
+    return any(name.rsplit("/", 1)[-1].casefold() == "copper-witness.json" for name in files)
+
+
 def _display_hashes(run: LoadedRun) -> dict[str, str]:
     return {item.path: item.sha256 for item in run.run.artifacts
             if item.path in _DISPLAY_FILES or item.path.startswith("sections/")}
@@ -184,7 +190,7 @@ def _claims(run: LoadedRun, files: set[str]) -> tuple[bool, bool]:
 def _analysis_marker(run: LoadedRun, path: str) -> dict:
     files = _paths(run)
     if ("analysis.json" not in files or "report.json" in files or any(_claims(run, files))
-            or _role_notes(run.run.diagnostics)
+            or _has_copper_witness(files) or _role_notes(run.run.diagnostics)
             or run.run.scope != "selected-path" or run.run.program_version != __version__):
         analysis._fail(2, Stage.BUSINESS, "K04_ANALYSIS_REQUIRED", path,
                        "Expected a K04 analysis from this program version, not a capture, plan or report")
@@ -215,6 +221,9 @@ def _capture_chain(
         analysis._fail(4 if comparing else 2, Stage.COMPARE if comparing else Stage.OPTIMIZE,
                        "CAPTURE_PARENT_REQUIRED", path, "Provide the exact capture parent directory explicitly")
     parent = _open(capture, path, expected=run.run.parents[0])
+    if _has_copper_witness(_paths(parent)):
+        analysis._fail(3, Stage.STORAGE, "INVALID_CAPTURE_PARENT", path,
+                       "A native copper witness is failure evidence, not a complete capture parent")
     if (parent.run.parents or run.run.adapter_version != parent.run.adapter_version
             or run.run.scope != parent.run.scope or run.run.selection != parent.run.selection
             or _read(run, "snapshot.json") != _read(parent, "snapshot.json")):
@@ -596,6 +605,8 @@ def _verify_plan_evidence(plan: LoadedRun, *, comparing: bool = False) -> Limits
                            "The plan's published role, inputs or displayed evidence do not match")
         _report_evidence_mismatch(path)
 
+    if _has_copper_witness(_paths(plan)):
+        reject("/copper-witness.json")
     marker = _json(plan, "optimization.json")
     limits = _plan_limits(plan, code=4 if comparing else 3)
     decision, point = plan.run.decision, plan.run.worst_point
@@ -752,6 +763,7 @@ def _verify_report_source(source: LoadedRun) -> None:
     analysis_claim = bool(analysis_markers & files)
     plan_claim, diff_claim = _claims(source, files)
     if (sum((analysis_claim, plan_claim, diff_claim)) != 1 or "capture.json" in files
+            or _has_copper_witness(files)
             or (analysis_claim and not analysis_markers <= files)
             or (plan_claim and "optimization.json" not in files)
             or (diff_claim and "comparison.json" not in files)):
@@ -796,9 +808,13 @@ def report_run(*, run: Path, out: Path, source_root: Iterable[Path] = ()) -> _Re
                            "Select the source evidence run, not an existing report package")
         _verify_report_source(source)
         html = render(source)
+        complete = source.run.status == RunStatus.COMPLETE
+        if not complete:
+            # Verify the original byte copy before publishing any report files.
+            # A failed run cannot be a K03 parent.
+            _embed(state.writer, "evidence", source)
         state.basis = source.run
         state.key = source.run.comparison_key
-        complete = source.run.status == RunStatus.COMPLETE
         state.writer.write_json("report.json", {
             "version": "1.0", "source_id": source.run.id,
             "source_manifest_sha256": source.manifest_sha256, "source_status": source.run.status,
@@ -808,9 +824,6 @@ def report_run(*, run: Path, out: Path, source_root: Iterable[Path] = ()) -> _Re
         if complete:
             state.parents = (source.ref,)
         else:
-            # A failed run cannot be a K03 parent. Bind a copy and preserve its
-            # state instead of manufacturing a COMPLETE reference for it.
-            _embed(state.writer, "evidence", source)
             state.partial = source.run.status == RunStatus.PARTIAL
             raise analysis._Failure(3, source.run.diagnostics)
 
