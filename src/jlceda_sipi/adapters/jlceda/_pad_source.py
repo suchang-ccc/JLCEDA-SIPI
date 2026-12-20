@@ -5,6 +5,7 @@ from decimal import Decimal
 from fractions import Fraction
 from hashlib import sha256
 from io import BytesIO
+from math import isfinite
 from typing import NoReturn
 
 from jlceda_sipi.contracts import ContractError, RawBoard, validate_business
@@ -162,18 +163,20 @@ def _top_canvas(records, allowed):
             or not all(_zero(canvas.get(key)) for key in ("originX", "originY"))):
         _unsupported("Unsupported pad source canvas or coordinate origin")
 
-    top_seen = False
+    seen = set()
     for (kind, key), (row, _) in records.items():
         if kind != "LAYER":
             continue
         layer, = _identity(key, "LAYER", 2)
-        if _top(layer) or _top(row.get("layerId")) or row.get("layerType") == "TOP":
-            if (top_seen or not _top(layer) or not _top(row.get("layerId"))
-                    or row.get("layerType") != "TOP" or row.get("use") is not True
+        body_id = row.get("layerId")
+        if type(layer) is not int or type(body_id) is not int or layer != body_id or layer in seen:
+            _binding("Native LAYER identities must be matching, unique integers")
+        seen.add(layer)
+        if layer == _TOP or row.get("layerType") == "TOP":
+            if (layer != _TOP or row.get("layerType") != "TOP" or row.get("use") is not True
                     or row.keys() - _LAYER_FIELDS):
                 _binding("Expected one enabled TOP layer at native ID 1")
-            top_seen = True
-    if not top_seen:
+    if _TOP not in seen:
         _binding("No explicit TOP layer for saved pad centers")
 
 
@@ -309,6 +312,20 @@ def _nearest_tenth(value):
     return Fraction(tick, 10)
 
 
+def _projected_half_extent(value):
+    # The source decimal can be finite in float64 yet round to a tenth just
+    # outside that range. Preserve rejection, without the converter's context.
+    quantized = _nearest_tenth(value)
+    try:
+        projected = float(quantized)
+    except OverflowError:
+        pass
+    else:
+        if isfinite(projected):
+            return projected / 2
+    _unsupported("Rounded pad dimension is outside the finite API projection range")
+
+
 def _verify_projection(pad, center, size):
     # str(float) is the shortest round-trip representation. The observed
     # center must itself be on the exact grid; floats do not choose a tie.
@@ -317,9 +334,10 @@ def _verify_projection(pad, center, size):
     if len(pad.copper) != 1 or pad.copper[0].holes:
         _unsupported("Expected one hole-free rectangle in the RawBoard pad projection")
     x, y = pad.center
-    w, h = (float(_nearest_tenth(value)) / 2 for value in size)
+    w, h = map(_projected_half_extent, size)
     x1, x2, y1, y2 = x - w, x + w, y - h, y + h
-    if not (x1 < x2 and y1 < y2 and pad.copper[0].outline == ((x1, y1), (x2, y1), (x2, y2), (x1, y2))):
+    if (not all(map(isfinite, (x1, x2, y1, y2))) or not x1 < x2 or not y1 < y2
+            or pad.copper[0].outline != ((x1, y1), (x2, y1), (x2, y2), (x1, y2))):
         reject("PAD_PROJECTION_MISMATCH", "Observed rectangle differs from the saved pad's projection", "/raw/pads")
 
 

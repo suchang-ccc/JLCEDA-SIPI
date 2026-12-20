@@ -6,6 +6,7 @@ from fractions import Fraction
 from hashlib import sha256
 from io import BytesIO
 import json
+from sys import float_info
 
 import pytest
 
@@ -272,6 +273,70 @@ def test_rectangle_projection_can_disagree_with_center_still_on_the_grid(pair):
     assert _raw_revision(changed) == raw.revision
     with pytest.raises(ContractError, match="PAD_PROJECTION_MISMATCH"):
         _query(changed, raw)
+
+
+@pytest.mark.parametrize("axis,size", [("width", b"12.71342"), ("height", b"4.321")])
+def test_finite_native_size_can_overflow_when_projected_to_a_tenth(pair, axis, size):
+    source, raw = pair
+    # Immediately below the float64 overflow midpoint. On the nearest tenth
+    # grid it is exactly at the midpoint, which cannot be represented.
+    midpoint = int(float_info.max) + 2**970
+    lexeme = f"{midpoint - 1}.99"
+    assert float(lexeme) == float_info.max
+    name = f'"{axis}":'.encode("ascii")
+    changed = source.replace(name + size, name + lexeme.encode("ascii"), 1)
+    assert changed != source and _raw_revision(changed) == raw.revision
+    with pytest.raises(ContractError, match="UNSUPPORTED_PAD_SOURCE") as exc:
+        _query(changed, raw)
+    assert lexeme not in dumps(exc.value.diagnostics)
+    assert exc.value.__context__ is None and exc.value.__cause__ is None
+
+
+def test_overflowing_corners_do_not_count_as_a_finite_rectangle_projection():
+    bundle = _bundle()
+    bundle[_PCB][2]["COMPONENT", _RX]["x"] = 1.7e308
+    for land in (_PLUS, _MINUS):
+        row = bundle[_FOOTPRINT][2]["PAD", land]
+        row["defaultPad"]["width"] = 1.7e308
+        row["centerX"] = 0
+    source = _source(bundle)
+    raw = _cli_projection_test_double(source)
+    raw = replace(raw, pads=tuple(replace(pad, center=(1.7e308, pad.center[1]))
+                                  if pad.id.startswith(_RX) else pad for pad in raw.pads))
+    with pytest.raises(ContractError, match="PAD_PROJECTION_MISMATCH") as exc:
+        _query(source, raw)
+    assert exc.value.__context__ is None and exc.value.__cause__ is None
+
+
+@pytest.mark.parametrize("section", [_PCB, _FOOTPRINT])
+@pytest.mark.parametrize(("key", "layer"), [
+    ('["LAYER",1.0]', 1.0),  # Numerical alias of the real TOP ID.
+    ('["LAYER",true]', True),
+    ('["LAYER",4.0]', 4),
+    ('["LAYER",4]', 4.0),
+    ('["LAYER",4]', 5),
+    ('["LAYER", 2]', 2),  # Distinct lexical key for a valid integer ID.
+])
+def test_all_native_layer_identities_are_strict_and_unique(section, key, layer):
+    bundle = _bundle()
+    records = bundle[section][2]
+    records["LAYER", '["LAYER",2]'] = dict(layerId=2, layerType="BOTTOM", use=True)
+    records["LAYER", key] = dict(layerId=layer, layerType="BOTTOM", use=True)
+    source = _source(bundle)
+    with pytest.raises(ContractError, match="PAD_BINDING_MISMATCH") as exc:
+        _query(source, _cli_projection_test_double(source))
+    assert exc.value.__context__ is None and exc.value.__cause__ is None
+
+
+def test_distinct_integer_non_top_layers_are_allowed(pair):
+    source, raw = pair
+    bundle = _bundle()
+    for section in (_PCB, _FOOTPRINT):
+        records = bundle[section][2]
+        records["LAYER", '["LAYER",2]'] = dict(layerId=2, layerType="BOTTOM", use=True)
+        records["LAYER", '["LAYER",3]'] = dict(layerId=3, layerType="TOP_SILK", use=True)
+    changed = _source(bundle)
+    assert _query(changed, _cli_projection_test_double(changed)) == _query(source, raw)
 
 
 @pytest.mark.parametrize("problem", ["device", "footprint", "net", "local", "number", "extra-pin", "alias",
