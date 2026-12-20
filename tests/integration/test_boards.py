@@ -8,11 +8,13 @@ from pathlib import Path
 
 import pytest
 
+from jlceda_sipi.channel.eye import evaluate_eye
 from jlceda_sipi.contracts import (
-    Candidate, CandidateStatus, Decision, DecisionStatus, Diagnostic, Diagnostics, Run, RunStatus,
-    Selection, Snapshot, Stage, loads,
+    Candidate, CandidateStatus, Decision, DecisionStatus, Diagnostic, Diagnostics, MeshLevel, MeshPolicy,
+    Run, RunStatus, SectionResult, SectionStatus, SectionValues, Selection, Setup, Snapshot, Stage, WorstPoint, loads,
 )
-from jlceda_sipi.storage import RunWriter, load_run
+from jlceda_sipi.report._render import _BoardLinks
+from jlceda_sipi.storage import RunWriter, comparison_key, load_run
 
 
 _path = Path(__file__).resolve().parents[2] / "docs" / "evidence" / "boards" / "replay.py"
@@ -65,6 +67,15 @@ def diagnostic_test_double(code, path, message, ids=()):
     return Diagnostic(Stage.NORMALIZE, code, path, message, primitive_ids=ids)
 
 
+def open_slot_test_double():
+    all_traces = ("B-P-S1", "B-N-S1", "B-P-S2", "B-N-S2", "B-P-S3", "B-N-S3")
+    slot = "B-SYNTHETIC-L2-FILL"
+    return tuple(diagnostic_test_double("PLANE_GAP", "/pours/0/fills", message, ids) for message, ids in (
+        ("declared board return rectangle has a hole", (*all_traces, slot)),
+        ("s2: hole", ("B-P-S2", "B-N-S2", slot)),
+    ))
+
+
 def test_a_requires_two_distinct_blocked_return_checks():
     ids = ("aaddcabf4ddb2e20", "b47df379c1f5d6b7", "8ae04fdd0c579834")
     line = diagnostic_test_double("UNKNOWN_PLANE", "/pours/0/fill_status", "s1: unknown", ids)
@@ -79,16 +90,21 @@ def test_a_requires_two_distinct_blocked_return_checks():
 @pytest.mark.parametrize("case, items", (
     ("C-missing-thickness", (diagnostic_test_double("MISSING_THICKNESS", "/layers/1/thickness", "layer 'D1'"),)),
     ("C-t-branch", (diagnostic_test_double("BRANCH", "/lines/0", "branch", ("B-P-S1", "B-P-S2", "C-P-T1")),)),
-    ("C-plane-slot", tuple(
-        diagnostic_test_double("PLANE_GAP", "/pours/0/fills", message, ("B-P-S2", "B-N-S2", "B-SYNTHETIC-L2-FILL"))
-        for message in ("s2: hole", "declared board return rectangle has a hole")
-    )),
+    ("C-plane-slot", open_slot_test_double()),
 ))
 def test_c_requires_specific_field_or_primitive_diagnostics(case, items):
     replay.check_diagnostics(case, items)
     for fault in (replace(items[0], path="/wrong-field"), replace(items[0], code="UNKNOWN_PLANE")):
         with pytest.raises(replay.ReplayError, match="wrong blocking diagnostics"):
             replay.check_diagnostics(case, (fault, *items[1:]))
+
+
+@pytest.mark.parametrize("index", (0, 1))
+def test_slot_prohibits_spurious_or_out_of_scope_primitive(index):
+    items = list(open_slot_test_double())
+    items[index] = replace(items[index], primitive_ids=(*items[index].primitive_ids, "unrelated-primitive"))
+    with pytest.raises(replay.ReplayError, match="wrong blocking diagnostics"):
+        replay.check_diagnostics("C-plane-slot", items)
 
 
 def decision_test_double(has_room):
@@ -158,24 +174,150 @@ def test_eye_counts_intervals_and_checks_published_phase_grid():
             replay.check_eye_phase(bad_phase, dt, ui, 128)
 
 
-def test_snapshot_rejects_sub_nm_dimension_change():
+def path_test_double(revision="B0", middle=(76200, 177800)):
     template = loads(Snapshot, (replay.ROOT / "examples/design/neck.snapshot.json").read_bytes())
     positions = (0.005, 0.025, 0.035, 0.065)
     segments = []
     for i, (old, (w, gap)) in enumerate(zip(
-        template.segments, ((127000, 127000), (76200, 177800), (127000, 127000)), strict=True,
+        template.segments, ((127000, 127000), middle, (127000, 127000)), strict=True,
     )):
         p = replace(old.p, ids=(f"B-P-S{i + 1}",), start_m=(positions[i], 0.005127), end_m=(positions[i + 1], 0.005127))
         n = replace(old.n, ids=(f"B-N-S{i + 1}",), start_m=(positions[i], 0.004873), end_m=(positions[i + 1], 0.004873))
         segments.append(replace(old, id=f"s{i + 1}", p=p, n=n, width_m=w / 1e9, gap_m=gap / 1e9))
-    source = replace(template.source, board_id="synthetic:B02-board-B", revision="B0")
-    snapshot = replace(template, source=source, segments=tuple(segments))
+    source = replace(template.source, board_id="synthetic:B02-board-B", revision=revision)
+    stack = replace(template.stack, provenance="B02 frozen synthetic design (test double)")
+    return replace(template, source=source, stack=stack, segments=tuple(segments))
+
+
+def test_snapshot_rejects_sub_nm_dimension_change_or_other_stack():
+    snapshot = path_test_double()
+    segments = snapshot.segments
     selection = Selection(snapshot.pair)
     replay.check_snapshot(snapshot, selection, "B0", (76200, 177800))
     changed = replace(segments[1], width_m=segments[1].width_m + 0.25e-9, gap_m=segments[1].gap_m - 0.25e-9)
     with pytest.raises(replay.ReplayError, match="s2 has wrong dimensions"):
         replay.check_snapshot(replace(snapshot, segments=(segments[0], changed, segments[2])),
                               selection, "B0", (76200, 177800))
+    with pytest.raises(replay.ReplayError, match="snapshot stack or coating source"):
+        replay.check_snapshot(replace(snapshot, stack=replace(snapshot.stack, coat_m=0)),
+                              selection, "B0", (76200, 177800))
+
+
+@pytest.fixture(scope="module")
+def path_evidence_test_doubles():
+    staged = {name: (replay.TEMPLATES / template).read_bytes() for name, template in (
+        ("setup.json", "setup.v1.json"), ("mesh.json", "mesh-policy.v1.json"),
+    )}
+    setup = loads(Setup, staged["setup.json"])
+    mesh = loads(MeshPolicy, staged["mesh.json"])
+    bundles = {}
+    for label, revision, middle, mid_z in (
+        ("base", "B0", (76200, 177800), 130),
+        ("alternate", "Bwrong", (101600, 152400), 115),
+        ("preferred", "B0", (127000, 127000), 100),
+    ):
+        snapshot = path_test_double(revision, middle)
+        sections = {}
+        for sid, seg in enumerate(snapshot.segments, start=1):
+            section, key = replay.section_expectation(snapshot.stack, seg)
+            z, delay = (mid_z if sid == 2 else 100), 6e-9
+            cap, ind = 2 * delay / z, z * delay / 2
+            c = ((cap, 0.0), (0.0, cap))
+            sections[seg.id] = SectionResult(
+                key, "fv2d-n04-v1", section, mesh, SectionStatus.CONVERGED,
+                (MeshLevel(0, "base", 1e-6, 50, 1, 0, 0, z, delay),
+                 MeshLevel(1, "base", 5e-7, 100, 1, 0, 0, z, delay)),
+                ("Prescribed ideal line test double; not a field result",),
+                SectionValues(c, c, ((ind, 0.0), (0.0, ind)), z, delay),
+            )
+        response = evaluate_eye(snapshot, sections, setup, include_tdr=True)
+        bundles[label] = (snapshot, middle, sections, response)
+    return staged, setup, bundles
+
+
+def publish_path_test_double(directory, staged, setup, bundle, *, response=None, fault=None):
+    snapshot, _, sections, original = bundle
+    response = original if response is None else response
+    writer = RunWriter(directory)
+    for name, data in staged.items():
+        writer.write_bytes(name, data)
+        writer.write_bytes("inputs/" + name, data)
+    writer.write_json("snapshot.json", snapshot)
+    rows, written = [], set()
+    for sid, record in sections.items():
+        path = f"sections/{record.section_key}.json"
+        rows.append({"segment_id": sid, "section_path": path})
+        if path not in written:
+            if fault == "wrong-stack" and sid == "s2":
+                record = replace(record, section=replace(record.section, er=4.4, lower_m=0.0002032))
+            if fault == "wrong-mesh" and sid == "s2":
+                record = replace(record, mesh=replace(record.mesh, far_extent_factor=9))
+            if fault == "wrong-section-key" and sid == "s2":
+                record = replace(record, section_key="7" * 64)
+            writer.write_json(path, record)
+            written.add(path)
+    writer.write_json("section-index.json", {"version": "1.0", "segments": rows})
+    writer.write_json("response.json", response)
+    for name, columns, rows in replay.curve_tables(response):
+        if fault == "wrong-loaded-csv" and name == "sdd.csv":
+            first, *rest = rows
+            rows = [(*first[:5], 0.123, *first[6:]), *rest]  # change only load_over_open_re
+        writer.write_bytes(name, replay.csv_bytes(columns, rows))
+    z_by_segment = {sid: result.values.zdiff_ohm for sid, result in sections.items()}
+    deviation = {sid: abs(z - 100) / 100 for sid, z in z_by_segment.items()}
+    worst = max(deviation, key=deviation.get)
+    seg = next(s for s in snapshot.segments if s.id == worst)
+    point = WorstPoint(worst, seg.p.ids + seg.n.ids, z_by_segment[worst], deviation[worst])
+    writer.finish(Run("path-evidence-test-double", RunStatus.COMPLETE, "selected-path", "v03-test-double", (),
+                      selection=setup.selection, worst_point=point,
+                      comparison_key=comparison_key({"scope": "v03-test-double", "revision": snapshot.source.revision})))
+    return load_run(directory)  # Prove K03 accepts both the trusted and the misleading publication.
+
+
+@pytest.mark.parametrize("fault, message", (
+    ("stale-case", "independent waves do not match"),
+    ("stale-time", "time-domain evidence does not match"),
+    ("wrong-stack", "indexed section does not match"),
+    ("wrong-mesh", "indexed section does not match"),
+    ("wrong-section-key", "indexed section does not match"),
+    ("wrong-loaded-csv", "sdd.csv: CSV differs"),
+))
+def test_checked_path_rejects_resealed_foreign_evidence(tmp_path, path_evidence_test_doubles, fault, message):
+    staged, setup, bundles = path_evidence_test_doubles
+    bundle = bundles["preferred" if fault == "stale-time" else "base"]
+    snapshot, middle, _, response = bundle
+    ok = publish_path_test_double(tmp_path / "valid", staged, setup, bundle)
+    assert replay.path_evidence(ok, staged, snapshot.source.revision, middle)["frequency_points"] == 1191
+    if fault == "stale-case":
+        response = bundles["preferred"][-1]
+    if fault == "stale-time":
+        wrong = bundles["alternate"][-1]
+        response = replace(response, timebase=wrong.timebase, tdr=wrong.tdr, eye=wrong.eye)  # frequency unchanged
+    mixed = publish_path_test_double(tmp_path / "misleading", staged, setup, bundle, response=response, fault=fault)
+    with pytest.raises(replay.ReplayError, match=message):
+        replay.path_evidence(mixed, staged, snapshot.source.revision, middle)
+
+
+def test_report_links_cannot_target_other_svg_segment():
+    snapshot = path_test_double()
+    html = f'<section id="layout">{_BoardLinks(snapshot).render()}</section>'
+    replay.check_report_graphics(html, snapshot)
+    for leg in ("p", "n"):
+        source, target = f'id="trace-1-{leg}"', f'id="trace-0-{leg}"'
+        html = html.replace(source, 'id="temporary"').replace(target, source).replace('id="temporary"', target)
+    with pytest.raises(replay.ReplayError, match="wrong or duplicate SVG target"):
+        replay.check_report_graphics(html, snapshot)
+
+
+@pytest.mark.parametrize("graphic", (
+    '<svg><g id="segment-0"><g id="trace-0-p"><line x1="0" y1="1" x2="2" y2="1"/></g></g></svg>',
+    '<figure><svg><polyline points="0,0 1,1"/></svg></figure>',
+))
+def test_blocked_report_allows_no_reused_board_or_curve(graphic):
+    html = '<body><section id="layout">缺少快照</section><section id="curves">无曲线</section></body>'
+    replay.check_report_graphics(html)
+    with pytest.raises(replay.ReplayError, match="blocked report contains a board graphic or result curve"):
+        replay.check_report_graphics(html.replace("</body>", graphic + "</body>"))
 
 
 def test_published_failure_cannot_pass_with_stale_success_artifact(tmp_path):

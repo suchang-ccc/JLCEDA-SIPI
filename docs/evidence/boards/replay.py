@@ -1,30 +1,39 @@
 """V03 public offline development replay, not an engineering acceptance run."""
 
 import argparse
+from collections import defaultdict
 import csv
 from dataclasses import replace
 from hashlib import sha256
+from html.parser import HTMLParser
+from io import StringIO
 import itertools
 import json
 import math
 from os.path import abspath
 from pathlib import Path
+from runpy import run_path
 import subprocess
 import sys
 
+from jlceda_sipi.channel.eye import evaluate_eye
 from jlceda_sipi.contracts import (
-    Decision, Limits, RawBoard, Response, SectionResult, Setup, Snapshot, loads, to_document,
+    Decision, Limits, MeshPolicy, RawBoard, Response, Section, SectionResult, Setup, Snapshot, Stack, loads, to_document,
 )
 from jlceda_sipi.storage import load_run
 
 
 ROOT = Path(__file__).resolve().parents[3]
 TEMPLATES = ROOT / "examples" / "contracts"
+lossless_sdd = run_path(str(Path(__file__).with_name("waves.py")))["lossless_sdd"]
 A_SHA256 = "b27aba4d79a3ee83056a1f2cf493f435e27368b7bfa8eaf8b5ee1bc317178aba"
 INDEX_SHA256 = "6880c78230eecc1e3ed11109d31d950c8e591961f4c1fe3dfe37321257386cbf"
 A_OVERRIDES = {"reference_net": "GND", "return_margin_m": 0, "return_band_m": [0.004, 0.004, 0.066, 0.006]}
 A_IDS = ("aaddcabf4ddb2e20", "b47df379c1f5d6b7", "8ae04fdd0c579834")
 B_IDS = ("B-P-S2", "B-N-S2")
+B_TRACE_IDS = tuple(f"B-{leg}-S{i}" for i in (1, 2, 3) for leg in ("P", "N"))
+B_STACK = Stack("microstrip", "L1", "L2:GND", 0.0001016, 0.00003556, 3.4,
+                "B02 frozen synthetic design", coat_m=0.00002032)
 FIXED = (127000, 127000)
 PROCESS_WIDTH_NM = (127000, 152400)
 PROCESS_GAP_NM = (127000, 177800)
@@ -145,6 +154,11 @@ def check_diagnostics(case, items):
     require(len(matches) == len(scopes) == sum(d.code == code for d in blocking)
             and all(any(d.message.startswith(s) for d in matches) for s in scopes)
             and {d.code for d in blocking} <= allowed, f"{case}: wrong blocking diagnostics, fields or primitive IDs")
+    if case == "C-plane-slot":
+        slot = "B-SYNTHETIC-L2-FILL"
+        by_scope = {scope: next(d.primitive_ids for d in matches if d.message.startswith(scope)) for scope in scopes}
+        require(by_scope == {scopes[0]: (*B_TRACE_IDS, slot), scopes[1]: (*B_IDS, slot)},
+                f"{case}: wrong blocking diagnostics, fields or primitive IDs")
 
 
 def check_decision(case, decision):
@@ -183,10 +197,14 @@ def _within_two_ulps(actual, expected):
 
 def check_snapshot(snapshot, selection, revision, middle):
     require(snapshot.source.kind == "synthetic" and snapshot.source.board_id == "synthetic:B02-board-B"
-            and snapshot.source.revision == revision and snapshot.pair == selection.pair and not snapshot.issues
-            and (snapshot.stack.signal, snapshot.stack.lower_plane) == ("L1", "L2:GND")
+            and snapshot.source.revision == revision and snapshot.source.original_unit == "mm"
+            and snapshot.source.editor_version is None and snapshot.source.input_sha256 is None
+            and snapshot.pair == selection.pair and not snapshot.issues
             and tuple(s.id for s in snapshot.segments) == ("s1", "s2", "s3"),
             f"{revision}: board identity, path or directed ports changed")
+    stack = snapshot.stack
+    require(replace(stack, provenance=B_STACK.provenance) == B_STACK and B_STACK.provenance in stack.provenance,
+            f"{revision}: snapshot stack or coating source differs from the frozen design")
     x_m = (0.005, 0.025, 0.035, 0.065)
     for i, s in enumerate(snapshot.segments):
         expected_m = tuple(nm / 1e9 for nm in (middle if i == 1 else FIXED))
@@ -229,33 +247,110 @@ def check_eye_phase(phase, step_s, ui_s, minimum_intervals):
     return intervals
 
 
-def _curves(run, setup):
+def curve_tables(response):
+    """Project every documented K04 CSV column from the validated v1 record."""
+    f, tdr, eye = response.frequency, response.tdr, response.eye
+    yield "sdd.csv", ("frequency_hz", "sdd11_re", "sdd11_im", "sdd21_re", "sdd21_im",
+                      "load_over_open_re", "load_over_open_im", "gamma_in_re", "gamma_in_im",
+                      "insertion_loss_db", "return_loss_db", "infinite_return_loss"), (
+        (hz, s11.real, s11.imag, s21.real, s21.imag, v.real, v.imag, g.real, g.imag, il, rl, infinite)
+        for hz, s11, s21, v, g, il, rl, infinite in zip(
+            f.frequency_hz, f.sdd11, f.sdd21, f.load_over_open, f.gamma_in,
+            f.insertion_loss_db, f.return_loss_db, f.infinite_return_loss, strict=True,
+        )
+    )
+    yield "tdr.csv", ("time_s", "rho", "impedance_ohm"), zip(tdr.time_s, tdr.rho, tdr.impedance_ohm, strict=True)
+    yield "eye.csv", ("ui_index", "phase_s", "differential_v"), (
+        (i, phase, v) for i, trace in enumerate(eye.traces_v) for phase, v in zip(eye.phase_s, trace, strict=True)
+    )
+
+
+def csv_bytes(columns, rows):
+    stream = StringIO(newline="")
+    writer = csv.writer(stream, lineterminator="\n")
+    writer.writerow(columns)
+    writer.writerows(rows)
+    return stream.getvalue().encode()
+
+
+def check_frequency(frequency, lines, setup):
+    hz = frequency.frequency_hz
+    require(hz == tuple(range(100000000, 12000000001, 10000000)) and
+            setup.source_ohm == setup.load_ohm == setup.reference_ohm, "expected the frozen matched-port sweep")
+    s11, s21 = lossless_sdd(hz, lines, setup.reference_ohm)
+    # Equal source, load and reference: input reflection is S11, loaded voltage is S21/2.
+    for label, actual, expected in (
+        ("SDD11", frequency.sdd11, s11), ("SDD21", frequency.sdd21, s21),
+        ("loaded transfer", frequency.load_over_open, s21 / 2), ("input reflection", frequency.gamma_in, s11),
+    ):
+        require(all(abs(a - b) <= 1e-12 for a, b in zip(actual, expected, strict=True)),
+                f"{label}: independent waves do not match the indexed path")
+    for a, b, il, rl, zero in zip(frequency.sdd11, frequency.sdd21, frequency.insertion_loss_db,
+                                  frequency.return_loss_db, frequency.infinite_return_loss, strict=True):
+        require(b != 0 and il is not None and abs(il - max(0, -20 * math.log10(abs(b)))) <= 1e-10
+                and zero == (a == 0)
+                and (rl is None if zero else rl is not None and abs(rl - max(0, -20 * math.log10(abs(a)))) <= 1e-10),
+                "loss and zero-reflection indicators do not match the raw complex samples")
+
+
+def _curves(run, snapshot, sections, setup):
     response = loads(Response, run.read_bytes("response.json"))
-    require(response.tdr is not None and response.eye is not None and response.timebase is not None
-            and not response.diagnostics.blocking, "expected all three raw curves")
-    sdd = list(csv.DictReader(run.read_bytes("sdd.csv").decode().splitlines()))
-    hz = tuple(float(r["frequency_hz"]) for r in sdd)
-    s11 = tuple(complex(float(r["sdd11_re"]), float(r["sdd11_im"])) for r in sdd)
-    s21 = tuple(complex(float(r["sdd21_re"]), float(r["sdd21_im"])) for r in sdd)
-    require(hz == tuple(range(100000000, 12000000001, 10000000)) == response.frequency.frequency_hz
-            and s11 == response.frequency.sdd11 and s21 == response.frequency.sdd21,
-            "SDD CSV does not bind the frozen sweep and complex response")
-    tdr = list(csv.DictReader(run.read_bytes("tdr.csv").decode().splitlines()))
-    require(bool(tdr) and tuple((float(r["time_s"]), float(r["rho"]),
-                                 None if r["impedance_ohm"] == "" else float(r["impedance_ohm"])) for r in tdr)
-            == tuple(zip(response.tdr.time_s, response.tdr.rho, response.tdr.impedance_ohm, strict=True)),
-            "TDR CSV is missing or stale")
-    eye = list(csv.DictReader(run.read_bytes("eye.csv").decode().splitlines()))
-    traces = response.eye.traces_v
-    phase = response.eye.phase_s
+    require(response.model == setup.model and response.tdr is not None and response.eye is not None
+            and response.timebase is not None and not response.diagnostics.blocking, "expected all three raw curves")
+    lines = []
+    for s in snapshot.segments:
+        length = (math.dist(s.p.start_m, s.p.end_m) + math.dist(s.n.start_m, s.n.end_m)) / 2
+        values = sections[s.id].values
+        lines.append((values.zdiff_ohm, length * values.delay_s_per_m))
+    check_frequency(response.frequency, lines, setup)
+    # Reuse C02/C03 for orchestration verification, not as an independent time-domain reference.
+    calculated = evaluate_eye(snapshot, sections, setup, include_tdr=True)
+    require((response.timebase, response.tdr, response.eye, response.diagnostics) ==
+            (calculated.timebase, calculated.tdr, calculated.eye, calculated.diagnostics),
+            "time-domain evidence does not match recomputation from this path")
+    flight_s = math.fsum(delay for _, delay in lines)
+    require(_within_two_ulps(response.eye.phase_reference_s, flight_s), "eye phase reference is not the one-way flight time")
+    require(all(-1 < rho < 1 and z is not None and
+                _within_two_ulps(z, setup.reference_ohm * ((1 + rho) / (1 - rho)))
+                for rho, z in zip(response.tdr.rho, response.tdr.impedance_ohm, strict=True)),
+            "TDR impedance is inconsistent with the recorded reflection")
+    phase, traces = response.eye.phase_s, response.eye.traces_v
     intervals = check_eye_phase(phase, response.timebase.step_s, 1 / setup.stimulus.bit_rate_bps,
                                 setup.sampling.samples_per_ui)
-    expected = ((i, t, v) for i, trace in enumerate(traces) for t, v in zip(phase, trace, strict=True))
-    require(len(traces) >= setup.sampling.retained_ui and len(eye) == len(traces) * len(phase)
-            and all((int(r["ui_index"]), float(r["phase_s"]), float(r["differential_v"])) == row
-                    for r, row in zip(eye, expected, strict=True)), "eye CSV is missing or stale")
-    return {"frequency_points": len(sdd), "max_sdd11_abs": max(map(abs, s11)), "tdr_points": len(tdr),
-            "eye_rows": len(eye), "eye_samples_per_ui": intervals, "eye_phase_points": len(phase)}
+    require(len(traces) >= setup.sampling.retained_ui, "not enough recorded eye traces")
+    for name, columns, rows in curve_tables(response):
+        require(run.read_bytes(name) == csv_bytes(columns, rows), f"{name}: CSV differs from the checked Response")
+    return {"frequency_points": len(response.frequency.frequency_hz),
+            "max_sdd11_abs": max(map(abs, response.frequency.sdd11)), "one_way_delay_s": flight_s,
+            "tdr_points": len(response.tdr.time_s), "eye_rows": len(traces) * len(phase),
+            "eye_samples_per_ui": intervals, "eye_phase_points": len(phase)}
+
+
+def section_expectation(stack, segment):
+    section = Section(stack.kind, segment.width_m, segment.gap_m, stack.trace_m, stack.lower_m,
+                      stack.er, stack.upper_m, stack.coat_m)
+    # N04 v1 section key: sorted compact UTF-8 JSON with real fields as floats (not a file hash).
+    canonical = {k: float(v) if type(v) in (int, float) else v for k, v in to_document(section).items()}
+    key = digest(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode())
+    return section, key
+
+
+def checked_sections(run, snapshot, mesh):
+    expected = {s.id: section_expectation(snapshot.stack, s) for s in snapshot.segments}
+    rows = [{"segment_id": sid, "section_path": f"sections/{key}.json"} for sid, (_, key) in expected.items()]
+    paths = {r["section_path"] for r in rows}
+    require(json.loads(run.read_bytes("section-index.json")) == {"version": "1.0", "segments": rows}
+            and {p for p in files(run) if p.startswith("sections/")} == paths,
+            "section index or artifact paths do not bind the directed segments and computed keys")
+    records = {path: loads(SectionResult, run.read_bytes(path)) for path in paths}
+    indexed = {}
+    for sid, (section, key) in expected.items():
+        record = records[f"sections/{key}.json"]
+        require(record.section == section and record.mesh == mesh and record.section_key == key
+                and record.solver_version == "fv2d-n04-v1" and record.status == "CONVERGED" and record.values is not None,
+                f"{sid}: indexed section does not match the segment, frozen stack, mesh or key")
+        indexed[sid] = record
+    return indexed
 
 
 def path_evidence(run, staged, revision, middle):
@@ -266,17 +361,13 @@ def path_evidence(run, staged, revision, middle):
             and json.loads(run.read_bytes("mesh.json")) == json.loads(mesh_bytes), "Setup or Mesh changed")
     snapshot = loads(Snapshot, run.read_bytes("snapshot.json"))
     check_snapshot(snapshot, setup.selection, revision, middle)
-    rows = json.loads(run.read_bytes("section-index.json"))["segments"]
-    require([r["segment_id"] for r in rows] == ["s1", "s2", "s3"], "section index not in directed path order")
+    records = checked_sections(run, snapshot, loads(MeshPolicy, mesh_bytes))
     sections = []
-    for s, row in zip(snapshot.segments, rows, strict=True):
-        section = loads(SectionResult, run.read_bytes(row["section_path"]))
-        require(section.status == "CONVERGED" and section.values is not None
-                and (section.section.width_m, section.section.gap_m) == (s.width_m, s.gap_m),
-                "indexed section does not match the segment")
+    for s in snapshot.segments:
+        section = records[s.id]
         sections.append({
             "segment_id": s.id, "primitive_ids": s.p.ids + s.n.ids, "dimensions_nm": middle if s.id == "s2" else FIXED,
-            "section_path": row["section_path"], "zdiff_ohm": section.values.zdiff_ohm,
+            "section_path": f"sections/{section.section_key}.json", "zdiff_ohm": section.values.zdiff_ohm,
             "deviation_rel": abs(section.values.zdiff_ohm - setup.reference_ohm) / setup.reference_ohm,
         })
     worst = max(sections, key=lambda row: row["deviation_rel"])
@@ -286,7 +377,114 @@ def path_evidence(run, staged, revision, middle):
             (worst["segment_id"], worst["primitive_ids"], worst["zdiff_ohm"], worst["deviation_rel"]),
             "run's worst point does not match the indexed section results")
     return {"segments": sections, "worst_deviation_rel": point.deviation_rel,
-            "worst_segment": point.segment_id, **_curves(run, setup)}
+            "worst_segment": point.segment_id, **_curves(run, snapshot, records, setup)}
+
+
+class _Element:
+    def __init__(self, tag, attrs, parent):
+        self.tag, self.attrs, self.parent = tag, dict(attrs), parent
+        self.children, self.text = [], ""
+        if parent is not None:
+            parent.children.append(self)
+
+
+class _ReportMarkup(HTMLParser):
+    void = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+    def __init__(self, html):
+        super().__init__()
+        self.stack, self.tags, self.ids = [], defaultdict(list), defaultdict(list)
+        self.feed(html)
+        self.close()
+        require(not self.stack, "unclosed report markup")
+
+    def handle_starttag(self, tag, attrs):
+        node = _Element(tag, attrs, self.stack[-1] if self.stack else None)
+        require(len(node.attrs) == len(attrs), "duplicate report markup attribute")
+        self.tags[tag].append(node)
+        if "id" in node.attrs:
+            self.ids[node.attrs["id"]].append(node)
+        if tag not in self.void:
+            self.stack.append(node)
+
+    def handle_endtag(self, tag):
+        require(self.stack and self.stack[-1].tag == tag, f"unbalanced report markup: {tag}")
+        self.stack.pop()
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in self.void:
+            self.handle_endtag(tag)
+
+    def handle_data(self, data):
+        if self.stack and self.stack[-1].tag in {"a", "title", "td"}:
+            self.stack[-1].text += data
+
+
+def check_report_graphics(html, snapshot=None, *, prediction=False):
+    page = _ReportMarkup(html)
+    target_prefixes = ("trace-", "segment-")
+    links = defaultdict(list)
+    for link in page.tags["a"]:
+        href = link.attrs.get("href", "")
+        if href.startswith(("#trace-", "#segment-")):
+            links[href[1:]].append(link)
+    if snapshot is None:
+        require(not any(page.tags[tag] for tag in ("svg", "img", "canvas", "object", "iframe", "figure"))
+                and not links and not any(i.startswith(target_prefixes) for i in page.ids)
+                and "snapshot.json#" not in html and "response.json#" not in html,
+                "blocked report contains a board graphic or result curve")
+        return
+
+    boards = [node for node in page.tags["svg"] if node.attrs.get("class") == "board"]
+    require(len(boards) == 1 and boards[0].parent is not None and boards[0].parent.attrs.get("id") == "layout",
+            "report board graphic is missing or outside the layout panel")
+    board = boards[0]
+
+    def group(identifier, classes, parent):
+        nodes = page.ids[identifier]
+        require(len(nodes) == 1 and nodes[0].tag == "g" and nodes[0].parent is parent
+                and set(nodes[0].attrs.get("class", "").split()) == set(classes.split()),
+                f"{identifier}: wrong or duplicate SVG target or parent group")
+        return nodes[0]
+
+    targets, coords = set(), []
+    for i, segment in enumerate(snapshot.segments):
+        segment_id = f"segment-{i}"
+        targets.add(segment_id)
+        segment_group = group(segment_id, "segment", board)
+        require(all(a.text == f"{segment.id} · 定位区段" for a in links.get(segment_id, ())),
+                f"{segment.id}: wrong segment anchor")
+        for leg, trace in (("p", segment.p), ("n", segment.n)):
+            leg_upper = leg.upper()
+            identifier = f"trace-{i}-{leg}"
+            targets.add(identifier)
+            trace_group = group(identifier, f"trace {leg}", segment_group)
+            title = f"{segment.id} · {leg_upper} · {', '.join(trace.ids)}"
+            lines = [e for e in trace_group.children if e.tag == "line"]
+            require([e.text for e in trace_group.children if e.tag == "title"] == [title] and len(lines) == 1,
+                    f"{identifier}: wrong SVG title or missing trace line")
+            coords.extend(((trace.start_m, tuple(float(lines[0].attrs[k]) for k in ("x1", "y1"))),
+                           (trace.end_m, tuple(float(lines[0].attrs[k]) for k in ("x2", "y2")))))
+            label = f"{segment.id} · {leg_upper}"
+            primitive_links = {f"{primitive} · {leg_upper} / 区段 {i + 1}" for primitive in trace.ids}
+            actual_links = links.get(identifier, ())
+            require(all(a.text in primitive_links | {label} for a in actual_links)
+                    and any(a.text == label and a.parent is not None and a.parent.tag == "td"
+                            and a.parent.parent is not None and a.parent.parent.tag == "tr"
+                            and any(td.tag == "td" and td.text == "、".join(trace.ids)
+                                    for td in a.parent.parent.children) for a in actual_links)
+                    and (not prediction or segment.id != "s2" or primitive_links <= {a.text for a in actual_links}),
+                    f"{identifier}: links do not map to the expected segment and primitives")
+    require({i for i in page.ids if i.startswith(target_prefixes)} == targets and set(links) <= targets,
+            "report contains unrelated SVG or anchor targets")
+    (x0, y0), (sx0, sy0) = coords[0]
+    (x1, _), (sx1, _) = max(coords, key=lambda pair: pair[0][0])
+    scale = (sx1 - sx0) / (x1 - x0)
+    require(scale > 0 and all(abs(sx - (sx0 + scale * (x - x0))) <= 0.0003
+                              and abs(sy - (sy0 - scale * (y - y0))) <= 0.0003
+                              for (x, y), (sx, sy) in coords),
+            "SVG line coordinates do not match the directed snapshot")
 
 
 def check_report(run, report):
@@ -300,12 +498,11 @@ def check_report(run, report):
     if complete:
         load_run(run.directory, expected=report.run.parents[0])
         heading = {"KEEP": "满足目标 · 保留设计", "CHANGE": "建议修改", "INFEASIBLE": "无可行解"}
-        require(heading[run.run.decision.status] in html and "证据不足 · 不给整链合格或改版结论" not in html,
+        require(meta["source_evidence_directory"] is None and heading[run.run.decision.status] in html
+                and "证据不足 · 不给整链合格或改版结论" not in html,
                 "success report showed a wrong decision")
-        if run.run.decision.status == "CHANGE":
-            for leg, primitive in zip(("p", "n"), B_IDS, strict=True):
-                require(f'href="#trace-1-{leg}">{primitive}' in html and f'id="trace-1-{leg}"' in html,
-                        "prediction report did not link the s2 primitive to its SVG trace")
+        check_report_graphics(html, loads(Snapshot, run.read_bytes("snapshot.json")),
+                              prediction=run.run.decision.status == "CHANGE")
     else:
         check_blocked_run(report)
         embedded = load_run(report.directory / "evidence", allow_incomplete=True)
@@ -313,8 +510,8 @@ def check_report(run, report):
         require(meta["source_evidence_directory"] == "evidence" and embedded.manifest_sha256 == run.manifest_sha256
                 and report.run.diagnostics == run.run.diagnostics and
                 files(report) == embedded_files | {"report.json", "report.html", "diagnostics.json"} and
-                "证据不足 · 不给整链合格或改版结论" in html and 'id="trace-1-p"' not in html,
-                "blocked report did not preserve the original failure or showed an old successful trace")
+                "证据不足 · 不给整链合格或改版结论" in html, "blocked report did not preserve the original failure")
+        check_report_graphics(html)
         require(all(d.code in html and d.path in html and all(p in html for p in d.primitive_ids)
                     for d in run.run.diagnostics.items if d.blocking), "diagnostics missing from blocked report")
 
