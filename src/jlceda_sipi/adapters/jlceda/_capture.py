@@ -25,6 +25,7 @@ class Session:
 
 
 def _run(session, *args):
+    failure = None
     try:
         result = subprocess.run(
             ["lceda-pro", *args], capture_output=True, timeout=session.timeout_ms / 1000 + 2,
@@ -32,11 +33,13 @@ def _run(session, *args):
         )
         envelope = decode(result.stdout.decode("utf-8-sig"))
     except subprocess.TimeoutExpired:
-        reject("TIMEOUT", "JLCEDA did not respond within the capture budget")
+        failure = ("TIMEOUT", "JLCEDA did not respond within the capture budget")
     except OSError:
-        reject("CLI_UNAVAILABLE", "Cannot start lceda-pro")
+        failure = ("CLI_UNAVAILABLE", "Cannot start lceda-pro")
     except (ValueError, RecursionError):
-        reject("INVALID_RESPONSE", "Expected a JSON response from lceda-pro")
+        failure = ("INVALID_RESPONSE", "Expected a JSON response from lceda-pro")
+    if failure is not None:
+        reject(*failure)
     if not isinstance(envelope, dict):
         reject("INVALID_RESPONSE", "Expected a CLI envelope")
     if result.returncode or envelope.get("ok") is not True:
@@ -145,8 +148,9 @@ def _capture_once(session: Session, selection: Selection, *, portable_errors=Fal
         return from_document(RawBoard, raw)
     except ContractError:
         raise
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError, ArithmeticError, OSError):
-        reject("INVALID_RESPONSE", "Incomplete or malformed JLCEDA result")
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, ArithmeticError, OSError, RecursionError):
+        pass
+    reject("INVALID_RESPONSE", "Incomplete or malformed JLCEDA result")
 
 
 def capture(session: Session, selection: Selection) -> RawBoard:
