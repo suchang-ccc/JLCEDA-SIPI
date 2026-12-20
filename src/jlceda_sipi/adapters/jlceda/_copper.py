@@ -22,10 +22,10 @@ def _checked(operation, path, *args, **kwargs):
 
 def _source_documents(pcb_bytes, states):
     try:
-        return documents(BytesIO(pcb_bytes), "PCB source", state_records=states, strict_numbers=True)
+        return documents(BytesIO(pcb_bytes), "PCB source", state_records=states)
     except ContractError as exc:
-        # With this fixed label, documents reports only fixed text and a line
-        # number. Its exception context may hold the undecoded bytes or JSON.
+        # Keep this boundary limited to the fixed text and line number from
+        # documents, without attaching the original exception.
         issue = exc.diagnostics.items[0]
         code, message = issue.code, issue.message
     reject(code, message)
