@@ -13,6 +13,7 @@ from jlceda_sipi.contracts import (
     Candidate, CandidateStatus, Decision, DecisionStatus, Diagnostic, Diagnostics, MeshLevel, MeshPolicy,
     Run, RunStatus, SectionResult, SectionStatus, SectionValues, Selection, Setup, Snapshot, Stage, WorstPoint, loads,
 )
+from jlceda_sipi.report import render
 from jlceda_sipi.report._render import _BoardLinks
 from jlceda_sipi.storage import RunWriter, comparison_key, load_run
 
@@ -318,6 +319,39 @@ def test_blocked_report_allows_no_reused_board_or_curve(graphic):
     replay.check_report_graphics(html)
     with pytest.raises(replay.ReplayError, match="blocked report contains a board graphic or result curve"):
         replay.check_report_graphics(html.replace("</body>", graphic + "</body>"))
+
+
+def test_resealed_failure_report_requires_each_blocking_row(tmp_path):
+    raw = Run("slot-diagnostic-test", RunStatus.PARTIAL, "selected-path", "v03-test-double", (),
+              diagnostics=Diagnostics(open_slot_test_double()))
+    analysis = RunWriter(tmp_path / "source").finish(raw)
+    html = render(analysis)
+
+    def publish(name, body):
+        writer = RunWriter(tmp_path / name)
+        writer.write_json("report.json", {
+            "version": "1.0", "source_id": raw.id, "source_status": raw.status,
+            "source_manifest_sha256": analysis.manifest_sha256, "source_evidence_directory": "evidence",
+        })
+        for name_in_source in ("diagnostics.json", "run.json", "manifest.json"):
+            writer.write_bytes(f"evidence/{name_in_source}", (analysis.directory / name_in_source).read_bytes())
+        writer.write_bytes("report.html", body.encode("utf-8"))
+        writer.finish(replace(raw, id=f"report-{name}"))
+        return load_run(writer.directory, allow_incomplete=True)
+
+    replay.check_report(analysis, publish("valid", html))
+    pointer = "diagnostics.json#/items/1"
+    i = html.index(f"<code>{pointer}</code>")
+    local_row = html[html.rindex("<tr>", 0, i):html.index("</tr>", i) + len("</tr>")]
+    for name, changed in (
+        ("missing", ""), ("duplicate", local_row * 2),
+        ("wrong-field", local_row.replace("/pours/0/fills", "/pours/1/fills")),
+        ("wrong-code", local_row.replace("PLANE_GAP", "UNKNOWN_PLANE")),
+        ("wrong-ids", local_row.replace("B-P-S2（未绘制）", "B-P-S1（未绘制）")),
+    ):
+        report = publish(name, html.replace(local_row, changed, 1))
+        with pytest.raises(replay.ReplayError, match=r"diagnostics\.json#/items/1:"):
+            replay.check_report(analysis, report)
 
 
 def test_published_failure_cannot_pass_with_stale_success_artifact(tmp_path):

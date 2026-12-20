@@ -417,11 +417,36 @@ class _ReportMarkup(HTMLParser):
             self.handle_endtag(tag)
 
     def handle_data(self, data):
-        if self.stack and self.stack[-1].tag in {"a", "title", "td"}:
+        if self.stack and self.stack[-1].tag in {"a", "code", "title", "td"}:
             self.stack[-1].text += data
 
 
-def check_report_graphics(html, snapshot=None, *, prediction=False):
+def _check_blocking_rows(page, diagnostics):
+    for i, d in enumerate(diagnostics):
+        if not d.blocking:
+            continue
+        pointer = f"diagnostics.json#/items/{i}"
+        nodes = [n for n in page.tags["code"] if n.text == pointer]
+        require(len(nodes) == 1, f"{pointer}: expected exactly one diagnostic row")
+        source = nodes[0].parent
+        row = None if source is None else source.parent
+        panel = row
+        while panel is not None and panel.tag != "section":
+            panel = panel.parent
+        require(row is not None and row.tag == "tr" and panel is not None and page.ids["diagnostics"] == [panel]
+                and len(row.children) == 3 and all(cell.tag == "td" for cell in row.children)
+                and row.children[0] is source, f"{pointer}: not a diagnostic table row")
+        message = f"{d.stage} / {d.code}：{d.message}"
+        if d.hint:
+            message += f"下一步：{d.hint}"
+        if d.primitive_ids:
+            message += "图元：" + "；".join(f"{p}（未绘制）" for p in d.primitive_ids)
+        require([n.text for n in source.children if n.tag == "code"] == [pointer, d.path or "/"]
+                and row.children[1].text == message and row.children[2].text == "阻断",
+                f"{pointer}: wrong diagnostic code, field or primitives in this row")
+
+
+def check_report_graphics(html, snapshot=None, *, prediction=False, diagnostics=()):
     page = _ReportMarkup(html)
     target_prefixes = ("trace-", "segment-")
     links = defaultdict(list)
@@ -434,6 +459,7 @@ def check_report_graphics(html, snapshot=None, *, prediction=False):
                 and not links and not any(i.startswith(target_prefixes) for i in page.ids)
                 and "snapshot.json#" not in html and "response.json#" not in html,
                 "blocked report contains a board graphic or result curve")
+        _check_blocking_rows(page, diagnostics)
         return
 
     boards = [node for node in page.tags["svg"] if node.attrs.get("class") == "board"]
@@ -511,9 +537,7 @@ def check_report(run, report):
                 and report.run.diagnostics == run.run.diagnostics and
                 files(report) == embedded_files | {"report.json", "report.html", "diagnostics.json"} and
                 "证据不足 · 不给整链合格或改版结论" in html, "blocked report did not preserve the original failure")
-        check_report_graphics(html)
-        require(all(d.code in html and d.path in html and all(p in html for p in d.primitive_ids)
-                    for d in run.run.diagnostics.items if d.blocking), "diagnostics missing from blocked report")
+        check_report_graphics(html, diagnostics=run.run.diagnostics.items)
 
 
 def replay(fixtures, raw_a, out):
