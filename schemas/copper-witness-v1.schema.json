@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "copper-witness/1: unverified native POURED evidence",
+  "description": "Association and path grammar also require the Python business checks. This is not a copper coverage or effective fill record.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format", "kind", "board_id", "revision", "editor_version", "input_sha256",
+    "raw_sha256", "pcb_uuid", "pcb_sha256", "units", "scale", "axes", "polarity",
+    "freshness", "coverage", "pours"
+  ],
+  "properties": {
+    "format": {"const": "copper-witness/1"},
+    "kind": {"enum": ["synthetic", "jlceda-cli"]},
+    "board_id": {"$ref": "#/$defs/id"},
+    "revision": {"$ref": "#/$defs/id"},
+    "editor_version": {"$ref": "#/$defs/id"},
+    "input_sha256": {"$ref": "#/$defs/sha256"},
+    "raw_sha256": {"$ref": "#/$defs/sha256"},
+    "pcb_uuid": {"$ref": "#/$defs/id"},
+    "pcb_sha256": {"$ref": "#/$defs/sha256"},
+    "units": {"const": "native"},
+    "scale": {"$ref": "#/$defs/unverified"},
+    "axes": {"$ref": "#/$defs/unverified"},
+    "polarity": {"$ref": "#/$defs/unverified"},
+    "freshness": {"$ref": "#/$defs/unverified"},
+    "coverage": {"const": "UNKNOWN"},
+    "pours": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/pour"}}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "\\S"},
+    "sha256": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$"},
+    "unverified": {"const": "UNVERIFIED"},
+    "command": {"enum": ["L", "ARC"]},
+    "path": {
+      "type": "array",
+      "minItems": 5,
+      "prefixItems": [{"type": "number"}, {"type": "number"}, {"$ref": "#/$defs/command"}],
+      "items": {
+        "type": ["number", "string"],
+        "if": {"type": "string"},
+        "then": {"$ref": "#/$defs/command"}
+      }
+    },
+    "region": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "fill", "strokeWidth", "path"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "fill": {"type": "boolean"},
+        "strokeWidth": {"type": "number", "minimum": 0},
+        "path": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/path"}}
+      }
+    },
+    "pour": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id", "parent_id", "layer", "net", "regions"],
+      "properties": {
+        "kind": {"const": "POURED"},
+        "id": {"$ref": "#/$defs/id"},
+        "parent_id": {"$ref": "#/$defs/id"},
+        "layer": {"$ref": "#/$defs/id"},
+        "net": {"$ref": "#/$defs/id"},
+        "regions": {"type": "array", "items": {"$ref": "#/$defs/region"}}
+      }
+    }
+  }
+}
