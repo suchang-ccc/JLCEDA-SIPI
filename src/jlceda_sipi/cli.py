@@ -35,6 +35,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     capture.add_argument("--selection", type=Path, required=True, help="v1 four-pad Selection JSON")
     capture.add_argument("--overrides", type=Path, required=True,
                          help="D04 JSON options (requires reference_net and return_margin_m)")
+    capture.add_argument("--with-copper-witness", action="store_true",
+                         help="Save copper-witness.json as evidence only; does not certify coverage or produce a snapshot")
     _outputs(capture)
 
     analyze = commands.add_parser(

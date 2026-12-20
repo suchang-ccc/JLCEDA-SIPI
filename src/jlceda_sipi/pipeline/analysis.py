@@ -11,11 +11,13 @@ from typing import NoReturn
 from uuid import uuid4
 
 from .. import __version__, channel
-from ..adapters.jlceda import Board, Session, capture as read_editor, discover
+from ..adapters.jlceda import (
+    Board, Session, capture as read_editor, capture_with_copper as read_editor_with_copper, discover,
+)
 from ..contracts import (
     ContractError, Diagnostic, Diagnostics, MeshPolicy, RawBoard, Response, Run, RunRef, RunStatus,
     Section, SectionResult, SectionStatus, Selection, Setup, Snapshot, SnapshotSource, Stage,
-    WorstPoint, dumps, loads, to_document, validate_business,
+    WorstPoint, copper, dumps, loads, to_document, validate_business,
 )
 from ..field import solve
 from ..field.cache import SectionCache
@@ -31,6 +33,7 @@ _DEFAULT_MESH = MeshPolicy(
     residual_tolerance=1e-9, refinement_rtol=0.01, far_boundary_rtol=0.005,
 )
 _ADAPTER_VERSION = "d01-read-v1"
+# Exact allowlist for successful capture parents; a native witness never qualifies.
 _CAPTURE_FILES = frozenset({
     "capture.json", "raw.json", "snapshot.json", "diagnostics.json",
     "inputs/raw.json", "inputs/selection.json", "inputs/overrides.json",
@@ -200,12 +203,27 @@ def _normalized(result: Snapshot | Diagnostics, *, rejected_code: int = 2) -> Sn
     return result
 
 
-def _capture_call(operation, *args):
+def _capture_call(operation, *args, portable_discovery=False):
     try:
         return operation(*args)
     except ContractError as exc:
         code = 3 if any(item.code in _CAPTURE_IO_CODES for item in exc.diagnostics.items) else 2
+        if portable_discovery:
+            # D01 discovery uses fixed reason codes, but its local text can name files.
+            _fail(code, Stage.CAPTURE, exc.diagnostics.items[0].code, "",
+                  "Cannot verify the selected PCB project; check the saved project locally")
         raise _Failure(code, exc.diagnostics) from exc
+
+
+def _witness_bytes(raw: RawBoard, witness: copper.CopperWitness, board: Board) -> bytes:
+    try:
+        copper.validate_binding(witness, raw, pcb_uuid=board.document.uuid, pcb_sha256=board.file_sha256)
+        return copper.dumps(witness).encode("utf-8")
+    except ContractError as exc:
+        reason = exc.diagnostics.items[0].code
+    # K02 may include primitive IDs or input-controlled keys in its diagnostics.
+    _fail(2, Stage.CAPTURE, reason, "/copper-witness",
+          "Native copper evidence is invalid or does not match this PCB capture")
 
 
 def _board_file(path: object) -> bool:
@@ -227,6 +245,7 @@ def _capture_key(marker: dict, snapshot_document: dict) -> str:
 def capture_run(
     *, session: str, project: Path, board_uuid: str, board_file: str, selection: Path,
     overrides: Path, out: Path, source_root: Iterable[Path] = (),
+    with_copper_witness: bool = False,
 ) -> OperationResult:
     """Read a specific open board; publish raw evidence even if D04 blocks it."""
     # Protect the explicit index's parent as well as a possible link's actual
@@ -247,16 +266,24 @@ def capture_run(
         options = _overrides(_input(state, "overrides.json", overrides))
         if not board_uuid.strip() or not _board_file(board_file):
             _fail(2, Stage.CAPTURE, "BOARD_REQUIRED", "", "Select both a PCB document UUID and its relative PCB path")
-        inventory = _capture_call(discover, project)
+        inventory = _capture_call(discover, project, portable_discovery=with_copper_witness)
         matches = [item for item in inventory
                    if item.document.uuid == board_uuid and item.relative_path == board_file]
         if len(matches) != 1:
             _fail(2, Stage.CAPTURE, "BOARD_MISMATCH", "", "The explicit PCB UUID and relative path do not identify one board")
         board, = matches
-        raw = _capture_call(read_editor, Session(session, board), selected)
-        after = _capture_call(discover, board.index)
+        if with_copper_witness:
+            captured = _capture_call(read_editor_with_copper, Session(session, board), selected)
+            if type(captured) is not tuple or len(captured) != 2 or type(captured[0]) is not RawBoard:
+                _fail(2, Stage.CAPTURE, "INVALID_COPPER_WITNESS", "/copper-witness",
+                      "Expected raw board and native copper evidence from the same capture")
+            raw, witness = captured
+        else:
+            raw = _capture_call(read_editor, Session(session, board), selected)
+        after = _capture_call(discover, board.index, portable_discovery=with_copper_witness)
         if inventory != after or raw.revision != board.document.state_sha256:
             _fail(2, Stage.CAPTURE, "SOURCE_CHANGED", "", "The project changed around capture; discard this read")
+        witness_bytes = _witness_bytes(raw, witness, board) if with_copper_witness else None
         to_document(raw)
         diagnostics = validate_business(raw)
         if (raw.selection != selected or raw.kind != "jlceda-cli" or diagnostics.blocking
@@ -272,10 +299,16 @@ def capture_run(
         state.writer.write_bytes("inputs/raw.json", data)
         state.writer.write_bytes("raw.json", data)
         state.writer.write_json("capture.json", marker)
+        if witness_bytes is not None:
+            state.writer.write_bytes("copper-witness.json", witness_bytes)
         state.partial = True
         state.adapter_version = _ADAPTER_VERSION
         state.diagnostics.extend(raw.diagnostics.items)
-        snapshot = _normalized(normalize(raw, options))
+        result = normalize(raw, options)
+        if with_copper_witness and not isinstance(result, Diagnostics):
+            _fail(2, Stage.NORMALIZE, "COPPER_COVERAGE_UNVERIFIED", "/pours",
+                  "Native copper evidence does not certify reference-plane coverage; no snapshot was saved")
+        snapshot = _normalized(result)
         snapshot_document = to_document(snapshot)
         state.writer.write_json("snapshot.json", snapshot_document)
         state.comparison = _capture_key(marker, snapshot_document)
