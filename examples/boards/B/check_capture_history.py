@@ -190,6 +190,38 @@ def _snapshot_problems(capture):
     return ()
 
 
+def _check_frozen_model(form, capture, design):
+    """A faithfully replayed K04 model may still describe a different B."""
+    get = form.field
+    stack = capture.snapshot.stack
+    signal = get("L1_layer_identity", "tt")[1]
+    reference = get("L2_layer_identity_and_copper_thickness", "ttq")[1]
+    net = get("L2_reference_net_and_ground_pad", "ttcc")[0]
+    for item, agrees in (
+        ("L1_layer_identity", stack.kind == "microstrip" and stack.signal == signal),
+        ("L2_reference_net_and_ground_pad", stack.lower_plane == f"{reference}:{net}"),
+        ("L1_copper_thickness", stack.trace_m == float(get("L1_copper_thickness", "q")[0] / _NM_PER_M)),
+        (forms.D1_THICKNESS, stack.lower_m == float(get(forms.D1_THICKNESS, "ttttq")[-1] / _NM_PER_M)),
+        ("D1_Dk_and_source", stack.er == float(get("D1_Dk_and_source", "td")[1])),
+        ("L1_coat_thickness_and_source",
+         stack.coat_m == float(get("L1_coat_thickness_and_source", "q")[0] / _NM_PER_M)),
+    ):
+        if not agrees:
+            form.issue("CAPTURE_EFFECTIVE_STACK_MISMATCH", item)
+
+    # K04 already checked copper for its declared rectangle; insist that the
+    # original options actually included the entire frozen B rectangle.
+    band = _json_object(capture.overrides).get("return_band_m")
+    field = "inputs/overrides.json:return_band_m"
+    if not isinstance(band, list) or len(band) != 4 or any(type(value) not in (int, float) for value in band):
+        form.issue("CAPTURE_RETURN_BAND_REQUIRED", field)
+    else:
+        x0, y0, x1, y1 = (Fraction(str(value)) * _NM_PER_M for value in band)
+        xmin, ymin, xmax, ymax = design["reference"]["check_rect_nm"]
+        if not (x0 <= xmin < xmax <= x1 and y0 <= ymin < ymax <= y1):
+            form.issue("CAPTURE_RETURN_BAND_TOO_SMALL", field)
+
+
 def _independence(form, previous, current):
     for field in ("board_id", "board_uuid", "board_file", "editor_version"):
         if previous.marker[field] != current.marker[field]:
@@ -281,6 +313,24 @@ def _lines(form, raw, shape, signal):
     return mapping, lengths_nm
 
 
+def _pad_rectangle_nm(pad, scale):
+    if len(pad.copper) != 1 or pad.copper[0].holes:
+        return None
+    ring = pad.copper[0].outline
+    if ring[0] == ring[-1]:
+        ring = ring[:-1]
+    if len(ring) != 4 or len(set(ring)) != 4:
+        return None
+    xs, ys = map(set, zip(*ring, strict=True))
+    if len(xs) != 2 or len(ys) != 2 or any(
+        (a[0] == b[0]) == (a[1] == b[1]) for a, b in zip(ring, ring[1:] + ring[:1], strict=True)
+    ):
+        return None
+    # Extents are meaningful only after establishing a single horizontal rectangle.
+    (x0, x1), (y0, y1) = [sorted(Fraction(str(value)) * scale for value in axis) for axis in (xs, ys)]
+    return ((x0 + x1) / 2, (y0 + y1) / 2), (x1 - x0, y1 - y0)
+
+
 def _route(form, raw, design):
     get = form.field
     report = form.issue
@@ -295,6 +345,7 @@ def _route(form, raw, design):
     mapping, lengths_nm = _lines(form, raw, shape, signal)
     ports_match = True
     scale = forms.UNIT_NM[raw.coordinates_unit]
+    pad_size = get("pad_size_xy", "cc")
     pads = {pad.endpoint: pad for pad in raw.pads}
     for side in ("P", "N"):
         leg = getattr(raw.selection.pair, side.lower())
@@ -315,6 +366,16 @@ def _route(form, raw, design):
                 measured = tuple(Fraction(str(v)) * scale for v in pad.center)
                 if not forms.near(measured, get(center, "cc")):
                     report("CAPTURE_PAD_CENTER_MISMATCH", center)
+                rectangle = _pad_rectangle_nm(pad, scale)
+                if rectangle is None:
+                    report("CAPTURE_PAD_RECTANGLE_UNVERIFIED", item)
+                else:
+                    copper_center, copper_size = rectangle
+                    if not forms.near(copper_center, measured):
+                        report("CAPTURE_PAD_CENTER_MISMATCH", center)
+                    if (not forms.near(copper_size, pad_size)
+                            or not forms.near(copper_size, design["pad_size_xy_nm"])):
+                        report("CAPTURE_PAD_SIZE_MISMATCH", item)
     if not ports_match:
         return
     try:
@@ -394,6 +455,8 @@ def main(argv=None):
                 raw_only = _REPLAY_REQUIRED in replay_problems
                 for reason in replay_problems:
                     form.issue(reason, "snapshot.json")
+                if raw_corresponds and not replay_problems:
+                    _check_frozen_model(form, capture, design)
             if raw_only:
                 notices.append(f"{form.label} - RAW_CORRESPONDENCE_ONLY: no analysis authorization.")
             if observed["fill"] is None:

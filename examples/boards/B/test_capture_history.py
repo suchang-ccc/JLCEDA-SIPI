@@ -54,6 +54,13 @@ UNKNOWN = Diagnostic(Stage.CAPTURE, "UNKNOWN_PLANE", "/pours", "private-raw-warn
 BLOCKED = Diagnostic(Stage.NORMALIZE, "UNKNOWN_PLANE", "/pours/0/fills", "private-copper-absence")
 
 
+def rectangular_copper_mil(center, width_mm=.500, height_mm=.150):
+    """Named synthetic horizontal B pad, expressed in captured mil coordinates."""
+    x, y = center
+    w, h = width_mm / .0254 / 2, height_mm / .0254 / 2
+    return Polygon(((x - w, y - h), (x + w, y - h), (x + w, y + h), (x - w, y + h)))
+
+
 def raw_capture_test_double(case, *, geometry=None, partial=False):
     # Invented geometry independent of the production pairing function.
     x = (196.8503937, 984.2519685, 1377.9527559, 2559.0551181)
@@ -62,7 +69,7 @@ def raw_capture_test_double(case, *, geometry=None, partial=False):
     lines = []
     for side, y, port in (("P", p_y, PAIR.p), ("N", n_y, PAIR.n)):
         for end, pos, name in (("from", x[0], port.from_pad), ("to", x[-1], port.to_pad)):
-            copper = Polygon(((pos - 8, y - 2), (pos + 8, y - 2), (pos + 8, y + 2), (pos - 8, y + 2)))
+            copper = rectangular_copper_mil((pos, y))
             pads.append(RawPad(identity(case, f"pad-{side}-{end}"), name, port.net, ("1",), (pos, y), (copper,)))
         for order, (start, stop) in enumerate(zip(x[:-1], x[1:], strict=True), 1):
             width = WIDTHS_MIL[geometry or case] if order == 2 else 5
@@ -361,6 +368,29 @@ class CaptureHistoryTests(_HistoryFixture):
         result = self.assert_blocked("P_from_pad_center CAPTURE_PAD_CENTER_MISMATCH")
         self.assertNotIn("CAPTURE_ROUTE_SHAPE_MISMATCH", result)
 
+    def test_pad_rectangular_copper_size_and_shape_are_not_inferred_from_contact_or_bounds(self):
+        raw = raw_capture_test_double("B1")
+        pad = next(pad for pad in raw.pads if pad.endpoint == PAIR.p.from_pad)
+        a, b, c, d = pad.copper[0].outline
+        x, y = pad.center
+        diamond = Polygon(((a[0], y), (x, b[1]), (c[0], y), (x, d[1])))
+        for copper, reason in (
+            ((rectangular_copper_mil(pad.center, .4064, .1016),), "CAPTURE_PAD_SIZE_MISMATCH"),
+            ((diamond,), "CAPTURE_PAD_RECTANGLE_UNVERIFIED"),
+            ((), "CAPTURE_PAD_RECTANGLE_UNVERIFIED"),
+        ):
+            with self.subTest(reason=reason):
+                self.capture("B1", raw=replace(raw, pads=tuple(
+                    replace(pad, copper=copper) if item is pad else item for item in raw.pads
+                )))
+                self.assert_blocked(f"P_from_pad_id {reason}")
+        # Winding and an explicit closing vertex do not change the rectangle.
+        reversed_closed = Polygon((a, d, c, b, a))
+        self.capture("B1", raw=replace(raw, pads=tuple(
+            replace(pad, copper=(reversed_closed,)) if item is pad else item for item in raw.pads
+        )))
+        self.assertEqual(self.run_check()[0], 0)
+
     def test_length_boundary_is_closed_for_raw_mil_and_mm(self):
         raw = raw_capture_test_double("B1")
         # 60.00000002516 mm minus 59.90000002516 mm is exactly 0.10 mm.
@@ -463,6 +493,12 @@ class K04ReplayTests(_HistoryFixture):
         self.assertIsInstance(produced, Snapshot, "K04 must normalize the known-copper test double")
         return produced
 
+    def publish_with_options(self, raw, options):
+        encoded = (json.dumps(options, indent=2) + "\n").encode()
+        normalized = self.replay(raw, encoded)
+        self.assertIsInstance(normalized, Snapshot, "K04 must replay these internally consistent controls")
+        self.capture("B1", raw=raw, snapshot=normalized, files={"inputs/overrides.json": encoded})
+
     def test_k04_positive_offline_review_and_no_writes_via_cli(self):
         before = self.local_bytes()
         result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(SCRIPT), *self.args()],
@@ -499,6 +535,65 @@ class K04ReplayTests(_HistoryFixture):
             with self.subTest(diagnostic=diagnostic):
                 self.capture("B1", raw=changed, snapshot=saved)
                 self.assert_blocked("CAPTURE_NORMALIZATION_BLOCKED", diagnostic)
+
+    def test_k04_sourced_effective_model_must_match_the_frozen_materials(self):
+        raw = raw_capture_test_double("B1")
+        for index, field, supplement, item in (
+            (1, "er", {"er": 4.0}, "D1_Dk_and_source"),
+            (1, "thickness", {"thickness_m": .000127}, "D1_thickness_and_end_surfaces"),
+            (0, "thickness", {"thickness_m": .0000508}, "L1_copper_thickness"),
+        ):
+            with self.subTest(item=item):
+                layer = raw.layers[index]
+                layers = tuple(replace(row, **{field: None}) if row is layer else row for row in raw.layers)
+                options = json.loads(OVERRIDES)
+                options["layer_overrides"] = {layer.id: {"source": TEST_DOUBLE, **supplement}}
+                self.publish_with_options(replace(raw, layers=layers), options)
+                self.assert_blocked(f"{item} CAPTURE_EFFECTIVE_STACK_MISMATCH")
+        options = json.loads(OVERRIDES)
+        options["layer_overrides"] = {
+            "1": {"source": TEST_DOUBLE, "thickness_m": .00003556},
+            "361": {"source": TEST_DOUBLE, "er": 3.4, "thickness_m": .0001016},
+        }
+        layers = (replace(raw.layers[0], thickness=None),
+                  replace(raw.layers[1], er=None, thickness=None), raw.layers[2])
+        self.publish_with_options(replace(raw, layers=layers), options)
+        self.assertEqual(self.run_check()[0], 0)
+
+    def test_k04_coating_and_reference_net_must_match_even_when_replay_succeeds(self):
+        raw = raw_capture_test_double("B1")
+        for height in (0, .00004064):
+            with self.subTest(coat=height):
+                options = json.loads(OVERRIDES)
+                options["coat"]["thickness_m"] = height
+                self.publish_with_options(raw, options)
+                self.assert_blocked("L1_coat_thickness_and_source CAPTURE_EFFECTIVE_STACK_MISMATCH")
+        options = json.loads(OVERRIDES)
+        options["reference_net"] = "private-other-reference"
+        raw = replace(raw, pours=tuple(replace(pour, net=options["reference_net"]) for pour in raw.pours))
+        self.publish_with_options(raw, options)
+        self.assert_blocked("L2_reference_net_and_ground_pad CAPTURE_EFFECTIVE_STACK_MISMATCH")
+
+    def test_k04_declared_return_band_must_cover_frozen_rectangle(self):
+        raw = raw_capture_test_double("B1")
+        options = json.loads(OVERRIDES)
+        del options["return_band_m"]
+        narrow = Polygon(((190, 169), (2570, 169), (2570, 225), (190, 225)))
+        self.publish_with_options(replace(raw, pours=(replace(raw.pours[0], fills=(narrow,)),)), options)
+        self.assert_blocked("return_band_m CAPTURE_RETURN_BAND_REQUIRED")
+        options["return_band_m"] = [.004000001, .004, .066, .006]
+        self.publish_with_options(raw, options)
+        self.assert_blocked("return_band_m CAPTURE_RETURN_BAND_TOO_SMALL")
+        options["return_band_m"] = [.003, .003, .067, .007]
+        self.publish_with_options(raw, options)
+        self.assertEqual(self.run_check()[0], 0)
+
+    def test_k04_pad_contact_does_not_prove_the_frozen_pad_size(self):
+        raw = raw_capture_test_double("B1")
+        pads = tuple(replace(pad, copper=(rectangular_copper_mil(pad.center, .4064, .1016),))
+                     for pad in raw.pads)
+        self.publish_with_options(replace(raw, pads=pads), json.loads(OVERRIDES))
+        self.assert_blocked("P_from_pad_id CAPTURE_PAD_SIZE_MISMATCH", "N_to_pad_id CAPTURE_PAD_SIZE_MISMATCH")
 
 
 if __name__ == "__main__":
