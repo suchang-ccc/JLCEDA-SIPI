@@ -3,12 +3,14 @@
 from dataclasses import replace
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
+from itertools import product
 from pathlib import Path
 
 import pytest
 
 from jlceda_sipi.contracts import (
-    Candidate, CandidateStatus, Decision, DecisionStatus, Diagnostic, Diagnostics, Run, RunStatus, Stage,
+    Candidate, CandidateStatus, Decision, DecisionStatus, Diagnostic, Diagnostics, Run, RunStatus,
+    Selection, Snapshot, Stage, loads,
 )
 from jlceda_sipi.storage import RunWriter, load_run
 
@@ -91,16 +93,15 @@ def test_c_requires_specific_field_or_primitive_diagnostics(case, items):
 
 def decision_test_double(has_room):
     """Only the verifier is under test; not product scores or the choice algorithm."""
-    rows = []
-    for width in (3, 4, 5):
-        for gap in (5, 6, 7):
-            feasible = has_room and (width, gap) == (5, 5)
-            reason = "WIDTH_OUT_OF_RANGE" if has_room or (width, gap) == (3, 5) else "TOTAL_WIDTH_EXCEEDED"
-            rows.append(Candidate(width * 25400, gap * 25400,
-                                  CandidateStatus.FEASIBLE if feasible else CandidateStatus.REJECTED,
-                                  () if feasible else (reason,)))
+    codes = {"W": "WIDTH_OUT_OF_RANGE", "C": "FIXED_CENTERLINES:s2", "T": "TOTAL_WIDTH_EXCEEDED"}
+    # Hand-tabulated reason keys in width/gap order, independent of the verifier formula.
+    b = ("WC", "WC", "W", "WC", "W", "WC", "", "TC", "TC")
+    c = ("WC", "WTC", "WT", "WTC", "WT", "WTC", "T", "TC", "TC")
+    rows = tuple(Candidate(w * 25400, g * 25400, CandidateStatus.REJECTED if keys else CandidateStatus.FEASIBLE,
+                           tuple(codes[k] for k in keys))
+                 for (w, g), keys in zip(product((3, 4, 5), (5, 6, 7)), b if has_room else c, strict=True))
     return Decision(DecisionStatus.CHANGE if has_room else DecisionStatus.INFEASIBLE,
-                    tuple(rows), True, 6 if has_room else None)
+                    rows, True, 6 if has_room else None)
 
 
 def test_b0_accepts_only_frozen_preferred_size_and_unique_grid():
@@ -125,6 +126,56 @@ def test_infeasible_does_not_mask_uncomputed_candidate():
     row = replace(decision.candidates[0], status=CandidateStatus.UNKNOWN)
     with pytest.raises(replay.ReplayError, match="unexpected feasibility"):
         replay.check_decision("C-no-room", replace(decision, candidates=(row, *decision.candidates[1:])))
+
+
+def test_infeasible_rejects_total_width_reasons_swapped_with_same_count():
+    decision = decision_test_double(has_room=False)
+    first, second, *others = decision.candidates
+    mutated = (replace(first, reasons=second.reasons), replace(second, reasons=first.reasons), *others)
+    assert sum("TOTAL_WIDTH_EXCEEDED" in c.reasons for c in mutated) == 8
+    with pytest.raises(replay.ReplayError, match="76200/127000 nm: wrong rejection reasons"):
+        replay.check_decision("C-no-room", replace(decision, candidates=mutated))
+
+
+@pytest.mark.parametrize("case, has_room", (("B0", True), ("Bwrong", True), ("C-no-room", False)))
+def test_candidate_cannot_omit_center_distance_even_if_other_reasons_are_unchanged(case, has_room):
+    decision = decision_test_double(has_room)
+    first, *others = decision.candidates
+    mutated = replace(first, reasons=("WIDTH_OUT_OF_RANGE",))
+    with pytest.raises(replay.ReplayError, match="76200/127000 nm: wrong rejection reasons"):
+        replay.check_decision(case, replace(decision, candidates=(mutated, *others)))
+
+
+def test_eye_counts_intervals_and_checks_published_phase_grid():
+    ui = 125e-12
+    step = ui / 128
+    phase = tuple(i * step for i in range(129))
+    assert replay.check_eye_phase(phase, step, ui, 128) == 128
+    short_grid = tuple(i * (ui / 127) for i in range(128))
+    for bad_phase, dt in ((short_grid, ui / 127), (phase, 0.99 * step),
+                          ((*phase[:50], phase[50] + 0.1 * step, *phase[51:]), step)):
+        with pytest.raises(replay.ReplayError, match="eye phase does not span one UI"):
+            replay.check_eye_phase(bad_phase, dt, ui, 128)
+
+
+def test_snapshot_rejects_sub_nm_dimension_change():
+    template = loads(Snapshot, (replay.ROOT / "examples/design/neck.snapshot.json").read_bytes())
+    positions = (0.005, 0.025, 0.035, 0.065)
+    segments = []
+    for i, (old, (w, gap)) in enumerate(zip(
+        template.segments, ((127000, 127000), (76200, 177800), (127000, 127000)), strict=True,
+    )):
+        p = replace(old.p, ids=(f"B-P-S{i + 1}",), start_m=(positions[i], 0.005127), end_m=(positions[i + 1], 0.005127))
+        n = replace(old.n, ids=(f"B-N-S{i + 1}",), start_m=(positions[i], 0.004873), end_m=(positions[i + 1], 0.004873))
+        segments.append(replace(old, id=f"s{i + 1}", p=p, n=n, width_m=w / 1e9, gap_m=gap / 1e9))
+    source = replace(template.source, board_id="synthetic:B02-board-B", revision="B0")
+    snapshot = replace(template, source=source, segments=tuple(segments))
+    selection = Selection(snapshot.pair)
+    replay.check_snapshot(snapshot, selection, "B0", (76200, 177800))
+    changed = replace(segments[1], width_m=segments[1].width_m + 0.25e-9, gap_m=segments[1].gap_m - 0.25e-9)
+    with pytest.raises(replay.ReplayError, match="s2 has wrong dimensions"):
+        replay.check_snapshot(replace(snapshot, segments=(segments[0], changed, segments[2])),
+                              selection, "B0", (76200, 177800))
 
 
 def test_published_failure_cannot_pass_with_stale_success_artifact(tmp_path):

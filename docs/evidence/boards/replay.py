@@ -26,6 +26,11 @@ A_OVERRIDES = {"reference_net": "GND", "return_margin_m": 0, "return_band_m": [0
 A_IDS = ("aaddcabf4ddb2e20", "b47df379c1f5d6b7", "8ae04fdd0c579834")
 B_IDS = ("B-P-S2", "B-N-S2")
 FIXED = (127000, 127000)
+PROCESS_WIDTH_NM = (127000, 152400)
+PROCESS_GAP_NM = (127000, 177800)
+CENTER_NM = 254000
+B_MAX_TOTAL_NM = 381000
+C_MAX_TOTAL_NM = 290000
 ACTIVE = {
     "B1": (FIXED, "KEEP"),
     "B0": ((76200, 177800), "CHANGE"),
@@ -99,8 +104,8 @@ def public_inputs(fixtures, raw_a):
     limits = loads(Limits, data["B0/limits.json"])
     require(limits.segment_ids == ("s2",) and not limits.move_centerlines and limits.band is None
             and (limits.target_ohm, limits.max_impedance_rel_error, limits.max_candidates) == (100, 0.1, 9)
-            and (limits.min_width_nm, limits.max_width_nm, limits.min_gap_nm, limits.max_gap_nm,
-                 limits.max_total_width_nm) == (127000, 152400, 127000, 177800, 381000)
+            and (limits.min_width_nm, limits.max_width_nm) == PROCESS_WIDTH_NM
+            and (limits.min_gap_nm, limits.max_gap_nm) == PROCESS_GAP_NM and limits.max_total_width_nm == B_MAX_TOTAL_NM
             and set(itertools.product(limits.width_nm, limits.gap_nm)) == GRID,
             "B0: frozen process, search grid or electrical limits changed")
     require(data["C-no-room/raw.json"] == data["B0/raw.json"], "C-no-room must differ only in limits")
@@ -117,7 +122,7 @@ def public_inputs(fixtures, raw_a):
                     and raw.revision == ("B0" if case == "C-no-room" else case)
                     and json.loads(data[f"{case}/selection.json"]) == to_document(expected_selection),
                     f"{case}: synthetic revision or selection mismatch")
-            expected = replace(limits, max_total_width_nm=290000) if case == "C-no-room" else limits
+            expected = replace(limits, max_total_width_nm=C_MAX_TOTAL_NM) if case == "C-no-room" else limits
             require(loads(Limits, data[f"{case}/limits.json"]) == expected, f"{case}: frozen limits changed")
     return sources, data
 
@@ -152,20 +157,28 @@ def check_decision(case, decision):
     rows = {(c.width_nm, c.gap_nm): c for c in decision.candidates}
     require(decision.complete and rows.keys() == GRID and len(decision.candidates) == len(GRID),
             f"{case}: incomplete candidate grid")
-    feasible = FIXED if expected == "CHANGE" else None
-    require(all(c.status == ("feasible" if key == feasible else "rejected") and (key == feasible or c.reasons)
-                for key, c in rows.items()), f"{case}: unexpected feasibility (or unknown / missing reasons)")
-    if feasible is None:
-        require(decision.preferred_index is None
-                and sum("TOTAL_WIDTH_EXCEEDED" in c.reasons for c in rows.values()) == 8,
-                f"{case}: expected explicit total-width conflicts and no recommendation")
+    cap = C_MAX_TOTAL_NM if case == "C-no-room" else B_MAX_TOTAL_NM
+    # Frozen fixture arithmetic, not a call to O01/O02 and not a count of their codes.
+    for (width, gap), c in rows.items():
+        reasons = {code for violated, code in (
+            (not PROCESS_WIDTH_NM[0] <= width <= PROCESS_WIDTH_NM[1], "WIDTH_OUT_OF_RANGE"),
+            (not PROCESS_GAP_NM[0] <= gap <= PROCESS_GAP_NM[1], "GAP_OUT_OF_RANGE"),
+            (2 * width + gap > cap, "TOTAL_WIDTH_EXCEEDED"),
+            (width + gap != CENTER_NM, "FIXED_CENTERLINES:s2"),
+        ) if violated}
+        label = f"{case}: {width}/{gap} nm"
+        require(c.status == ("rejected" if reasons else "feasible"), f"{label}: unexpected feasibility")
+        require(set(c.reasons) == reasons and len(c.reasons) == len(reasons),
+                f"{label}: wrong rejection reasons; expected {sorted(reasons)}, got {list(c.reasons)}")
+    if expected == "INFEASIBLE":
+        require(decision.preferred_index is None, f"{case}: infeasible case gave a recommendation")
     else:
         require(decision.preferred_index is not None and decision.candidates[decision.preferred_index] == rows[FIXED],
                 f"{case}: preferred dimensions are not the independently computed 5/5 mil")
 
 
-def dimensions(segment):
-    return (round(segment.width_m * 1e9), round(segment.gap_m * 1e9))
+def _within_two_ulps(actual, expected):
+    return math.isclose(actual, expected, abs_tol=2 * math.ulp(expected), rel_tol=0)
 
 
 def check_snapshot(snapshot, selection, revision, middle):
@@ -174,16 +187,16 @@ def check_snapshot(snapshot, selection, revision, middle):
             and (snapshot.stack.signal, snapshot.stack.lower_plane) == ("L1", "L2:GND")
             and tuple(s.id for s in snapshot.segments) == ("s1", "s2", "s3"),
             f"{revision}: board identity, path or directed ports changed")
-    x_mm = (5, 25, 35, 65)
+    x_m = (0.005, 0.025, 0.035, 0.065)
     for i, s in enumerate(snapshot.segments):
-        expected_size = middle if i == 1 else FIXED
-        require(dimensions(s) == expected_size and s.locked == (i != 1) and s.plane == "verified",
+        expected_m = tuple(nm / 1e9 for nm in (middle if i == 1 else FIXED))
+        require((s.width_m, s.gap_m) == expected_m and s.locked == (i != 1) and s.plane == "verified",
                 f"{revision}: {s.id} has wrong dimensions, lock or synthetic reference status")
-        for leg, trace, y_mm in (("P", s.p, 5.127), ("N", s.n, 4.873)):
-            nm = tuple(round(value * 1e9) for value in (*trace.start_m, *trace.end_m))
-            require(trace.ids == (f"B-{leg}-S{i + 1}",)
-                    and nm == (x_mm[i] * 1000000, round(y_mm * 1000000),
-                               x_mm[i + 1] * 1000000, round(y_mm * 1000000)),
+        for leg, trace, y_m in (("P", s.p, 0.005127), ("N", s.n, 0.004873)):
+            actual = (*trace.start_m, *trace.end_m)
+            frozen = (x_m[i], y_m, x_m[i + 1], y_m)
+            require(trace.ids == (f"B-{leg}-S{i + 1}",) and
+                    all(_within_two_ulps(a, b) for a, b in zip(actual, frozen, strict=True)),
                     f"{revision}: {s.id} {leg} mapping or direction changed")
 
 
@@ -208,7 +221,15 @@ def check_blocked_run(run):
             "blocked run retained a success artifact or conclusion")
 
 
-def _curves(run):
+def check_eye_phase(phase, step_s, ui_s, minimum_intervals):
+    intervals = len(phase) - 1  # Both 0 and 1 UI are included.
+    require(intervals >= minimum_intervals and phase[0] == 0 and _within_two_ulps(phase[-1], ui_s)
+            and all(_within_two_ulps(t, i * step_s) for i, t in enumerate(phase)),
+            "eye phase does not span one UI at the published timebase with enough sample intervals")
+    return intervals
+
+
+def _curves(run, setup):
     response = loads(Response, run.read_bytes("response.json"))
     require(response.tdr is not None and response.eye is not None and response.timebase is not None
             and not response.diagnostics.blocking, "expected all three raw curves")
@@ -220,18 +241,21 @@ def _curves(run):
             and s11 == response.frequency.sdd11 and s21 == response.frequency.sdd21,
             "SDD CSV does not bind the frozen sweep and complex response")
     tdr = list(csv.DictReader(run.read_bytes("tdr.csv").decode().splitlines()))
-    require(bool(tdr) and tuple(float(r["time_s"]) for r in tdr) == response.tdr.time_s
-            and tuple(float(r["rho"]) for r in tdr) == response.tdr.rho,
+    require(bool(tdr) and tuple((float(r["time_s"]), float(r["rho"]),
+                                 None if r["impedance_ohm"] == "" else float(r["impedance_ohm"])) for r in tdr)
+            == tuple(zip(response.tdr.time_s, response.tdr.rho, response.tdr.impedance_ohm, strict=True)),
             "TDR CSV is missing or stale")
     eye = list(csv.DictReader(run.read_bytes("eye.csv").decode().splitlines()))
     traces = response.eye.traces_v
     phase = response.eye.phase_s
+    intervals = check_eye_phase(phase, response.timebase.step_s, 1 / setup.stimulus.bit_rate_bps,
+                                setup.sampling.samples_per_ui)
     expected = ((i, t, v) for i, trace in enumerate(traces) for t, v in zip(phase, trace, strict=True))
-    require(len(traces) >= 254 and len(phase) >= 128 and len(eye) == len(traces) * len(phase)
+    require(len(traces) >= setup.sampling.retained_ui and len(eye) == len(traces) * len(phase)
             and all((int(r["ui_index"]), float(r["phase_s"]), float(r["differential_v"])) == row
                     for r, row in zip(eye, expected, strict=True)), "eye CSV is missing or stale")
     return {"frequency_points": len(sdd), "max_sdd11_abs": max(map(abs, s11)), "tdr_points": len(tdr),
-            "eye_rows": len(eye), "eye_samples_per_ui": len(phase)}
+            "eye_rows": len(eye), "eye_samples_per_ui": intervals, "eye_phase_points": len(phase)}
 
 
 def path_evidence(run, staged, revision, middle):
@@ -251,7 +275,7 @@ def path_evidence(run, staged, revision, middle):
                 and (section.section.width_m, section.section.gap_m) == (s.width_m, s.gap_m),
                 "indexed section does not match the segment")
         sections.append({
-            "segment_id": s.id, "primitive_ids": s.p.ids + s.n.ids, "dimensions_nm": dimensions(s),
+            "segment_id": s.id, "primitive_ids": s.p.ids + s.n.ids, "dimensions_nm": middle if s.id == "s2" else FIXED,
             "section_path": row["section_path"], "zdiff_ohm": section.values.zdiff_ohm,
             "deviation_rel": abs(section.values.zdiff_ohm - setup.reference_ohm) / setup.reference_ohm,
         })
@@ -262,7 +286,7 @@ def path_evidence(run, staged, revision, middle):
             (worst["segment_id"], worst["primitive_ids"], worst["zdiff_ohm"], worst["deviation_rel"]),
             "run's worst point does not match the indexed section results")
     return {"segments": sections, "worst_deviation_rel": point.deviation_rel,
-            "worst_segment": point.segment_id, **_curves(run)}
+            "worst_segment": point.segment_id, **_curves(run, setup)}
 
 
 def check_report(run, report):
