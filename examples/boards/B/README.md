@@ -41,7 +41,7 @@ python -I -B -X utf8 examples/boards/B/test_observations.py -v
 
 | 原表项 | `raw_value` 填法 |
 |---|---|
-| `case_revision`、`stable_project_and_pcb_identity` | `案例标签;保存修订代号`、`稳定工程代号;稳定PCB代号`。独立归档 `local_archive_identity` 各填一个代号。`editor_version` 填版本，`time_and_environment` 在一行记本地时间和环境。 |
+| `case_revision`、`stable_project_and_pcb_identity` | `案例标签;保存修订代号`、`稳定工程代号;稳定PCB代号`。独立归档 `local_archive_identity` 各填一个代号。`editor_version` 填版本（B 三版须相同），`time_and_environment` 在一行记本地时间和环境。 |
 | `source_sha256_before_read` / `after_read` | 同一范围、同一归档算法下的 SHA-256 源摘要（64 个十六进制字符）；记录算法和源文件范围。前后须相同，三版保存修订、归档、源摘要须各自不同。 |
 | `board_outline_and_axes`、`pad_size_xy` | `xmin;ymin;xmax;ymax;board-lower-left;right;up`、`x尺寸;y尺寸`。坐标按记录的板原点和方向表达。 |
 | 两腿的网、焊盘、线段 | `*_net` 填网名；`*_pad_id` 为 `位号.引脚;现场ID`；`*_pad_center` 为 `x;y`；`*_primitive_id_and_endpoints` 为 `现场ID;起点x;起点y;终点x;终点y`，始终按 TX→RX；不得拿设计图元名冒充现场 ID。 |
@@ -50,5 +50,25 @@ python -I -B -X utf8 examples/boards/B/test_observations.py -v
 | L2 GND 和实铺检查带 | `L2_reference_net_and_ground_pad` 为 `GND;接地焊盘ID;x;y`；`L2_real_fill_ids_and_check_rectangle_coverage` 为 `continuous;实铺ID列表;xmin;ymin;xmax;ymax`，多个 ID 用 `\|` 分隔。C 开槽用 `interrupted`；实铺未知写 `missing` 和原因。 |
 
 预检按冻结设计精确对照宽、边距及层厚；坐标/直线路径对齐容许 0.001 mm，总长对照容许 0.10 mm，不舍入跨过边界。它**不**比较现场提取与人工测量，因而未执行 G01 的逐段 0.01 mm 误差检查；模板也没有逐段层字段，实际图元所属层及其映射须人工核验。B0、Bwrong 符合各自的故意缺陷设计，也仍违反最小线宽；只有 B1 目标尺寸符合已声明的几何尺寸组合。即便得出 `REVIEW_REQUIRED`（退出码 0），材料出处、实铺、归档摘要真实性、同一电气工况和独立重读仍须复核。`PRECHECK_BLOCKED`（退出码 2）表示表有缺项或冲突，保留原证据并调查；没有自动合格、签字或发布状态。
+
+## 本地三版采集记录对应检查
+
+独立复核者在获准取数后，可将**三份人工表的本地副本**和各自保存的 **K04 `capture` 运行目录**交给 [对应检查脚本](check_capture_history.py)。它不会打开工程、调用编辑器、跑 D04 或求解，也不适用于 C 或 `analyze`、候选、复验报告等其他运行目录。需要 Python 3.13、仓库锁定环境及 `geometry` 扩展；离线依赖已缓存时，先执行 `uv sync --locked --offline --python 3.13 --extra geometry`。
+
+```powershell
+.\.venv\Scripts\python.exe -I -B -X utf8 examples/boards/B/check_capture_history.py --digest-scope pcb-bytes `
+  --b0-form "<B0.csv>" --b0-capture "<B0-capture>" `
+  --wrong-form "<Bwrong.csv>" --wrong-capture "<Bwrong-capture>" `
+  --b1-form "<B1.csv>" --b1-capture "<B1-capture>"
+.\.venv\Scripts\python.exe -I -B -X utf8 examples/boards/B/test_capture_history.py -v
+```
+
+**摘要口径：** 此模式要求表副本的 `source_sha256_before_read` / `source_sha256_after_read` 是本次所选、稳定保存的 `pcb/*.epcb2` **单文件原件字节**的 SHA-256，与 K04 `capture.json` 两个 `board_sha256` 对应。不是 `.eprj3` 索引或项目归档摘要，也不是逻辑 `revision`、D01 投影 `input_sha256` 或 `raw.json` 的字节摘要。须从获准的独立记录取得，不从采集标记抄回表。若原记录采用整项目等其他口径，原表不可直接用于此模式；保留原表及原摘要，另存注明范围与出处的 PCB 摘要副本，两套均供人工复核。不改写原表或采集档案。
+
+- 按 K03 验证文件清单及原始输入；核对 K04 标记、源文件前后摘要、原始选择、`raw.json` 及完成档案所声明的快照来源。不借用分析或其他版的产物。三版必须具有相同采集 `board_id`、PCB UUID、相对 PCB 路径、编辑器版本及有向 P/N，但运行、逻辑修订、PCB 字节及投影须各自独立。人工匿名代号不是这些运行身份。D01 的 `board_id` 绑定活动工程标识、PCB 相对路径和文档 UUID；即使是同名的独立副本，也可能产生不同身份，不能重写记录来通过。
+- 用 D03 从原始焊盘铜和走线重建冻结 B 的三段直线路径，对照四端点、两腿各三个图元 ID、网、实际 L1 层、端点次序和逐腿锁定；不同修订可重建 ID，线图元可按反向存储。逐腿长度仍用 0.10 mm 上限；逐段宽、边距必须对应各版冻结尺寸（例如 Bwrong 的 4/6 mil 不是 B1 的 5/5 mil），不用 G01 误差窗口放宽尺寸身份或工艺限值。输出只含固定角色、字段及原因码，不回显用户输入。
+- 最高结果是 `REVIEW_REQUIRED`（0），只表示已保存记录相互对应；任何冲突均为 `CAPTURE_HISTORY_BLOCKED`（2）。有可用 `raw` 的 `PARTIAL` 可给出 `RAW_CORRESPONDENCE_ONLY`，仍阻断；`UNKNOWN_PLANE` 或缺独立实铺观测不会变成可分析。K04 失败档附带的 `copper-witness.json` 可原样保留，但只按清单核对字节，不解释或授信，其他额外附件不接收。
+
+检查不重读 PCB 原件、不重新证明 D01 投影或 D04 归一化来源，也不能从可重算的本地摘要证明三次现场独立读取。模板没有逐段层、有效铜和完整工况的独立结构化证据；层的自动对应仍须人工逐段复核，另核材料、实铺、版间电气条件及源文件真实性，不能据此签 G01 或 G05。回归测试仅用明确命名、自动清理的合成替身，不是实采。
 
 来源与权限：本例几何、尺寸限制、预期和模板由本项目原创，仅继承 B01 A 已公开开发的名义尺度与端点约定，可随本项目公开开发资料分发。不含 A 原生工程内容、第三方库/模型、商业工具产物、私有数据或硬件结果；未来采集、分发原生工程或填写后的实测记录需另经维护者授权并脱敏。

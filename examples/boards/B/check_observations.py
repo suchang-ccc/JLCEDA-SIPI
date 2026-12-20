@@ -228,14 +228,18 @@ def unique(form, entries):
     return seen
 
 
-def check_board(form, design, case, geometry, *, d1_missing=False, slot=False):
-    form.states(expected_missing=(D1_THICKNESS,) if d1_missing else ())
+def check_board(form, design, case, geometry, *, d1_missing=False, slot=False, inspect_missing_fill=False):
+    expected_missing = [D1_THICKNESS] if d1_missing else []
+    if inspect_missing_fill and FILL in form.rows and form.rows[FILL].state == "missing":
+        # The capture-history caller still blocks; allow it to inspect raw identity.
+        expected_missing.append(FILL)
+    form.states(expected_missing=expected_missing)
     get = form.field
     profile = design["profile"]
     revision = get("case_revision", "tt", case, None)
     identity = get("stable_project_and_pcb_identity", "tt")
     archive = first(get("local_archive_identity", "t"))
-    get("editor_version", "t")
+    editor = first(get("editor_version", "t"))
     get("time_and_environment", "-")
     before = first(get(DIGEST, "h"))
     after = first(get("source_sha256_after_read", "h"))
@@ -313,7 +317,7 @@ def check_board(form, design, case, geometry, *, d1_missing=False, slot=False):
             form.issue("CENTER_DISTANCE_CONFLICT", gap_item)
     return {
         "revision": revision[1] if revision else None, "archive": archive, "identity": identity,
-        "digest": before, "ids": unique(form, ids), "fill": fill, "traces": traces,
+        "digest": before, "editor": editor, "ids": unique(form, ids), "fill": fill, "traces": traces,
     }
 
 
@@ -323,6 +327,19 @@ def check_distinct_revisions(base, other, form):
     for key, item in (("revision", "case_revision"), ("digest", DIGEST), ("archive", "local_archive_identity")):
         if base[key] and other[key] and base[key] == other[key]:
             form.issue("INDEPENDENT_REVISION_REQUIRED", item)
+
+
+def check_b(paths, problems, design, keys, *, inspect_missing_fill=False):
+    checked = []
+    for case, path in zip(B_CASES, paths, strict=True):
+        form = Form(path, case, keys, problems)
+        observed = check_board(form, design, case, case, inspect_missing_fill=inspect_missing_fill)
+        for _, previous in checked:
+            check_distinct_revisions(previous, observed, form)
+            if previous["editor"] and observed["editor"] and previous["editor"] != observed["editor"]:
+                form.issue("EDITOR_VERSION_CONFLICT", "editor_version")
+        checked.append((form, observed))
+    return checked
 
 
 def check_c(args, problems, design, keys_b, controls, keys_c):
@@ -440,13 +457,7 @@ def main(argv=None):
         return 2
     problems = []
     if args.command == "b":
-        checked = []
-        for case, path in zip(B_CASES, (args.b0, args.wrong, args.b1), strict=True):
-            form = Form(path, case, keys_b, problems)
-            observed = check_board(form, design, case, case)
-            for previous in checked:
-                check_distinct_revisions(previous, observed, form)
-            checked.append(observed)
+        check_b((args.b0, args.wrong, args.b1), problems, design, keys_b)
     else:
         check_c(args, problems, design, keys_b, controls, keys_c)
     if problems:

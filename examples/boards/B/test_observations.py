@@ -227,6 +227,10 @@ class PreflightTests(unittest.TestCase):
                             "source_sha256_after_read SOURCE_CHANGED_DURING_READ",
                             "stable_project_and_pcb_identity BOARD_IDENTITY_CONFLICT")
 
+    def test_b_three_revisions_must_use_the_same_editor_version(self):
+        self.write_b(B1={**board("B1"), "editor_version": "unrelated-version"})
+        self.assert_blocked(self.run_b(), "editor_version EDITOR_VERSION_CONFLICT")
+
     def test_unfilled_and_deliberately_missing_records_are_not_accepted(self):
         b1 = board("B1")
         b1.update(P_net=None, N_net=("missing", "", "", NOTE), s1_gap=("missing", "1", "mil", ""))
