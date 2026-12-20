@@ -8,10 +8,12 @@ from importlib import import_module
 from io import StringIO
 import json
 from pathlib import Path
+import re
 from runpy import run_path
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unicodedata import normalize
 from unittest.mock import patch
 
 JOINT_REQUIRED = "requires the installed K04/K05/R01 joint interpreter with the geometry extra"
@@ -35,6 +37,14 @@ ROLE_ROWS = (
     ("原版", "before", "baseline_worst_rel_error", None),
     ("方案预测", "prediction", "predicted_worst_rel_error", "predicted_improvement_frac"),
     ("实改重读（非硬件测量）", "after", "actual_worst_rel_error", "actual_improvement_frac"),
+)
+ROLE_COLUMNS = ("版本角色", "运行 ID", "清单 SHA-256", "最坏偏差（比例）", "改善率（比例）", "来源")
+MATCH_COLUMNS = ("原版区段", "实改区段", "来源")
+DISPLAY_ATTRIBUTES = {"title", "aria-label", "alt", "value", "data-value"}
+OUTSIDE_RATE = re.compile(
+    r"[%‰‱]|(?:百分之|千分之|万分之)\s*[一二三四五六七八九十0-9]|[一二三四五六七八九十0-9]\s*成"
+    r"|(?<![a-z0-9_.])\d*\.\d+(?:e[+-]?\d+)?(?![a-z0-9_.])",
+    re.IGNORECASE,
 )
 
 
@@ -150,8 +160,9 @@ def check_diff_metrics(diff, deviation):
 
 def check_no_improvement(diff):
     replay.require(diff.status == "INCOMPARABLE"
+                   and diff.improvement_unavailable_reason is None
                    and all(getattr(diff, f) is None for _, _, metric, rate in ROLE_ROWS for f in (metric, rate) if f),
-                   "rejected comparison provided metrics or improvement rates")
+                   "rejected comparison provided metrics, improvement rates or an unsupported reason")
 
 
 def check_size_diagnostics(diff, wrong_dims=None):
@@ -203,55 +214,151 @@ def _comparison_diff(run, plan, before, after, *, comparable):
     return diff
 
 
-def check_diff_rows(html, diff):
+def _line(node, tag):
+    if node.tag != tag or DISPLAY_ATTRIBUTES.intersection(node.attrs):
+        return None
+    parts = []
+    for part in node.contents:
+        if isinstance(part, str):
+            if part.strip():
+                parts.append(part.strip())
+        elif part.tag == "code" and not part.children and not DISPLAY_ATTRIBUTES.intersection(part.attrs):
+            parts.append(("code", part.text.strip()))
+        else:
+            return None
+    return tuple(parts)
+
+
+def _pointer(field):
+    return ("code", f"diff.json#/{field}")
+
+
+def _container(node, tag, children):
+    return (node.tag == tag and not node.text.strip() and not DISPLAY_ATTRIBUTES.intersection(node.attrs)
+            and tuple(element.tag for element in node.children) == children)
+
+
+def _check_comparison_table(wrapped, columns, expected_rows):
+    message = f"{columns[0]}: report table has wrong columns, extra content or incorrect row count"
+    if wrapped.tag == "div":
+        replay.require(_container(wrapped, "div", ("table",)), message)
+        wrapped, = wrapped.children
+    replay.require(_container(wrapped, "table", ("thead", "tbody")), message)
+    head, body = wrapped.children
+    replay.require(_container(head, "thead", ("tr",))
+                   and _container(head.children[0], "tr", ("th",) * len(columns))
+                   and tuple(_line(cell, "th") for cell in head.children[0].children) ==
+                   tuple((label,) for label in columns)
+                   and _container(body, "tbody", ("tr",) * len(expected_rows)), message)
+    for row, (key, values) in zip(body.children, expected_rows, strict=True):
+        replay.require(_container(row, "tr", ("td",) * len(columns))
+                       and tuple(_line(cell, "td") for cell in row.children) == values,
+                       f"{key}: report row does not bind the corresponding Diff values and source pointers")
+
+
+def _check_blocked_claims(page, panel, *, has_diff):
+    """Only the two fixed blocked controls: no unscoped panels or rendered numeric results."""
+    replay.require(len(page.roots) == 1 and not isinstance(page.roots[0], str)
+                   and _container(page.roots[0], "html", ("head", "body")),
+                   "expected a single failed report document with no outside content")
+    _, body = page.roots[0].children
+    unsupported = "blocked report contains an unsupported comparison conclusion outside its verified panel"
+    replay.require(_container(body, "body", ("header", "main"))
+                   and _container(body.children[1], "main", ("section",) * 8) and panel.parent is body.children[1],
+                   unsupported)
+
+    def fragments(node):
+        if node is panel:
+            return  # Already verified against the Diff or the exact no-evidence state.
+        if node.tag == "style" and node.parent is not None and node.parent.tag == "head":
+            return  # CSS geometry percentages aren't report content.
+        block = node.tag in {"p", "div", "section", "td", "th", "dt", "dd", "header", "body", "title", "aside", "br"}
+        if block:
+            yield " "
+        yield from (value for name, value in node.attrs.items() if name in DISPLAY_ATTRIBUTES and value is not None)
+        for part in node.contents:
+            if isinstance(part, str):
+                yield part
+            else:
+                yield from fragments(part)
+        if block:
+            yield " "
+
+    text = normalize("NFKC", "".join(fragments(page.roots[0])))
+    # v1 identity fields (e.g. 0.1.0 and J1.1) are tokens, not stand-alone ratios.
+    replay.require(not OUTSIDE_RATE.search(text) and (has_diff or "diff.json" not in text.lower()), unsupported)
+
+
+def check_comparison_panel(html, diff):
+    """Check H01's comparison semantics without snapshotting the full HTML."""
     page = replay._ReportMarkup(html)
     replay.require(len(page.ids["comparison"]) == 1, "missing or duplicated comparison report panel")
     panel, = page.ids["comparison"]
+    replay.require(panel.tag == "section" and not panel.text.strip()
+                   and not DISPLAY_ATTRIBUTES.intersection(panel.attrs) and len(panel.children) >= 2
+                   and _line(panel.children[0], "h2") == ("原版、预测与实改",),
+                   "wrong comparison panel heading or extra content")
+    content = panel.children[1:]
+    if diff is None:
+        replay.require(len(content) == 1 and _line(content[0], "p") == ("本次未提供可读取的复验记录。",),
+                       "report without a Diff must not display comparison conclusions or roles")
+        _check_blocked_claims(page, panel, has_diff=False)
+        return page
 
-    def in_panel(node):
-        while node is not None and node is not panel:
-            node = node.parent
-        return node is panel
+    blocked = diff.status == "INCOMPARABLE"
+    title = {"PLAN_MISMATCH": "实际改版偏离方案", "COMPARABLE": "条件可比", "INCOMPARABLE": "条件不一致，不能直接比较"}
+    notes = [(f"{title[diff.status]} · {diff.status} ·", _pointer("status"),
+              "。运行身份按本次证据记录列出，未读取其他目录。")]
+    if blocked:
+        check_no_improvement(diff)
+        notes.append(("本报告证据不足，不给改善率结论。",))
+    if diff.improvement_unavailable_reason:
+        notes.append((diff.improvement_unavailable_reason,))
+    replay.require(len(content) == len(notes) + 1 + bool(diff.matches)
+                   and [_line(node, "p") for node in content[:len(notes)]] == notes,
+                   "comparison panel has wrong status or unsupported extra conclusions")
 
+    roles = []
     for label, role, metric, rate in ROLE_ROWS:
         ref = getattr(diff, role)
-        rows = [node.children for node in page.tags["tr"] if in_panel(node) and node.children
-                and node.children[0].text == label]
         value = getattr(diff, metric)
         gain = getattr(diff, rate) if rate else None
-        expected = [label, ref.id, ref.manifest_sha256, "未提供" if value is None else repr(value),
-                    "—" if gain is None else repr(gain)]
-        replay.require(len(rows) == 1 and len(rows[0]) == 6 and [td.text for td in rows[0][:5]] == expected
-                       and [node.text for node in rows[0][5].children if node.tag == "code"] ==
-                       [f"diff.json#/{name}" for name in (role, metric, rate) if name],
-                       f"{role}: report row does not bind the corresponding Diff role, metrics or source")
+        fields = (_pointer(role), "·", _pointer(metric), *(("·", _pointer(rate)) if rate else ()))
+        roles.append((role, ((label,), (ref.id,), (ref.manifest_sha256,), ("未提供" if value is None else repr(value),),
+                             ("—" if gain is None else repr(gain),), fields)))
+    _check_comparison_table(content[len(notes)], ROLE_COLUMNS, roles)
+    if diff.matches:
+        matches = [(f"matches/{i}", (("、".join(match.before_ids) or "无",), ("、".join(match.after_ids) or "无",),
+                                    (_pointer(f"matches/{i}"),))) for i, match in enumerate(diff.matches)]
+        _check_comparison_table(content[-1], MATCH_COLUMNS, matches)
+    if blocked:
+        _check_blocked_claims(page, panel, has_diff=True)
+    return page
 
 
 def _report(invoke, name, run, diff=None):
     blocked = run.run.status != "COMPLETE"
+    published = loads(Diff, run.read_bytes("diff.json")) if "diff.json" in replay.files(run) else None
+    replay.require(diff == published and (published is None or (published.status == "INCOMPARABLE") == blocked)
+                   and (blocked or published is not None), "comparison report is not bound to the published Diff or refusal")
     report, _ = invoke(name, "report", code=3 if blocked else 0, status=run.run.status, run=run.directory)
     html = replay.report_binding(run, report)
     if blocked:
         replay.check_report_graphics(html, diagnostics=run.run.diagnostics.items)
     else:
         replay.check_report_graphics(html, loads(Snapshot, run.read_bytes("snapshot.json")))
-    if diff is not None:
-        check_diff_rows(html, diff)
-        headings = {"PLAN_MISMATCH": ("实际改版偏离方案",), "COMPARABLE": ("条件可比",),
-                    "INCOMPARABLE": ("条件不一致，不能直接比较", "本报告证据不足，不给改善率结论。")}
-        replay.require(all(text in html for text in headings[diff.status]), "comparison report gave a wrong status")
-        if diff.status == "PLAN_MISMATCH":
-            page = replay._ReportMarkup(html)
-            for i, item in enumerate(diff.diagnostics.items):
-                nodes = [n for n in page.tags["code"] if n.text == f"diff.json#/diagnostics/items/{i}"]
-                replay.require(len(nodes) == 1, "report did not locate this width/gap difference")
-                cells = nodes[0].parent.parent.children
-                replay.require([n.text for n in cells[0].children if n.tag == "code"] ==
-                               [nodes[0].text, item.path] and item.message in cells[1].text
-                               and [(n.attrs.get("href"), n.text) for n in cells[1].children if n.tag == "a"] ==
-                               [(f"#trace-1-{leg}", f"{pid} · {leg.upper()} / 区段 2")
-                                for leg, pid in zip(("p", "n"), replay.B_IDS, strict=True)],
-                               "width/gap difference row did not point to the fields and both s2 trace legs")
+    page = check_comparison_panel(html, published)
+    if published is not None and published.status == "PLAN_MISMATCH":
+        for i, item in enumerate(published.diagnostics.items):
+            nodes = [n for n in page.tags["code"] if n.text == f"diff.json#/diagnostics/items/{i}"]
+            replay.require(len(nodes) == 1, "report did not locate this width/gap difference")
+            cells = nodes[0].parent.parent.children
+            replay.require([n.text for n in cells[0].children if n.tag == "code"] ==
+                           [nodes[0].text, item.path] and item.message in cells[1].text
+                           and [(n.attrs.get("href"), n.text) for n in cells[1].children if n.tag == "a"] ==
+                           [(f"#trace-1-{leg}", f"{pid} · {leg.upper()} / 区段 2")
+                            for leg, pid in zip(("p", "n"), replay.B_IDS, strict=True)],
+                           "width/gap difference row did not point to the fields and both s2 trace legs")
     return 3 if blocked else 0
 
 

@@ -11,8 +11,8 @@ import pytest
 from jlceda_sipi.channel.eye import evaluate_eye
 from jlceda_sipi.contracts import (
     Candidate, CandidateStatus, Decision, DecisionStatus, Diagnostic, Diagnostics, Diff, DiffStatus, MeshLevel,
-    MeshPolicy, Run, RunRef, RunStatus, SectionResult, SectionStatus, SectionValues, Selection, Setup, Snapshot,
-    SnapshotSource, Stage, WorstPoint, loads,
+    MeshPolicy, Run, RunRef, RunStatus, SectionResult, SectionStatus, SectionValues, SegmentMatch, Selection, Setup,
+    Snapshot, SnapshotSource, Stage, WorstPoint, loads,
 )
 from jlceda_sipi.report import render
 from jlceda_sipi.report._render import _BoardLinks, _comparison
@@ -325,25 +325,27 @@ def test_blocked_report_allows_no_reused_board_or_curve(graphic):
         replay.check_report_graphics(html.replace("</body>", graphic + "</body>"))
 
 
+def publish_failed_report_test_double(directory, source, html):
+    """Use real K03 publication for known H01 HTML and mutations of only that HTML."""
+    writer = RunWriter(directory)
+    writer.write_json("report.json", {
+        "version": "1.0", "source_id": source.run.id, "source_status": source.run.status,
+        "source_manifest_sha256": source.manifest_sha256, "source_evidence_directory": "evidence",
+    })
+    for name in sorted(replay.files(source) | {"run.json", "manifest.json"}):
+        writer.write_bytes(f"evidence/{name}", (source.directory / name).read_bytes())
+    writer.write_bytes("report.html", html.encode("utf-8"))
+    writer.finish(replace(source.run, id=f"report-{directory.name}-test-double", artifacts=(), parents=()))
+    return load_run(writer.directory, allow_incomplete=True)
+
+
 def test_resealed_failure_report_requires_each_blocking_row(tmp_path):
     raw = Run("slot-diagnostic-test", RunStatus.PARTIAL, "selected-path", "v03-test-double", (),
               diagnostics=Diagnostics(open_slot_test_double()))
     analysis = RunWriter(tmp_path / "source").finish(raw)
     html = render(analysis)
 
-    def publish(name, body):
-        writer = RunWriter(tmp_path / name)
-        writer.write_json("report.json", {
-            "version": "1.0", "source_id": raw.id, "source_status": raw.status,
-            "source_manifest_sha256": analysis.manifest_sha256, "source_evidence_directory": "evidence",
-        })
-        for name_in_source in ("diagnostics.json", "run.json", "manifest.json"):
-            writer.write_bytes(f"evidence/{name_in_source}", (analysis.directory / name_in_source).read_bytes())
-        writer.write_bytes("report.html", body.encode("utf-8"))
-        writer.finish(replace(raw, id=f"report-{name}"))
-        return load_run(writer.directory, allow_incomplete=True)
-
-    replay.check_report(analysis, publish("valid", html))
+    replay.check_report(analysis, publish_failed_report_test_double(tmp_path / "valid", analysis, html))
     pointer = "diagnostics.json#/items/1"
     i = html.index(f"<code>{pointer}</code>")
     local_row = html[html.rindex("<tr>", 0, i):html.index("</tr>", i) + len("</tr>")]
@@ -353,7 +355,7 @@ def test_resealed_failure_report_requires_each_blocking_row(tmp_path):
         ("wrong-code", local_row.replace("PLANE_GAP", "UNKNOWN_PLANE")),
         ("wrong-ids", local_row.replace("B-P-S2（未绘制）", "B-P-S1（未绘制）")),
     ):
-        report = publish(name, html.replace(local_row, changed, 1))
+        report = publish_failed_report_test_double(tmp_path / name, analysis, html.replace(local_row, changed, 1))
         with pytest.raises(replay.ReplayError, match=r"diagnostics\.json#/items/1:"):
             replay.check_report(analysis, report)
 
@@ -434,16 +436,93 @@ def test_g05_tied_scores_cannot_mask_both_size_differences():
         g05.check_size_diagnostics(ok, wrong)
 
 
+def comparison_panel_test_double(diff):
+    return f'<section id="comparison"><h2>原版、预测与实改</h2>{_comparison(diff, False)}</section>'
+
+
 def test_g05_report_roles_are_not_interchangeable_even_with_equal_metrics():
     diff = comparison_test_double()
-    html = f'<section id="comparison">{_comparison(diff, False)}</section>'
-    g05.check_diff_rows(html, diff)
+    html = comparison_panel_test_double(diff)
+    g05.check_comparison_panel(html, diff)
     for stale in (
         html.replace(diff.after.id, diff.prediction.id), html.replace(diff.after.manifest_sha256, diff.before.manifest_sha256),
         html.replace("diff.json#/after", "diff.json#/prediction"),
     ):
         with pytest.raises(g05.replay.ReplayError, match="after: report row"):
-            g05.check_diff_rows(stale, diff)
+            g05.check_comparison_panel(stale, diff)
+    extra_row = html.replace("</tbody>", "<tr><td>其他结论</td><td>75%</td></tr></tbody>", 1)
+    with pytest.raises(g05.replay.ReplayError, match="extra content|incorrect row count"):
+        g05.check_comparison_panel(extra_row, diff)
+
+
+def test_g05_report_matches_bind_each_index_and_ordered_segment_values():
+    diff = replace(comparison_test_double(), matches=(
+        SegmentMatch(("base-s1", "base-s2"), ("revised-s1",)),
+        SegmentMatch(("base-s3",), ("revised-s2", "revised-s3")),
+    ))
+    html = comparison_panel_test_double(diff)
+    g05.check_comparison_panel(html, diff)
+    for changed in (
+        html.replace("diff.json#/matches/0", "diff.json#/matches/1", 1),
+        html.replace("<td>base-s1、base-s2</td><td>revised-s1</td>", "<td>revised-s1</td><td>base-s1、base-s2</td>", 1),
+        html.replace("base-s1、base-s2", "base-s2、base-s1", 1),
+    ):
+        assert changed != html
+        with pytest.raises(g05.replay.ReplayError, match="matches/0: report row"):
+            g05.check_comparison_panel(changed, diff)
+
+
+@pytest.mark.parametrize("blocker", ("SETUP_CHANGED", "INVALID_PARENT_RUN"))
+def test_g05_resealed_refusal_report_never_inherits_an_old_rate(tmp_path, blocker):
+    has_diff = blocker == "SETUP_CHANGED"
+    stage, path, status = ((Stage.COMPARE, "/after/setup", RunStatus.PARTIAL) if has_diff else
+                           (Stage.STORAGE, "/actual-capture", RunStatus.FAILED))
+    diagnostics = Diagnostics((Diagnostic(stage, blocker, path, "G05 report verifier test double"),))
+    selection = loads(Setup, (replay.TEMPLATES / "setup.v1.json").read_bytes()).selection if has_diff else None
+    source_run = Run("g05-failure-test-double", status, "selected-path", "0.1.0", (),
+                     adapter_version="d01-read-v1" if has_diff else None, selection=selection, diagnostics=diagnostics)
+    writer = RunWriter(tmp_path / "rejected-compare-test-double")
+    diff = None
+    if has_diff:
+        prior = comparison_test_double()
+        diff = Diff(DiffStatus.INCOMPARABLE, prior.before, prior.prediction,
+                    replace(prior.after, comparison_key="b" * 64),
+                    (SegmentMatch(("s1",), ("s1",)),), diagnostics=diagnostics)
+        writer.write_json("diff.json", diff)
+    source = writer.finish(source_run)
+    html = render(source)
+
+    def report_with(body, label):
+        sealed = publish_failed_report_test_double(tmp_path / label, source, body)
+        assert sealed.read_bytes("report.html") == body.encode("utf-8")
+
+        def named_invoke_test_double(name, command, code, status, *, run):
+            assert (name, command, code, status, run) == (label, "report", 3, source.run.status, source.directory)
+            return sealed, {}
+
+        return g05._report(named_invoke_test_double, label, source, diff)
+
+    assert report_with(html, "pristine") == 3
+    marker = '<section id="comparison"><h2>原版、预测与实改</h2>'
+    conditions = '<section id="conditions"><h2>工况与模型边界</h2>'
+    stale = '<p class="comparison-summary">实改改善率：67.809824%</p>'
+    mutants = (
+        ("old-rate-in-panel", html.replace(marker, marker + stale, 1), "comparison panel|without a Diff"),
+        ("old-rate-outside-panel", html.replace("</body>", stale + "</body>", 1), "unsupported comparison"),
+        ("old-encoded-rate-in-conditions",
+         html.replace(conditions, conditions + "<p>实改<span>改善</span>率：67.809824&#37;</p>", 1),
+         "unsupported comparison"),
+        ("old-fraction-in-conditions", html.replace(conditions, conditions + "<p>0.6780982394664956</p>", 1),
+         "unsupported comparison"),
+        ("unscoped-report-tail", html + stale, "single failed report document"),
+    )
+    if not has_diff:
+        mutants += (("old-roles-without-diff", html.replace(marker, marker + _comparison(comparison_test_double(), False), 1),
+                     "without a Diff"),)
+    for label, changed, message in mutants:
+        assert html != changed
+        with pytest.raises(g05.replay.ReplayError, match=message):
+            report_with(changed, label)
 
 
 def test_g05_both_gains_recomputed_and_refused_results_never_have_rates():
@@ -455,7 +534,8 @@ def test_g05_both_gains_recomputed_and_refused_results_never_have_rates():
                       predicted_worst_rel_error=None, actual_worst_rel_error=None,
                       predicted_improvement_frac=None, actual_improvement_frac=None)
     g05.check_no_improvement(blocked)
-    for stale in (replace(blocked, actual_improvement_frac=0.0), replace(blocked, predicted_improvement_frac=0.5)):
+    for stale in (replace(blocked, actual_improvement_frac=0.0), replace(blocked, predicted_improvement_frac=0.5),
+                  replace(blocked, improvement_unavailable_reason="夹入旧改善率：67.809824%")):
         with pytest.raises(g05.replay.ReplayError, match="rejected comparison"):
             g05.check_no_improvement(stale)
 

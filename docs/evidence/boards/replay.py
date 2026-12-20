@@ -395,9 +395,14 @@ def path_evidence(run, staged, revision, middle, *, captured_source=None):
 class _Element:
     def __init__(self, tag, attrs, parent):
         self.tag, self.attrs, self.parent = tag, dict(attrs), parent
-        self.children, self.text = [], ""
+        self.children, self.contents = [], []
         if parent is not None:
             parent.children.append(self)
+            parent.contents.append(self)
+
+    @property
+    def text(self):
+        return "".join(part for part in self.contents if isinstance(part, str))
 
 
 class _ReportMarkup(HTMLParser):
@@ -406,12 +411,15 @@ class _ReportMarkup(HTMLParser):
     def __init__(self, html):
         super().__init__()
         self.stack, self.tags, self.ids = [], defaultdict(list), defaultdict(list)
+        self.roots = []
         self.feed(html)
         self.close()
         require(not self.stack, "unclosed report markup")
 
     def handle_starttag(self, tag, attrs):
         node = _Element(tag, attrs, self.stack[-1] if self.stack else None)
+        if not self.stack:
+            self.roots.append(node)
         require(len(node.attrs) == len(attrs), "duplicate report markup attribute")
         self.tags[tag].append(node)
         if "id" in node.attrs:
@@ -429,8 +437,10 @@ class _ReportMarkup(HTMLParser):
             self.handle_endtag(tag)
 
     def handle_data(self, data):
-        if self.stack and self.stack[-1].tag in {"a", "code", "title", "td"}:
-            self.stack[-1].text += data
+        if self.stack:
+            self.stack[-1].contents.append(data)
+        elif data.strip():
+            self.roots.append(data)
 
 
 def _check_blocking_rows(page, diagnostics):
