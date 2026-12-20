@@ -219,6 +219,10 @@ def test_analysis_report_checks_original_setup_without_replaying_physics_or_pare
     wrapped = load_run(output)
     assert wrapped.run.parents == (baseline.ref,)
     assert "运行完成" in wrapped.read_bytes("report.html").decode()
+    report_of_report = tmp_path / "report-of-report"
+    code, summary = _report(capsys, wrapped, report_of_report)
+    assert (code, summary["status"]) == (2, "FAILED") and _codes(summary) == {"REPORT_SOURCE_REQUIRED"}
+    assert not any((report_of_report / name).exists() for name in ("report.html", "report.json", "evidence"))
 
     # Both setups are valid v1 and this is a freshly published K03 manifest.
     # Changing only the display setup cannot be allowed to relabel old curves.
@@ -274,6 +278,31 @@ def test_published_failed_analysis_can_show_diagnostics_but_stays_failed(tmp_pat
     assert report.run.parents == ()
     assert "INPUT_IO" in report.read_bytes("report.html").decode()
     assert load_run(output / "evidence", allow_incomplete=True).manifest_sha256 == result.run.manifest_sha256
+
+
+@pytest.mark.parametrize(("status", "path", "code", "reason"), [
+    (RunStatus.FAILED, "report.json", 2, "REPORT_SOURCE_REQUIRED"),
+    (RunStatus.FAILED, "REPORT.JSON", 3, "REPORT_EVIDENCE_MISMATCH"),
+    (RunStatus.PARTIAL, "evidence/old/Report.Json", 3, "REPORT_EVIDENCE_MISMATCH"),
+    (RunStatus.FAILED, "report.html", 3, "REPORT_EVIDENCE_MISMATCH"),
+    (RunStatus.PARTIAL, "roles/after/Archive.HTML", 3, "REPORT_EVIDENCE_MISMATCH"),
+    (RunStatus.PARTIAL, "notes/result.HtM", 3, "REPORT_EVIDENCE_MISMATCH"),
+])
+def test_report_refuses_previous_report_artifacts_in_resealed_failure(
+    tmp_path, capsys, monkeypatch, status, path, code, reason,
+):
+    failed = analysis.analyze_run(snapshot=tmp_path / "missing.snapshot.json", setup=SETUP, out=tmp_path / "failed")
+    stale = b'{"source_status":"COMPLETE"}' if path.casefold().endswith(".json") else b"<html>Old success</html>"
+    repackaged = _republish(failed.run, tmp_path / "with-previous-report", status=status,
+                           files={path: stale, "copper-witness.json": WITNESS.read_bytes()})
+    assert load_run(repackaged.directory, allow_incomplete=True) == repackaged
+    original = _publication_bytes(repackaged)
+    monkeypatch.setattr(report, "render", _never)
+    output = tmp_path / "no-report"
+    actual_code, summary = _report(capsys, repackaged, output)
+    assert (actual_code, summary["status"]) == (code, "FAILED") and _codes(summary) == {reason}
+    assert not any((output / name).exists() for name in ("report.html", "report.json", "evidence"))
+    assert _publication_bytes(repackaged) == original
 
 
 @pytest.fixture

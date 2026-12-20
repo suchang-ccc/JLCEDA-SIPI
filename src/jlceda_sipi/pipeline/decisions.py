@@ -167,6 +167,11 @@ def _has_copper_witness(files: Iterable[str]) -> bool:
     return any(name.rsplit("/", 1)[-1].casefold() == "copper-witness.json" for name in files)
 
 
+def _has_report_outputs(files: Iterable[str]) -> bool:
+    basenames = (name.rsplit("/", 1)[-1].casefold() for name in files)
+    return any(name == "report.json" or name.endswith((".html", ".htm")) for name in basenames)
+
+
 def _display_hashes(run: LoadedRun) -> dict[str, str]:
     return {item.path: item.sha256 for item in run.run.artifacts
             if item.path in _DISPLAY_FILES or item.path.startswith("sections/")}
@@ -803,12 +808,16 @@ def report_run(*, run: Path, out: Path, source_root: Iterable[Path] = ()) -> _Re
 
     def work(state: _Publication) -> None:
         source = _open(run, "/run", allow_incomplete=True)
-        if "report.json" in _paths(source):
+        files = _paths(source)
+        if "report.json" in files:
             analysis._fail(2, Stage.REPORT, "REPORT_SOURCE_REQUIRED", "/run",
                            "Select the source evidence run, not an existing report package")
+        complete = source.run.status == RunStatus.COMPLETE
+        if not complete and _has_report_outputs(files):
+            analysis._fail(3, Stage.REPORT, "REPORT_EVIDENCE_MISMATCH", "/run",
+                           "Failure evidence must not include a previous report marker or HTML page")
         _verify_report_source(source)
         html = render(source)
-        complete = source.run.status == RunStatus.COMPLETE
         if not complete:
             # Verify the original byte copy before publishing any report files.
             # A failed run cannot be a K03 parent.
