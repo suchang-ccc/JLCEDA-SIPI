@@ -14,9 +14,21 @@ def _checked(operation, path, *args, **kwargs):
     try:
         return operation(*args, **kwargs)
     except ContractError as exc:
-        # The contract may report input-controlled keys, IDs or values. Do not
-        # include them in diagnostics from this source boundary.
-        reject(exc.diagnostics.items[0].code, "Invalid native copper evidence or binding", path)
+        code = exc.diagnostics.items[0].code
+    # Leave the handler before raising: a hidden context can still carry the
+    # contract's input-controlled keys, IDs or values.
+    reject(code, "Invalid native copper evidence or binding", path)
+
+
+def _source_documents(pcb_bytes, states):
+    try:
+        return documents(BytesIO(pcb_bytes), "PCB source", state_records=states, strict_numbers=True)
+    except ContractError as exc:
+        # With this fixed label, documents reports only fixed text and a line
+        # number. Its exception context may hold the undecoded bytes or JSON.
+        issue = exc.diagnostics.items[0]
+        code, message = issue.code, issue.message
+    reject(code, message)
 
 
 def _pours(records, raw):
@@ -90,7 +102,7 @@ def verify_copper_source(
         reject("UNSUPPORTED_SERIALIZER", "Native POURED evidence is supported only for 4.1.128", "/editor_version")
 
     states = {}
-    docs = documents(BytesIO(pcb_bytes), "PCB source", state_records=states, strict_numbers=True)
+    docs = _source_documents(pcb_bytes, states)
     doc = next((item for item in docs if item.uuid == pcb_uuid), None)
     if doc is None:
         reject("PCB_BINDING_MISMATCH", "Selected UUID does not identify a PCB document", "/pcb_uuid")
@@ -109,7 +121,7 @@ def verify_copper_source(
         # encoding differentiates int, float and signed float zero. Encoded
         # arrays also preserve region, subpath and command-token order.
         claimed = _checked(copper.dumps, "", expected, indent=None)
-        if claimed != copper.dumps(witness, indent=None):
+        if claimed != _checked(copper.dumps, "", witness, indent=None):
             reject("COPPER_WITNESS_MISMATCH", "Witness differs from the selected PCB evidence and its pins")
         return expected
     return witness

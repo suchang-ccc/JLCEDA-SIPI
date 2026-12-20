@@ -112,6 +112,17 @@ def test_sidecar_content_must_independently_match_source_not_merely_ids(raw, cha
         verify_copper_source(_SOURCE, raw, **pins, expected=changed)
 
 
+def test_invalid_expected_witness_does_not_expose_contract_error(raw):
+    pins = _pins(_SOURCE, raw)
+    witness = verify_copper_source(_SOURCE, raw, **pins)
+    invalid = replace(witness, coverage="invented-private-coverage")
+    with pytest.raises(ContractError, match="INVALID_FIELD") as fault:
+        verify_copper_source(_SOURCE, raw, **pins, expected=invalid)
+    assert "invented-private-coverage" not in dumps(fault.value.diagnostics)
+    assert fault.value.__context__ is None and fault.value.__cause__ is None
+    assert verify_copper_source(_SOURCE, raw, **pins, expected=witness) is witness
+
+
 def test_independent_pcb_uuid_and_exact_byte_pins_are_required(raw):
     pins = _pins(_SOURCE, raw)
     for uuid, error in (("missing", "PCB_BINDING_MISMATCH"), ("other-pcb", "SOURCE_CHANGED")):
@@ -160,6 +171,7 @@ def test_reject_unsupported_or_unbound_active_native_records(raw, old, new, erro
     with pytest.raises(ContractError, match=error) as fault:
         verify_copper_source(changed, matching_revision, **_pins(changed, matching_revision))
     assert "C:/invented/private-file" not in dumps(fault.value.diagnostics)
+    assert fault.value.__context__ is None and fault.value.__cause__ is None
 
 
 @pytest.mark.parametrize(("needle", "bad"), [
@@ -167,12 +179,18 @@ def test_reject_unsupported_or_unbound_active_native_records(raw, old, new, erro
     (b',-90,1,-1.25', b',-90,1,-1e-900'),
     (b'"strokeWidth":1.5', b'"strokeWidth":NaN'),
     (b'"strokeWidth":1.5', b'"strokeWidth":1.5,"strokeWidth":1.5'),
+    (b'"strokeWidth":1.5', b'"invented-private-fragment":'),
+    (b'"strokeWidth":1.5', b'"invented-private-fragment":"\xff"'),
 ])
-def test_native_decoder_rejects_duplicate_keys_and_nonrepresentable_numbers(raw, needle, bad):
+def test_native_decoder_rejects_bad_records_without_exposing_parser_error(raw, needle, bad):
     altered = _SOURCE.replace(needle, bad)
     assert altered != _SOURCE
-    with pytest.raises(ContractError, match=r"BAD_RECORD.*PCB source:[0-9]+: malformed record"):
+    with pytest.raises(ContractError, match="BAD_RECORD") as fault:
         verify_copper_source(altered, raw, **_pins(altered, raw))
+    diagnostic, = fault.value.diagnostics.items
+    line = _SOURCE.count(b"\n") + 1
+    assert diagnostic.message == f"PCB source:{line}: malformed record"
+    assert fault.value.__context__ is None and fault.value.__cause__ is None
 
 
 def test_layer_fill_is_rejected_even_if_not_represented_in_raw(raw):
