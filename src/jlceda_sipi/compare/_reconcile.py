@@ -49,6 +49,14 @@ def _verified(run: LoadedRun, path: str) -> LoadedRun:
     return verified
 
 
+def _verified_comparison_input(run: LoadedRun, path: str) -> LoadedRun:
+    verified = _verified(run, path)
+    if any(item.path.rsplit("/", 1)[-1].casefold() == "copper-witness.json" for item in verified.run.artifacts):
+        fail("COPPER_WITNESS_NOT_COMPARABLE", path + "/copper-witness",
+             "Native copper attachments are failure evidence, not inputs to a completed comparison")
+    return verified
+
+
 def _limits(run: LoadedRun, path: str) -> Limits:
     original = record(run, "inputs/limits.json", Limits, path + "/inputs/limits")
     if present(run, "limits.json") and original != record(run, "limits.json", Limits, path + "/limits"):
@@ -86,7 +94,7 @@ def comparison_key(
     and prediction use the original analysis, without ``baseline``. Incompatible
     geometry raises ``ContractError`` instead of yielding a permissive key.
     """
-    observed = analysis(_verified(analysis_run, "/analysis"), _verified(capture_run, "/capture"),
+    observed = analysis(_verified_comparison_input(analysis_run, "/analysis"), _verified(capture_run, "/capture"),
                         "/analysis", normalize)
     limits = normalize_limits(limits)
     base = observed.snapshot if baseline is None else baseline
@@ -363,11 +371,17 @@ def reconcile(
         if (len({item.id for item in all_refs}) != len(all_refs)
                 or len({item.manifest_sha256 for item in all_refs}) != len(all_refs)):
             fail("ACTUAL_NOT_INDEPENDENT", "/after", "Comparison roles and capture/analysis runs must be distinct")
-        before = AnalysisEvidence(_verified(before.role, "/before"), _verified(before.analysis, "/before/analysis"),
-                                  _verified(before.capture, "/before/capture"))
-        after = AnalysisEvidence(_verified(after.role, "/after"), _verified(after.analysis, "/after/analysis"),
-                                 _verified(after.capture, "/after/capture"))
-        prediction = _verified(prediction, "/prediction")
+        before = AnalysisEvidence(
+            _verified_comparison_input(before.role, "/before"),
+            _verified_comparison_input(before.analysis, "/before/analysis"),
+            _verified(before.capture, "/before/capture"),
+        )
+        after = AnalysisEvidence(
+            _verified_comparison_input(after.role, "/after"),
+            _verified_comparison_input(after.analysis, "/after/analysis"),
+            _verified(after.capture, "/after/capture"),
+        )
+        prediction = _verified_comparison_input(prediction, "/prediction")
         base = analysis(before.analysis, before.capture, "/before", normalize)
         actual = analysis(after.analysis, after.capture, "/after", normalize)
         _check_role(before, base, "/before")

@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from math import isfinite
+from ntpath import isreserved
 import re
 
 from jlceda_sipi.channel.network import evaluate
@@ -20,6 +21,18 @@ from ._geometry import checked, fail, ids
 
 
 _HEX = re.compile(r"[0-9a-f]{64}")
+# The successful K04 v1 capture profile, not the generic K03 run format.
+# K03 binds bytes but would also accept newly sealed, unqualified attachments.
+_CAPTURE_FILES = frozenset({
+    "capture.json", "raw.json", "snapshot.json", "diagnostics.json",
+    "inputs/raw.json", "inputs/selection.json", "inputs/overrides.json",
+})
+_CAPTURE_FIELDS = frozenset({
+    "version", "mode", "board_uuid", "board_file", "board_id", "revision",
+    "editor_version", "input_sha256", "before", "after",
+})
+_SOURCE_HASH_FIELDS = frozenset({"index_sha256", "board_sha256"})
+_PCB_PATH = re.compile(r"pcb/[^/\\:\x00-\x1f]+[.]epcb2", re.IGNORECASE)
 NormalizationReplay = Callable[[RawBoard, bytes], Snapshot | Diagnostics]
 
 
@@ -161,17 +174,27 @@ def _capture(
     run: LoadedRun, snapshot: Snapshot, snapshot_bytes: bytes, path: str,
     normalize: NormalizationReplay | None,
 ) -> Capture:
-    data = document(run, "capture.json", path + "/capture")
-    if data.get("mode") != "live" or run.run.parents or run.run.adapter_version is None:
-        fail("LIVE_CAPTURE_REQUIRED", path + "/capture", "Expected a completed independent K04 live capture")
+    at = path + "/capture"
+    meta = run.run
+    if (meta.parents or meta.scope != "selected-path" or meta.adapter_version != "d01-read-v1"
+            or meta.worst_point is not None or meta.decision is not None):
+        fail("LIVE_CAPTURE_REQUIRED", at, "Expected a completed independent K04 v1 live capture")
+    if {item.path for item in meta.artifacts} != _CAPTURE_FILES:
+        fail("CAPTURE_ARTIFACTS_MISMATCH", at, "Expected exactly the successful K04 v1 capture artifacts")
+    data = document(run, "capture.json", at)
+    if data.keys() != _CAPTURE_FIELDS or data["mode"] != "live":
+        fail("LIVE_CAPTURE_REQUIRED", at, "Expected a K04 v1 live capture marker")
     raw_bytes = read(run, "inputs/raw.json", path + "/capture/inputs/raw")
     if raw_bytes != read(run, "raw.json", path + "/capture/raw"):
         fail("CAPTURE_INPUT_MISMATCH", path + "/capture/raw", "Capture raw output differs from its input bytes")
     raw = record(run, "inputs/raw.json", RawBoard, path + "/capture/inputs/raw")
     selection = record(run, "inputs/selection.json", Selection, path + "/capture/inputs/selection")
     overrides = read(run, "inputs/overrides.json", path + "/capture/inputs/overrides")
+    if meta.diagnostics.items != tuple(dict.fromkeys(raw.diagnostics.items)):
+        fail("CAPTURE_DIAGNOSTICS_MISMATCH", at + "/diagnostics",
+             "Capture diagnostics must match the deduplicated raw diagnostics")
     if (raw.kind != "jlceda-cli" or snapshot.source.kind != "jlceda-cli"
-            or selection != raw.selection or selection != run.run.selection
+            or selection != raw.selection or selection != meta.selection
             or selection.pair != snapshot.pair):
         fail("CAPTURE_PROVENANCE_MISMATCH", path + "/capture",
              "Synthetic inputs and unbound P/N selections are not evidence of live acquisition")
@@ -189,12 +212,11 @@ def _capture(
     if read(run, "snapshot.json", path + "/capture/snapshot") != snapshot_bytes:
         fail("ANALYSIS_CAPTURE_MISMATCH", path + "/snapshot", "Analysis must retain the capture snapshot bytes")
     source, after = data.get("before"), data.get("after")
-    if (type(source) is not dict or source != after
-            or not all(is_sha(source.get(name)) for name in ("index_sha256", "board_sha256"))):
+    if (type(source) is not dict or source.keys() != _SOURCE_HASH_FIELDS or source != after
+            or not all(is_sha(value) for value in source.values())):
         fail("CAPTURE_SOURCE_UNSTABLE", path + "/capture/before", "Expected identical source hashes before and after capture")
     board, uuid = data.get("board_file"), data.get("board_uuid")
-    if (not isinstance(board, str) or not board
-            or "\\" in board or ":" in board or any(p in ("", ".", "..") for p in board.split("/"))
+    if (not isinstance(board, str) or _PCB_PATH.fullmatch(board) is None or isreserved(board.split("/", 1)[1])
             or not isinstance(uuid, str) or not uuid.strip()):
         fail("CAPTURE_BOARD_UNBOUND", path + "/capture", "Expected a relative PCB path and its document identity")
     # Capture hashes the on-wire v1 document; don't re-encode its mm values
