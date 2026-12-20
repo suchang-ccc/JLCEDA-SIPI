@@ -9,6 +9,7 @@ from io import StringIO
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -16,7 +17,7 @@ from jlceda_sipi.channel import network
 from jlceda_sipi.cli import main
 from jlceda_sipi.contracts import (
     Diagnostics, MeshPolicy, Polygon, RawBoard, Response, RunStatus, SectionResult, SectionStatus,
-    Setup, Snapshot, dumps, loads, to_document,
+    Setup, Snapshot, copper, dumps, loads, to_document,
 )
 from jlceda_sipi.pipeline import analysis
 from jlceda_sipi.report import render
@@ -335,10 +336,69 @@ class FakeReadOnlyTransport:
         return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "value": result}).encode())
 
 
-def _capture(capsys, index, selection, overrides, out, *, board_uuid="doc-b"):
+class FakeReadOnlyNativeTransport(FakeReadOnlyTransport):
+    """Invented native PCB records and API response for the real D01 verifier."""
+
+    def __init__(self, project, raw):
+        super().__init__(project, raw)
+        records = []
+
+        def record(kind, id_, **fields):
+            records.append(f'{json.dumps({"type": kind, "id": id_})}||{json.dumps(fields)}|\n')
+
+        stack = self.result["stack"]
+        stack["unit"] = "mil"
+        for row, role, thickness in zip(stack["layers"], ("TOP", "SUBSTRATE", "BOTTOM"), (1.4, 4.0, 1.4), strict=True):
+            layer = row["layerId"]
+            row.update(layerType=role, thickness=thickness)
+            record("LAYER", json.dumps(["LAYER", layer]), layerId=layer, layerType=role, use=True)
+            record("LAYER_PHYS", json.dumps(["LAYER_PHYS", layer]),
+                   **{key: row[key] for key in ("thickness", "permittivity", "zIndex")})
+        for ref in ("J1", "J2"):
+            record("COMPONENT", f"fixture-{ref}", x=0, y=0)
+            record("ATTR", f"ref-{ref}", key="Designator", parentId=f"fixture-{ref}", value=ref)
+        for pad in self.result["pads"]:
+            ref, number = pad["endpoint"].split(".")
+            parent, local = f"fixture-{ref}", f"land-{number}"
+            pad["id"] = parent + local
+            record("PAD_NET", json.dumps(["PAD_NET", parent, number, local]), padNet=pad["net"])
+        self.regions = [
+            {"id": "unverified-copper", "fill": True, "strokeWidth": 0,
+             "path": [[-20, -10, "L", 120, -10, 120, 10, -20, 10, -20, -10]]},
+            {"id": "test-stroke", "fill": False, "strokeWidth": 1.5,
+             "path": [[-0.0, 2, "ARC", 90, 0, 3, "L", 2, 4]]},
+        ]
+        pour, = self.result["pours"]
+        record("POUR", pour["parent_id"], layerId=pour["layer"], netName=pour["net"])
+        record("POURED", json.dumps(["POURED", pour["parent_id"]]), pourFill=self.regions)
+        pour["fills"] = [
+            dict(id=row["id"], solid=row["fill"], width=row["strokeWidth"], paths=row["path"])
+            for row in self.regions
+        ]
+        self.pcb = project.parent / "pcb/b.epcb2"
+        source = self.result["source"] + "".join(records)
+        self.pcb.write_bytes(source.encode("utf-8"))
+        self.result.update(version="4.1.128", source=source, source_after=source)
+
+
+@pytest.fixture
+def native_capture(tmp_path, monkeypatch):
+    raw = _raw_board_test_fixture()
+    index = _fake_project(tmp_path / "project", raw)
+    selection = _input_file(tmp_path / "selection.json", raw.selection)
+    overrides = _input_file(tmp_path / "overrides.json", OPTIONS)
+    fake = FakeReadOnlyNativeTransport(index, raw)
+    monkeypatch.setattr(subprocess, "run", fake)
+    monkeypatch.setattr(analysis, "solve", _unexpected)
+    monkeypatch.setattr(analysis.channel, "evaluate", _unexpected)
+    return index, selection, overrides, fake
+
+
+def _capture(capsys, index, selection, overrides, out, *, board_uuid="doc-b", with_copper_witness=False):
+    flags = ("--with-copper-witness",) if with_copper_witness else ()
     return _command(capsys, "capture", "--session", "fixture-session", "--project", index,
                     "--board-uuid", board_uuid, "--board-file", "pcb/b.epcb2",
-                    "--selection", selection, "--overrides", overrides, "--out", out)
+                    "--selection", selection, "--overrides", overrides, "--out", out, *flags)
 
 
 @needs_geometry
@@ -349,6 +409,7 @@ def test_d01_read_only_transport_selects_explicit_board_and_preserves_unknown_pl
     overrides = _input_file(tmp_path / "overrides.json", OPTIONS)
     fake = FakeReadOnlyTransport(index, raw)
     monkeypatch.setattr(subprocess, "run", fake)
+    monkeypatch.setattr(analysis, "read_editor_with_copper", _unexpected)
     monkeypatch.setattr(analysis, "solve", _unexpected)
     monkeypatch.setattr(analysis.channel, "evaluate", _unexpected)
     source_files = (index, index.parent / "pcb/a.epcb2", index.parent / "pcb/b.epcb2")
@@ -371,7 +432,7 @@ def test_d01_read_only_transport_selects_explicit_board_and_preserves_unknown_pl
     assert [file_sha256(path) for path in source_files] == before
     captured = load_run(out, allow_incomplete=True)
     assert "UNKNOWN_PLANE" in _codes(captured)
-    assert "snapshot.json" not in _paths(captured) and "response.json" not in _paths(captured)
+    assert not {"snapshot.json", "response.json", "copper-witness.json"} & _paths(captured)
     assert captured.read_bytes("inputs/raw.json") == captured.read_bytes("raw.json")
     assert captured.read_bytes("inputs/overrides.json") == OPTIONS
     assert captured.read_bytes("inputs/selection.json") == selection.read_bytes()
@@ -385,6 +446,179 @@ def test_d01_read_only_transport_selects_explicit_board_and_preserves_unknown_pl
     code, _ = _analysis(capsys, rejected, "--capture", out)
     assert code == 3 and len(fake.calls) == 3
     assert _codes(load_run(rejected, allow_incomplete=True)) == {"INVALID_CAPTURE_PARENT"}
+
+
+@needs_geometry
+def test_opt_in_witness_hashes_one_read_and_remains_unusable_as_a_parent(tmp_path, capsys, monkeypatch, native_capture):
+    index, selection, overrides, transport = native_capture
+    sources = (index, transport.pcb, transport.pcb.with_name("a.epcb2"), selection, overrides)
+    before = {path: file_sha256(path) for path in sources}
+    default = tmp_path / "legacy-capture"
+    assert _capture(capsys, index, selection, overrides, default)[0] == 2
+    legacy = load_run(default, allow_incomplete=True)
+    expected_calls = transport.calls.copy()
+    assert [call[1] for call in expected_calls] == ["session", "invoke", "session"]
+    transport.calls.clear()
+    monkeypatch.setattr(analysis, "read_editor", _unexpected)
+
+    unsafe = index.parent / "must-not-be-created"
+    code, summary = _capture(capsys, index, selection, overrides, unsafe, with_copper_witness=True)
+    assert code == 2 and not unsafe.exists() and not transport.calls
+    assert summary["diagnostics"]["items"][0]["code"] == "UNSAFE_OUTPUT"
+    code, summary = _capture(capsys, index, selection, overrides, tmp_path / "wrong-board",
+                             board_uuid="doc-a", with_copper_witness=True)
+    assert code == 2 and not transport.calls and summary["diagnostics"]["items"][0]["code"] == "BOARD_MISMATCH"
+
+    out = tmp_path / "native-capture"
+    assert not (out / "manifest.json").exists()
+    code, summary = _capture(capsys, index, selection, overrides, out, with_copper_witness=True)
+    assert code == 2 and summary["status"] == "PARTIAL" and transport.calls == expected_calls
+    assert {path: file_sha256(path) for path in sources} == before
+    run = load_run(out, allow_incomplete=True)
+    assert _paths(run) == _paths(legacy) | {"copper-witness.json"}
+    assert run.run.diagnostics == legacy.run.diagnostics and _codes(run) == {"UNKNOWN_PLANE"}
+    assert not run.run.parents and run.run.comparison_key is None and run.run.worst_point is None
+    for name in ("raw.json", "capture.json", "inputs/raw.json", "inputs/selection.json", "inputs/overrides.json"):
+        assert run.read_bytes(name) == legacy.read_bytes(name)
+    raw = loads(RawBoard, run.read_bytes("raw.json"))
+    assert all(pour.fill_status == "unknown" and not pour.fills for pour in raw.pours)
+    sidecar = run.read_bytes("copper-witness.json")
+    witness = copper.loads(sidecar)
+    copper.validate_binding(witness, raw, pcb_uuid="doc-b", pcb_sha256=before[transport.pcb])
+    assert witness.coverage == "UNKNOWN" and witness.units == "native"
+    assert json.dumps(json.loads(sidecar)["pours"][0]["regions"]) == json.dumps(transport.regions)
+    manifest = json.loads((out / "manifest.json").read_bytes())
+    assert manifest["artifacts"]["copper-witness.json"] == sha256(sidecar).hexdigest()
+    assert summary["manifest_sha256"] == run.manifest_sha256
+    assert str(index) not in sidecar.decode() and "fixture-session" not in sidecar.decode()
+
+    code, repeated = _capture(capsys, index, selection, overrides, out, with_copper_witness=True)
+    assert code == 2 and repeated["diagnostics"]["items"][0]["code"] == "OUTPUT_EXISTS"
+    assert load_run(out, allow_incomplete=True).manifest_sha256 == run.manifest_sha256
+    with pytest.raises(StorageError, match="Incomplete runs"):
+        _ = run.ref
+    rejected = tmp_path / "rejected-witness-parent"
+    assert _analysis(capsys, rejected, "--capture", out)[0] == 3 and transport.calls == expected_calls
+    child = load_run(rejected, allow_incomplete=True)
+    assert _codes(child) == {"INVALID_CAPTURE_PARENT"} and not child.run.parents
+    assert not {"snapshot.json", "response.json"} & _paths(child)
+
+    (out / "copper-witness.json").write_bytes(sidecar + b" ")
+    with pytest.raises(StorageError, match="Missing or changed evidence"):
+        load_run(out, allow_incomplete=True)
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("wrong-pcb", "PCB_BINDING_MISMATCH"),
+    ("wrong-pcb-bytes", "PCB_BINDING_MISMATCH"),
+    ("wrong-raw", "RAW_BINDING_MISMATCH"),
+    ("bad-format", "UNSUPPORTED_VERSION"),
+    ("changed-pour", "POUR_BINDING_MISMATCH"),
+    ("effective-fill", "CONFLICTING_RAW_COPPER"),
+    ("source-changed", "SOURCE_CHANGED"),
+    ("no-witness", "INVALID_COPPER_WITNESS"),
+])
+def test_witness_contradiction_leaves_no_apparently_valid_capture(
+    tmp_path, capsys, monkeypatch, native_capture, change, reason,
+):
+    index, selection, overrides, transport = native_capture
+    live_reader = analysis.read_editor_with_copper
+    private_id = "C:/invented-private-id"
+
+    def inconsistent_capture_test_double(session, selected):
+        raw, witness = live_reader(session, selected)
+        if change == "wrong-pcb":
+            witness = replace(witness, pcb_uuid="doc-a")
+        elif change == "wrong-pcb-bytes":
+            witness = replace(witness, pcb_sha256=file_sha256(transport.pcb.with_name("a.epcb2")))
+        elif change == "wrong-raw":
+            witness = replace(witness, raw_sha256=sha256(b"other raw").hexdigest())
+        elif change == "bad-format":
+            witness = replace(witness, format="copper-witness/2")
+        elif change == "changed-pour":
+            witness = replace(witness, pours=(replace(witness.pours[0], id=private_id),))
+        elif change == "effective-fill":
+            polygon = Polygon(((-20, -10), (120, -10), (120, 10), (-20, 10)))
+            raw = replace(raw, pours=(replace(raw.pours[0], fill_status="known", fills=(polygon,)),))
+            witness = replace(witness, raw_sha256=copper.raw_sha256(raw))
+        elif change == "source-changed":
+            transport.pcb.write_bytes(transport.pcb.read_bytes() + b"\n")
+        elif change == "no-witness":
+            return raw
+        return raw, witness
+
+    monkeypatch.setattr(analysis, "read_editor_with_copper", inconsistent_capture_test_double)
+    monkeypatch.setattr(analysis, "read_editor", _unexpected)
+    monkeypatch.setattr(analysis, "normalize", _unexpected)
+    out = tmp_path / "bad-witness"
+    code, summary = _capture(capsys, index, selection, overrides, out, with_copper_witness=True)
+    assert code == 2 and summary["status"] == "FAILED"
+    assert [call[1] for call in transport.calls] == ["session", "invoke", "session"]
+    run = load_run(out, allow_incomplete=True)
+    assert _codes(run) == {reason}
+    assert _paths(run) == {"inputs/selection.json", "inputs/overrides.json", "diagnostics.json"}
+    assert private_id.encode() not in run.read_bytes("diagnostics.json")
+
+
+@pytest.mark.parametrize(("problem", "exit_code", "reason"), [
+    ("discovery", 2, "BAD_RECORD"),
+    ("read-io", 3, "CLI_UNAVAILABLE"),
+])
+def test_opt_in_failure_has_portable_diagnostics_and_no_fallback(
+    tmp_path, capsys, monkeypatch, native_capture, problem, exit_code, reason,
+):
+    index, selection, overrides, transport = native_capture
+    secret = "invented-private-file"
+    if problem == "discovery":
+        transport.pcb.with_name(secret + ".epcb2").write_bytes(b"invalid native document")
+    else:
+        def missing_cli_test_double(*args, **kwargs):
+            raise FileNotFoundError(secret)
+
+        monkeypatch.setattr(subprocess, "run", missing_cli_test_double)
+    monkeypatch.setattr(analysis, "read_editor", _unexpected)
+    monkeypatch.setattr(analysis, "normalize", _unexpected)
+    out = tmp_path / "failure"
+    code, summary = _capture(capsys, index, selection, overrides, out, with_copper_witness=True)
+    assert code == exit_code and summary["status"] == "FAILED"
+    run = load_run(out, allow_incomplete=True)
+    assert _codes(run) == {reason} and not transport.calls
+    assert _paths(run) == {"inputs/selection.json", "inputs/overrides.json", "diagnostics.json"}
+    assert secret.encode() not in run.read_bytes("diagnostics.json")
+
+
+def test_witness_run_rejects_even_an_unexpected_valid_snapshot(tmp_path, capsys, monkeypatch, native_capture):
+    index, selection, overrides, _ = native_capture
+    observed = []
+
+    def unsupported_snapshot_test_double(raw, options):
+        observed.append(dumps(raw).encode())
+        return loads(Snapshot, NECK.read_bytes())
+
+    monkeypatch.setattr(analysis, "normalize", unsupported_snapshot_test_double)
+    out = tmp_path / "unsafe-snapshot"
+    code, summary = _capture(capsys, index, selection, overrides, out, with_copper_witness=True)
+    assert code == 2 and summary["status"] == "PARTIAL"
+    run = load_run(out, allow_incomplete=True)
+    assert observed == [run.read_bytes("raw.json")] and _codes(run) == {"COPPER_COVERAGE_UNVERIFIED"}
+    assert "copper-witness.json" in _paths(run) and "snapshot.json" not in _paths(run)
+    assert not run.run.parents and run.run.comparison_key is None
+
+
+def test_capture_help_and_version_do_not_load_heavy_modules():
+    result = subprocess.run([sys.executable, "-I", "-c", """
+import sys
+from jlceda_sipi.cli import main
+for args in (["capture", "--help"], ["--version"]):
+    try:
+        main(args)
+    except SystemExit as exc:
+        assert exc.code == 0
+assert not {"numpy", "scipy", "shapely", "jsonschema", "jlceda_sipi.pipeline.analysis"} & sys.modules.keys()
+"""], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    help_text = " ".join(result.stdout.split())
+    assert "--with-copper-witness" in help_text and "does not certify coverage" in help_text
 
 
 @needs_geometry
@@ -452,9 +686,18 @@ def test_complete_capture_parent_is_offline_and_cannot_hide_a_changed_raw_plane(
     writer.finish(replace(parent.run, id="inconsistent-test-parent", artifacts=()))
     assert load_run(forged_path).run.status is RunStatus.COMPLETE
 
+    extra_path = tmp_path / "complete-with-unexpected-witness"
+    writer = RunWriter(extra_path)
+    for path in sorted(_paths(parent) - {"diagnostics.json"}):
+        writer.write_bytes(path, parent.read_bytes(path))
+    witness = EXAMPLES / "contracts/synthetic-copper-witness.v1.json"
+    writer.write_bytes("copper-witness.json", witness.read_bytes())
+    writer.finish(replace(parent.run, id=extra_path.name, artifacts=()))
+    assert load_run(extra_path).run.status is RunStatus.COMPLETE
+
     monkeypatch.setattr(analysis, "solve", _unexpected)
     monkeypatch.setattr(analysis.channel, "evaluate", _unexpected)
-    for attempted in (forged_path, offline_path):
+    for attempted in (forged_path, offline_path, extra_path):
         rejected_path = tmp_path / f"rejected-{attempted.name}"
         code, _ = _analysis(capsys, rejected_path, "--capture", attempted)
         rejected = load_run(rejected_path, allow_incomplete=True)

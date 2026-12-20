@@ -3,7 +3,7 @@
 离线复跑（Python 3.13，JS 测试另需 Node.js）：
 
 ```powershell
-python -m pytest -q tests/adapters
+python -m pytest -q tests/adapters tests/contracts
 node --test tests/adapters/read.test.mjs
 ```
 
@@ -22,6 +22,19 @@ node --test tests/adapters/read.test.mjs
 仅略过有明确角色、零厚度且无物性参数的丝印/助焊占位及无材料的零厚度阻焊；有效顶/底面阻焊按物理层序保留为介质，缺参数记诊断，不填默认值。无法分类或表示的实体层拒绝。当前不能确认盲/埋孔和未知圆弧编码。大工程二次读取全量源码、逐器件查询的耗时与内存未测。
 
 `RawBoard` 不是导通或参考面结论。矩形无孔贴片才按 API 返回的尺寸和中心生成焊盘轮廓；编辑器可能量化这些值，其余焊盘保留身份并诊断。`POURED` 和已核对源码中的 `LAYER_FILL` 保留层、网络、父 ID 和图元关联；未标定的坐标、极性、热焊描边或缓存新鲜度不能作为 v1 参考面多边形，故 `fills` 留空、`fill_status` 为 `unknown`。D03/D04 不能用中心点代替接触或用这些记录证明覆盖，须补证或拒绝；无内电层证据也会诊断。D02 仍须独立标定比例、方向和实铺，REF-04 双板实采未授权，G01 仍待 D02/V03。
+
+## 可选附证（D01 → D04）
+
+- `capture_with_copper(session, selection) -> (raw, witness)` 先做一次原有只读采集，再按同一 `Board` 的 PCB 字节摘要重读该文件提取附证。无第二次编辑器调用。`capture(session, selection)` 的返回、检查与支持范围不变；没有 `copper-witness/1` 输入的 CLI、JS、D02/K04/K05 无需迁移。
+- 新入口采集失败时只发布固定原因码、已知字段范围及恢复建议，不带旧诊断中的路径、记录名、图元 ID、传输自报版本或方法。脚本未定义的错误码折为 `CAPTURE_FAILED`。旧 `capture` 保留原本供本地排障的诊断；这项脱敏也不适用于采集成功时返回的 `raw` 和 `witness`，分享前仍须审核。
+- 离线入口 `verify_copper_source(pcb_bytes, raw, *, pcb_uuid, pcb_sha256, raw_sha256, expected=None)` 不读工程或归档文件，不调用 CLI 或编辑器。三个固定值在读取附证**之前**从同一组可信采集/归档取得：显式 PCB 文档 UUID、PCB 字节 SHA-256、K02 定义的 RawBoard v1 规范内容 SHA-256。必须提供已经锁定的 `RawBoard`；仅存附证或仅有 `input_sha256` 不够。文件摘要不是 RawBoard 规范摘要，`input_sha256` 也不能从 v1 投影反解。传入已加载的 `expected` 才是复核既有附证；未传则从原件重建一个附证。
+- 离线核验失败保留固定原因码、受限字段或原件行号，不附带可能含原始数据的契约或解码异常链。这只约束返回的诊断和异常链，不隔离进程内存，也不保证回溯局部变量脱敏。
+- 只支持报告为 `4.1.128` 的普通 `POURED`。按 `DOCHEAD` UUID 选最后有效状态并比较逻辑修订；不借用其他文档、历史覆盖记录或已删除的内电层。磁盘复合键的父记录须与 RawBoard 一一对应，且层、网、区域/采集告警匹配。磁盘键绑定的是父 ID；独立 API 图元 ID（可与父不同）来自已经锁定的 RawBoard，不是从磁盘猜出的。缓存行按 API ID 排序；同一缓存内的区域、子路径和命令保持磁盘原序，保留整数/浮点及浮点 `-0.0`，不通过 JS 的数值投影重建。若有 `expected`，完整内容须严格相同。
+- 活动 `LAYER_FILL`（即使 RawBoard 没有对应行）、混合表示、孤儿、冲突或重复身份、未支持的缓存字段/路径、数字下溢和 JSON 重键拒绝，抛阻断性 `ContractError`。没有缓存的 `POUR` 边框不会转成附证。成功仍只证明磁盘缓存及其与采集的绑定；比例、轴、极性、新鲜度均未确认，覆盖仍是 `UNKNOWN`。D04 可把未改动的 `raw` 交给 `normalize`，不能因此补 `fills`、移除 `UNKNOWN_PLANE` 或推进正式验收。
+
+`test_copper_source.py` 用合成多文档 PCB 日志复查不同父/图元 ID、已覆盖和已删除记录、弧/多子路径/描边、严格数字和受篡改附证；`test_capture.py` 用 `FakeCLI` 测单次调用、旧接口不变、采集后换文件的拒绝及原件/传输错误脱敏。两者均不需要 B01/D02 工程、编辑器或硬件。
+
+另用归档原字节做过**离线**烟测：从 `571cc3f` 取 A 的 `.epcb2`，从 `8193831` 取 `examples/captures/A/{capture.json,raw.json,poured-source.json}`。先用 `capture.json` 核验 `raw.json` 文件摘要，从已验证 RawBoard 算规范摘要 `00f9b93b717e3fa74cf5551f4afb5719d2e453a6dddca0eb731391584d5a0017`；UUID 和 PCB 摘要来自同一 `capture.json`，不取自附证。1 条 POURED 的 5 个区域、6 条原生子路径和归档 `native_atoms` 对应原文严格匹配；`coverage=UNKNOWN`。取 Git 内容须保留原字节（例如 Python `subprocess.check_output(["git", "show", "<提交>:<路径>"])`），不能用会重编码或换行的输出重定向。这不是新一次现场采集。
 
 ## 公开 A 板冒烟证据
 
