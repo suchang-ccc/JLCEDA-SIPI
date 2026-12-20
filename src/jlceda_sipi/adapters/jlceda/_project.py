@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -65,9 +66,21 @@ def _check_strings(value):
             _check_strings(item)
 
 
-def decode(text):
+def _decimal(text):
+    _number(text)  # Keep the same lexical and float64 range checks.
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        pass
+    else:
+        if value.is_finite():
+            return value
+    raise ValueError("decimal outside the supported range")
+
+
+def decode(text, *, exact_decimals=False):
     value = json.loads(text, object_pairs_hook=_object, parse_int=_integer,
-                       parse_float=_number, parse_constant=_number)
+                       parse_float=_decimal if exact_decimals else _number, parse_constant=_number)
     _check_strings(value)
     return value
 
@@ -104,7 +117,7 @@ def _required(obj, key):
 
 
 def documents(records: Iterable[bytes], label: str, *, state_records=None,
-              allow_missing_meta=False, single_document=False) -> tuple[Document, ...]:
+              allow_missing_meta=False, single_document=False, observe=None) -> tuple[Document, ...]:
     # Logical state is keyed by (type, id), not by ticket or file position.
     # Only retain a digest per live atom, including objects unknown to v1.
     found = []
@@ -178,6 +191,10 @@ def documents(records: Iterable[bytes], label: str, *, state_records=None,
         except (ValueError, RecursionError):
             pass
         else:
+            if observe is not None:
+                # Optional observer for embedded documents. It sees validated
+                # record boundaries without participating in PCB identity.
+                observe(kind, header, data, payload)
             continue
         # JSONDecodeError and Unicode errors can hold the original input.
         reject("BAD_RECORD", f"{label}:{number}: malformed record")
