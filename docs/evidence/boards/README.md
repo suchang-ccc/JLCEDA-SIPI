@@ -167,3 +167,38 @@ V03 源归档和按上文方法生成的 B02 夹具均可从任意目录显式�
 `515aedf` 的记录显示原回放仍为 8 例 / 22 次调用，两次无采集父的比较仍退出 4 /
 `LIVE_CAPTURE_REQUIRED`。本修正未改动原回放入口。修后两组 HTML 变异探针均接受原样报告、拒绝
 夹带结论的报告；专项 50 项通过，正常开发对照仍为 16 次调用，stdout SHA-256 与上文一致。
+
+### 同板身份与独立修订（显式对照）
+
+```powershell
+& $jointPython -I -B -X utf8 docs/evidence/boards/g05_compare.py --fixtures $fixtures --identity-controls
+```
+
+此入口只取固定 B0/B1 与同一组 Setup、Mesh、补参和工艺限制。`V03-G05-D01-IDENTITY-IN-MEMORY-TEST-DOUBLE`
+独立按 D01 的配方计算 `board_id`：对 `[工程 UUID, 相对 PCB 路径, PCB 文档 UUID]` 的紧凑
+ASCII 转义 JSON 做 SHA-256。绝对工程目录、显示名和几何不参与板身份。D02 的 A 跨副本记录
+仅证实该次复制的 `board_id` 及其相关投影摘要变化，不表明另一个副本能直接参与同板复验。
+
+只在 D01 发现和读取边界使用替身，所有 `capture`、`analyze`、`optimize`、`compare` 仍走真实
+K04/K05/R01 和清单验证。这里的 `revision` 和 PCB 文件哈希是由固定夹具派生的替身标记，不是 D01
+解析的原生逻辑记录及文件字节。三种身份变化在相同 B1 几何和显示名下各只替换板身份三元组的一项，
+刻意保持替身修订和 PCB 字节标记不变；复用旧修订标记、却使用 B1 投影也是用于隔离拒因的构造，
+不表示现场 D01 会产生这些组合。整个运行不创建原生工程、不读编辑器、无子进程；采集形态的测试
+中间产物仅在自动清理的临时目录。输出只含稳定 JSON 摘要，无板名、UUID、工程路径或运行 ID。
+
+| B0 对照的实改角色输入 | 真实 CLI / R01 结果 |
+|---|---|
+| 三项身份不变；B1 修订、PCB 字节标记、投影和 RawBoard 均独立 | 退出 0，`COMPARABLE`，重算模型改善 `67.809824%` |
+| 同一 B1 分别仅变工程 UUID、仅变相对 PCB 路径、仅变文档 UUID | 各退出 4，`INCOMPARABLE` / `BOARD_IDENTITY_CHANGED` |
+| 同板 B1 使用 B0 的逻辑修订标记；另一个对照完全重复观察 B0 | 各退出 4，`INCOMPARABLE` / `ACTUAL_NOT_INDEPENDENT` |
+
+五次拒绝都精确定位 `/after/capture`，且发生在区段对齐前。每条分支使用独立采集和分析运行，
+核对嵌入比较角色的真实分析父、分析的真实采集父及预测的原版父，不允许以错父早退代替身份拒收。
+失败清单只保留诊断、比较记录和供检查的角色证据，不留改善率、最坏点、顶层成功快照或曲线。
+
+2026-12-20，Windows / Python 3.13.15，联合产品树 `21d89fc79c8d279af15c753e8bfa1a07d2354fed`：
+新入口 21 次 CLI 调用（16 次退出 0、5 次退出 4），同机两次 stdout 逐字节相同，SHA-256
+`84fc5b9183e017f5da91eec0567f362f8767acfab4f05dbe7b6a91d5e12bc4ea`。
+默认 G05 入口仍为 16 次调用，stdout 哈希不变；未修改原 8 例 / 22 调用的 `replay.py`。
+本树独立的 `tests/integration/test_boards.py` 46 项通过，包括固定字节及联合依赖预检、D01 配方
+（含非 ASCII 路径转义）和替身证据单变量核对。仍没有真实新版工程的独立重读或现场签核；不计正式 G05。

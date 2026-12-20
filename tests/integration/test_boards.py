@@ -4,14 +4,16 @@ from dataclasses import replace
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 from itertools import product
+import json
 from pathlib import Path
 
 import pytest
 
+from jlceda_sipi.adapters.jlceda import _project as d01_project
 from jlceda_sipi.channel.eye import evaluate_eye
 from jlceda_sipi.contracts import (
     Candidate, CandidateStatus, Decision, DecisionStatus, Diagnostic, Diagnostics, Diff, DiffStatus, MeshLevel,
-    MeshPolicy, Run, RunRef, RunStatus, SectionResult, SectionStatus, SectionValues, SegmentMatch, Selection, Setup,
+    MeshPolicy, RawBoard, Run, RunRef, RunStatus, SectionResult, SectionStatus, SectionValues, SegmentMatch, Selection, Setup,
     Snapshot, SnapshotSource, Stage, WorstPoint, loads,
 )
 from jlceda_sipi.report import render
@@ -386,26 +388,73 @@ def comparison_test_double():
     return Diff(DiffStatus.PLAN_MISMATCH, *keys, (), 0.25, 0.125, 0.125, 0.5, 0.5, diagnostics=Diagnostics(items))
 
 
-def test_g05_requires_fixed_index_before_entering_any_test_double(tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize("mode", ((), ("--identity-controls",)))
+def test_g05_requires_fixed_index_before_entering_any_test_double(tmp_path, capsys, monkeypatch, mode):
     fixtures = tmp_path / "not-b02"
     fixtures.mkdir()
     (fixtures / "fixture-inputs.json").write_bytes(b"{}")
     monkeypatch.setattr(g05, "_joint_api", lambda: None)  # No backend code should be reached.
     monkeypatch.setattr(g05, "_exercise", lambda *args: pytest.fail("unpinned fixture reached the control"))
-    assert g05.main(["--fixtures", str(fixtures)]) == 1
+    monkeypatch.setattr(g05, "_exercise_identity", lambda *args: pytest.fail("unpinned fixture reached the control"))
+    assert g05.main(["--fixtures", str(fixtures), *mode]) == 1
     messages = capsys.readouterr()
     assert messages.out == "" and "fixture-inputs.json: unexpected input SHA-256" in messages.err
     assert str(fixtures) not in messages.err
 
 
-def test_g05_rejects_missing_joint_dependencies_without_cli_execution(tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize("mode", ((), ("--identity-controls",)))
+def test_g05_rejects_missing_joint_dependencies_without_cli_execution(tmp_path, capsys, monkeypatch, mode):
     def unavailable(name):
         raise ModuleNotFoundError(name)
 
     monkeypatch.setattr(g05, "import_module", unavailable)
-    assert g05.main(["--fixtures", str(tmp_path)]) == 1
+    assert g05.main(["--fixtures", str(tmp_path), *mode]) == 1
     messages = capsys.readouterr()
     assert messages.out == "" and g05.JOINT_REQUIRED in messages.err and str(tmp_path) not in messages.err
+
+
+@pytest.mark.parametrize("field, value, recipe", (
+    (None, None, b'["project","pcb/\\u677f.epcb2","document"]'),
+    ("project_uuid", "other-project", b'["other-project","pcb/\\u677f.epcb2","document"]'),
+    ("relative_pcb_path", "pcb/renamed.epcb2", b'["project","pcb/renamed.epcb2","document"]'),
+    ("pcb_document_uuid", "other-document", b'["project","pcb/\\u677f.epcb2","other-document"]'),
+))
+def test_g05_identity_double_uses_all_three_d01_inputs_without_native_sources(tmp_path, field, value, recipe):
+    frozen_bytes = (replay.TEMPLATES / "raw-board.v1.json").read_bytes()
+    index = tmp_path / "not-a-project" / "ignored-index.eprj3"
+    baseline = g05._BoardIdentity("project", "pcb/板.epcb2", "document")
+    board0, raw0 = g05._identity_observation(d01_project, index, baseline, frozen_bytes)
+    identity = baseline if field is None else baseline._replace(**{field: value})
+    board, raw = g05._identity_observation(d01_project, index, identity, frozen_bytes)
+    assert raw.board_id == sha256(recipe).hexdigest()
+    assert (board.index, board.relative_path, board.document.uuid) == (
+        index, identity.relative_pcb_path, identity.pcb_document_uuid,
+    )
+    assert board.document.title == board0.document.title
+    assert (board.index_sha256, board.file_sha256, board.document.state_sha256) == (
+        board0.index_sha256, board0.file_sha256, board0.document.state_sha256,
+    )
+    assert (raw.board_id == raw0.board_id) == (raw.input_sha256 == raw0.input_sha256) == (field is None)
+    assert replace(raw, board_id=raw0.board_id, input_sha256=raw0.input_sha256) == raw0
+    assert raw.editor_version == g05.IDENTITY_TEST_DOUBLE and list(tmp_path.iterdir()) == []
+
+
+def test_g05_same_logical_revision_control_has_different_projection_and_pcb_byte_markers(tmp_path):
+    frozen = json.loads((replay.TEMPLATES / "raw-board.v1.json").read_bytes())
+    index = tmp_path / "not-a-project" / "ignored-index.eprj3"
+    board0, raw0 = g05._identity_observation(d01_project, index, g05._IDENTITY, replay.json_bytes(frozen))
+    frozen["lines"][0]["width"] *= 1.25
+    altered = replay.json_bytes(frozen)
+    board1, raw1 = g05._identity_observation(d01_project, index, g05._IDENTITY, altered)
+    stale, stale_raw = g05._identity_observation(
+        d01_project, index, g05._IDENTITY, altered, reused_revision=raw0.revision,
+    )
+    assert loads(RawBoard, altered).lines == stale_raw.lines == raw1.lines != raw0.lines
+    assert stale_raw.board_id == raw1.board_id == raw0.board_id
+    assert stale.document.state_sha256 == stale_raw.revision == raw0.revision != raw1.revision
+    assert len({stale_raw.input_sha256, raw1.input_sha256, raw0.input_sha256}) == 3
+    assert stale.file_sha256 == board1.file_sha256 != board0.file_sha256
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_g05_snapshot_requires_the_exact_stub_revision_and_cannot_pass_offline_verifier():

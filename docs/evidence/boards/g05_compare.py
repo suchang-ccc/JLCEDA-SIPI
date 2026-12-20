@@ -12,12 +12,15 @@ from runpy import run_path
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import patch
 
 JOINT_REQUIRED = "requires the installed K04/K05/R01 joint interpreter with the geometry extra"
 try:
     from jlceda_sipi import cli
-    from jlceda_sipi.contracts import Decision, Diff, Limits, RawBoard, Setup, Snapshot, SnapshotSource, loads, to_document
+    from jlceda_sipi.contracts import (
+        Decision, Diff, Limits, RawBoard, Setup, Snapshot, SnapshotSource, from_document, loads, to_document,
+    )
     from jlceda_sipi.storage import load_run
 
     replay = SimpleNamespace(**run_path(str(Path(__file__).with_name("replay.py"))))
@@ -28,6 +31,7 @@ except ImportError:
 
 CASES = ("B0", "Bwrong", "B1")
 TEST_DOUBLE = "V03-G05-D01-IN-MEMORY-TEST-DOUBLE"
+IDENTITY_TEST_DOUBLE = "V03-G05-D01-IDENTITY-IN-MEMORY-TEST-DOUBLE"
 DISPLAY = {"snapshot.json", "setup.json", "mesh.json", "section-index.json", "response.json",
            "sdd.csv", "tdr.csv", "eye.csv"}
 DIMENSION_CODE = "ACTUAL_DIMENSION_DIFFERS_FROM_PLAN"
@@ -73,12 +77,12 @@ def _joint_api():
     return analysis, project
 
 
-def frozen_b_inputs(fixtures):
-    sources, data = replay.fixture_inputs(fixtures, CASES)
+def frozen_b_inputs(fixtures, cases=CASES):
+    sources, data = replay.fixture_inputs(fixtures, cases)
     limits = loads(Limits, data["B0/limits.json"])
     replay.check_frozen_b_limits(limits)
     setup = loads(Setup, data["setup.json"])
-    boards = {case: loads(RawBoard, data[f"{case}/raw.json"]) for case in CASES}
+    boards = {case: loads(RawBoard, data[f"{case}/raw.json"]) for case in cases}
     for case, raw in boards.items():
         replay.require((raw.kind, raw.board_id, raw.revision) == ("synthetic", "synthetic:B02-board-B", case)
                        and raw.selection == setup.selection
@@ -120,6 +124,11 @@ def _d01_in_memory_test_double(invoke, root, analysis, project, case, frozen, da
     board_file = "pcb/test-double.epcb2"
     board = project.Board(index, board_file, project.Document(TEST_DOUBLE, TEST_DOUBLE, editor_result.revision, ()),
                           mark("index"), mark("board-bytes", raw_sha))
+    return _capture_with_d01_test_double(invoke, root, analysis, case, data, case, TEST_DOUBLE, board, editor_result)
+
+
+def _capture_with_d01_test_double(invoke, root, analysis, case, data, label, marker, board, editor_result):
+    index = board.index
     calls = []
 
     def discover_in_memory_test_double(path):
@@ -128,30 +137,31 @@ def _d01_in_memory_test_double(invoke, root, analysis, project, case, frozen, da
         return (board,)
 
     def read_in_memory_test_double(session, selection):
-        replay.require(session.session_id == TEST_DOUBLE and session.board == board and selection == frozen.selection,
+        replay.require(session.session_id == marker and session.board == board and selection == editor_result.selection,
                        "test double received an unexpected session, board or directed selection")
         calls.append("read")
         return editor_result
 
     with (patch.object(analysis, "discover", discover_in_memory_test_double),
           patch.object(analysis, "read_editor", read_in_memory_test_double)):
-        capture, _ = invoke(f"{case}-capture", "capture", session=TEST_DOUBLE, project=index, board_uuid=TEST_DOUBLE,
-                            board_file=board_file, selection=root / "inputs" / case / "selection.json",
+        capture, _ = invoke(f"{label}-capture", "capture", session=marker, project=index, board_uuid=board.document.uuid,
+                            board_file=board.relative_path, selection=root / "inputs" / case / "selection.json",
                             overrides=root / "inputs" / "overrides.json")
 
     source = SnapshotSource(editor_result.kind, editor_result.board_id, editor_result.revision,
                             editor_result.coordinates_unit, editor_result.editor_version, editor_result.input_sha256)
     hashes = {"index_sha256": board.index_sha256, "board_sha256": board.file_sha256}
     replay.require(calls == ["discover", "read", "discover"] and not index.parent.exists()
-                   and not capture.run.parents and capture.run.selection == frozen.selection
+                   and not capture.run.parents and capture.run.selection == editor_result.selection
                    and capture.run.adapter_version is not None
                    and capture.read_bytes("inputs/selection.json") == data[f"{case}/selection.json"]
                    and capture.read_bytes("inputs/overrides.json") == data["overrides.json"]
                    and capture.read_bytes("inputs/raw.json") == capture.read_bytes("raw.json")
                    and loads(RawBoard, capture.read_bytes("raw.json")) == editor_result
                    and json.loads(capture.read_bytes("capture.json")) == {
-                       "version": "1.0", "mode": "live", "board_uuid": TEST_DOUBLE, "board_file": board_file,
-                       "board_id": source.board_id, "revision": source.revision, "editor_version": TEST_DOUBLE,
+                       "version": "1.0", "mode": "live", "board_uuid": board.document.uuid,
+                       "board_file": board.relative_path, "board_id": source.board_id, "revision": source.revision,
+                       "editor_version": marker,
                        "input_sha256": source.input_sha256, "before": hashes, "after": hashes,
                    }, f"{case}: capture did not preserve this exact test-double observation")
     return capture, source
@@ -198,11 +208,12 @@ def _display(run):
             if name in DISPLAY or name.startswith("sections/")}
 
 
-def _comparison_diff(run, plan, before, after, *, comparable):
+def _comparison_diff(run, plan, before, after, *, comparable, identity_refusal=False, same_key=None):
     diff = loads(Diff, run.read_bytes("diff.json"))
+    same_key = comparable if same_key is None else same_key
     replay.require(run.run.parents == (diff.before, plan.ref, diff.after) and diff.prediction == plan.ref
                    and (diff.before.comparison_key == plan.ref.comparison_key)
-                   and (diff.after.comparison_key == diff.before.comparison_key) == comparable
+                   and (diff.after.comparison_key == diff.before.comparison_key) == same_key
                    and json.loads(run.read_bytes("comparison.json")) == {
                        "version": "1.0", "mode": "r01-reconciliation", "before_directory": "roles/before",
                        "after_directory": "roles/after", "prediction_argument": "--plan",
@@ -215,8 +226,9 @@ def _comparison_diff(run, plan, before, after, *, comparable):
                        and role.read_bytes("snapshot.json") == analysis.read_bytes("snapshot.json")
                        and json.loads(role.read_bytes("analysis-artifacts.json")) == _display(analysis),
                        f"{label}: embedded role is not bound to its own analysis")
-    replay.require(tuple((m.before_ids, m.after_ids) for m in diff.matches) ==
-                   tuple(((sid,), (sid,)) for sid in ("s1", "s2", "s3")), "wrong original-to-revised alignment")
+    expected = () if identity_refusal else tuple(((sid,), (sid,)) for sid in ("s1", "s2", "s3"))
+    replay.require(tuple((m.before_ids, m.after_ids) for m in diff.matches) == expected,
+                   "wrong original-to-revised alignment or identity gate allowed alignment")
     if comparable:
         replay.require(_display(run) == _display(after) and diff.actual_worst_rel_error == run.run.worst_point.deviation_rel,
                        "output displays stale prediction or another revision in place of the actual path")
@@ -456,42 +468,41 @@ def check_refusal(run, code, field, *, has_diff):
         check_no_improvement(loads(Diff, run.read_bytes("diff.json")))
 
 
-def _exercise(root, api, sources, data, boards, setup, limits):
+def _staged_invoker(root, data):
     inputs = root / "inputs"
     for name, content in data.items():
         replay.write_new(inputs / name, content)
-    count, identities = Counter(), set()
+    count, ids, manifests = Counter(), set(), set()
 
     def invoke(name, command, code=0, status="COMPLETE", **options):
         run, result = _invoke(root / name, command, code, status, **options)
-        replay.require(run.run.id not in identities, "commands published duplicate run identities")
-        identities.add(run.run.id)
+        replay.require(run.run.id not in ids and run.manifest_sha256 not in manifests,
+                       "commands published duplicate run identities or manifests")
+        ids.add(run.run.id)
+        manifests.add(run.manifest_sha256)
         count[code] += 1
         return run, result
 
-    caps, observations, paths, source_by_case = {}, {}, {}, {}
+    return invoke, count
 
-    def analyze(name, case, setup_file, setup_bytes):
-        capture, source = caps[case], source_by_case[case]
-        run, _ = invoke(name, "analyze", capture=capture.directory, setup=inputs / setup_file,
-                        mesh=inputs / "mesh.json")
-        replay.require(run.run.parents == (capture.ref,) and run.run.adapter_version == capture.run.adapter_version
-                       and run.read_bytes("snapshot.json") == capture.read_bytes("snapshot.json")
-                       and run.read_bytes("inputs/setup.json") == setup_bytes == (inputs / setup_file).read_bytes()
-                       and run.read_bytes("inputs/mesh.json") == data["mesh.json"]
-                       and json.loads(run.read_bytes("analysis.json")) ==
-                       {"version": "1.0", "mode": "capture-parent", "mesh_source": "file"},
-                       f"{name}: analysis is not bound to its exact capture, Setup and Mesh")
-        measures = replay.path_evidence(run, {**data, "setup.json": setup_bytes}, name,
-                                        replay.ACTIVE[case][0], captured_source=source)
-        return run, measures
 
-    for case in CASES:
-        caps[case], source_by_case[case] = _d01_in_memory_test_double(invoke, root, *api, case, boards[case], data)
-        observations[case], paths[case] = analyze(case, case, "setup.json", data["setup.json"])
+def _analyze_capture(invoke, inputs, data, *, name, case, capture, source, setup_file="setup.json", setup_bytes=None):
+    setup_bytes = data["setup.json"] if setup_bytes is None else setup_bytes
+    run, _ = invoke(name, "analyze", capture=capture.directory, setup=inputs / setup_file, mesh=inputs / "mesh.json")
+    replay.require(run.run.parents == (capture.ref,) and run.run.adapter_version == capture.run.adapter_version
+                   and run.read_bytes("snapshot.json") == capture.read_bytes("snapshot.json")
+                   and run.read_bytes("inputs/setup.json") == setup_bytes == (inputs / setup_file).read_bytes()
+                   and run.read_bytes("inputs/mesh.json") == data["mesh.json"]
+                   and json.loads(run.read_bytes("analysis.json")) ==
+                   {"version": "1.0", "mode": "capture-parent", "mesh_source": "file"},
+                   f"{name}: analysis is not bound to its exact capture, Setup and Mesh")
+    measures = replay.path_evidence(run, {**data, "setup.json": setup_bytes}, name,
+                                    replay.ACTIVE[case][0], captured_source=source)
+    return run, measures
 
-    base = observations["B0"]
-    plan, stdout = invoke("prediction", "optimize", run=base.directory, capture=caps["B0"].directory,
+
+def _plan_b0(invoke, inputs, data, base, base_capture, source):
+    plan, stdout = invoke("prediction", "optimize", run=base.directory, capture=base_capture.directory,
                           limits=inputs / "B0" / "limits.json")
     decision = loads(Decision, plan.read_bytes("candidates.json"))
     optimization = json.loads(plan.read_bytes("optimization.json"))
@@ -502,12 +513,32 @@ def _exercise(root, api, sources, data, boards, setup, limits):
                    ["WIDTH_OUT_OF_RANGE:s2", "IMPEDANCE_TOLERANCE_EXCEEDED:s2"],
                    "changed plan did not originate solely from B0 or did not preserve the frozen limits and original defect")
     replay.check_decision("B0", decision)
-    paths["prediction"] = replay.path_evidence(plan, data, "B0-prediction", replay.FIXED,
-                                               captured_source=source_by_case["B0"])
+    measures = replay.path_evidence(plan, data, "B0-prediction", replay.FIXED, captured_source=source)
     preferred = decision.candidates[decision.preferred_index].score
-    replay.require(preferred.worst_impedance_rel_error == paths["prediction"]["worst_deviation_rel"]
-                   and preferred.worst_sdd11_abs == paths["prediction"]["max_sdd11_abs"],
+    replay.require(preferred.worst_impedance_rel_error == measures["worst_deviation_rel"]
+                   and preferred.worst_sdd11_abs == measures["max_sdd11_abs"],
                    "preferred score does not match the recomputed section deviation and complex response")
+    return plan, measures
+
+
+def _unchanged_inputs(root, sources, data):
+    replay.require(all(p.read_bytes() == data[name] and (root / "inputs" / name).read_bytes() == data[name]
+                       for name, p in sources.items()), "frozen or staged input bytes changed")
+
+
+def _exercise(root, api, sources, data, boards, setup, limits):
+    inputs = root / "inputs"
+    invoke, count = _staged_invoker(root, data)
+    caps, observations, paths, source_by_case = {}, {}, {}, {}
+
+    for case in CASES:
+        caps[case], source_by_case[case] = _d01_in_memory_test_double(invoke, root, *api, case, boards[case], data)
+        observations[case], paths[case] = _analyze_capture(
+            invoke, inputs, data, name=case, case=case, capture=caps[case], source=source_by_case[case],
+        )
+
+    base = observations["B0"]
+    plan, paths["prediction"] = _plan_b0(invoke, inputs, data, base, caps["B0"], source_by_case["B0"])
 
     d0, predicted = (paths[role]["worst_deviation_rel"] for role in ("B0", "prediction"))
     replay.require(paths["B0"]["worst_segment"] == "s2" and
@@ -548,7 +579,10 @@ def _exercise(root, api, sources, data, boards, setup, limits):
     altered = replace(setup, stimulus=replace(setup.stimulus, seed=37))
     altered_bytes = replay.json_bytes(to_document(altered))
     replay.write_new(inputs / "changed-setup.json", altered_bytes)
-    changed, measured = analyze("B1-changed-seed", "B1", "changed-setup.json", altered_bytes)
+    changed, measured = _analyze_capture(
+        invoke, inputs, data, name="B1-changed-seed", case="B1", capture=caps["B1"], source=source_by_case["B1"],
+        setup_file="changed-setup.json", setup_bytes=altered_bytes,
+    )
     replay.require(setup.stimulus.seed != altered.stimulus.seed and
                    changed.read_bytes("response.json") != observations["B1"].read_bytes("response.json")
                    and measured["worst_deviation_rel"] == paths["B1"]["worst_deviation_rel"],
@@ -570,8 +604,7 @@ def _exercise(root, api, sources, data, boards, setup, limits):
                                        "report_exit": _report(invoke, "wrong-parent-report", run),
                                        "code": "INVALID_PARENT_RUN", "path": "/actual-capture"}
 
-    replay.require(all(p.read_bytes() == data[name] and (inputs / name).read_bytes() == data[name]
-                       for name, p in sources.items()), "frozen or staged input bytes changed")
+    _unchanged_inputs(root, sources, data)
     return {"kind": TEST_DOUBLE, "engineering_acceptance": False, "native_project_created": False,
             "input_sha256": {name: replay.digest(payload) for name, payload in data.items()},
             "cli_exit_counts": dict(count), "cases": results,
@@ -584,17 +617,150 @@ def _exercise(root, api, sources, data, boards, setup, limits):
             "predicted_improvement_frac": (d0 - predicted) / d0}
 
 
+class _BoardIdentity(NamedTuple):
+    project_uuid: str
+    relative_pcb_path: str
+    pcb_document_uuid: str
+
+
+_IDENTITY = _BoardIdentity("v03-b02-project", "pcb/identity-test-double.epcb2", "v03-b02-document")
+_IDENTITY_EDITS = {
+    "project_uuid": "v03-b02-other-project",
+    "relative_pcb_path": "pcb/other-identity-test-double.epcb2",
+    "pcb_document_uuid": "v03-b02-other-document",
+}
+_STABLE_IDENTITY = frozenset({"board_id", "relative_pcb_path", "pcb_document_uuid"})
+_STABLE_REVISION = frozenset({"logical_revision", "pcb_bytes", "projection", "raw_bytes"})
+
+
+def _d01_projection_digest(value):
+    # Independent of the installed adapter's digest implementation; mirrors its
+    # sorted, compact JSON with ASCII escapes (not K03's hash of a written file).
+    return replay.digest(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                                    allow_nan=False).encode("ascii"))
+
+
+def _identity_observation(project, index, identity, frozen_bytes, *, reused_revision=None):
+    """Construct only the D01 test-double return values, never native sources."""
+    def marker(domain, data=b""):
+        return replay.digest(f"{IDENTITY_TEST_DOUBLE}/{domain}/".encode("ascii") + data)
+
+    projection = json.loads(frozen_bytes)
+    # These are surrogates, not D01 logical-record or native PCB byte hashes.
+    # Hold them fixed across identity-only mutations to isolate the gate.
+    revision = marker("logical-revision", frozen_bytes) if reused_revision is None else reused_revision
+    projection.update(kind="jlceda-cli", editor_version=IDENTITY_TEST_DOUBLE,
+                      board_id=_d01_projection_digest(list(identity)), revision=revision)
+    projection["input_sha256"] = _d01_projection_digest(projection)
+    raw = from_document(RawBoard, projection)
+    board = project.Board(index, identity.relative_pcb_path,
+                          project.Document(identity.pcb_document_uuid, "V03 B02 same display name", revision, ()),
+                          marker("index"), marker("pcb-bytes", frozen_bytes))
+    return board, raw
+
+
+def _unchanged_capture_evidence(base, actual):
+    before, after = (json.loads(run.read_bytes("capture.json")) for run in (base, actual))
+    unchanged = {label for label, name in (
+        ("board_id", "board_id"), ("relative_pcb_path", "board_file"), ("pcb_document_uuid", "board_uuid"),
+        ("logical_revision", "revision"), ("projection", "input_sha256"),
+    ) if before[name] == after[name]}
+    if before["before"]["board_sha256"] == after["before"]["board_sha256"]:
+        unchanged.add("pcb_bytes")
+    if base.read_bytes("raw.json") == actual.read_bytes("raw.json"):
+        unchanged.add("raw_bytes")
+    return unchanged
+
+
+def _check_identity_refusal(run, diff, code):
+    check_refusal(run, code, "/after/capture", has_diff=True)
+    replay.require(not diff.matches and diff.diagnostics == run.run.diagnostics
+                   and [(item.stage, item.blocking) for item in diff.diagnostics.items] == [("compare", True)],
+                   "R01 identity refusal must precede alignment and bind the exact blocking Diff and Run diagnostic")
+
+
+def _exercise_identity(root, api, sources, data):
+    analysis, project = api
+    invoke, counts = _staged_invoker(root, data)
+    inputs = root / "inputs"
+    index = root / "nonexistent-test-project" / "identity-test-double.eprj3"
+
+    def observe(label, case, identity, reused_revision):
+        board, raw = _identity_observation(project, index, identity, data[f"{case}/raw.json"],
+                                           reused_revision=reused_revision)
+        cap, source = _capture_with_d01_test_double(
+            invoke, root, analysis, case, data, label, IDENTITY_TEST_DOUBLE, board, raw,
+        )
+        run, measures = _analyze_capture(invoke, inputs, data, name=label, case=case, capture=cap, source=source)
+        return board, cap, source, run, measures["worst_deviation_rel"]
+
+    base_board, base_capture, base_source, base, d0 = observe("B0", "B0", _IDENTITY, None)
+    plan, measures = _plan_b0(invoke, inputs, data, base, base_capture, base_source)
+    predicted = measures["worst_deviation_rel"]
+    common = {"base": base.directory, "plan": plan.directory, "base_capture": base_capture.directory}
+    cases = (
+        ("same_board_new_revision", "B1", _IDENTITY, None, None, _STABLE_IDENTITY),
+        *((f"changed_{field}", "B1", _IDENTITY._replace(**{field: value}), None, "BOARD_IDENTITY_CHANGED",
+           _STABLE_IDENTITY - ({"board_id"} if field == "project_uuid" else {"board_id", field}))
+          for field, value in _IDENTITY_EDITS.items()),
+        ("same_revision_changed_projection", "B1", _IDENTITY, base_source.revision, "ACTUAL_NOT_INDEPENDENT",
+         _STABLE_IDENTITY | {"logical_revision"}),
+        ("repeat_same_observation", "B0", _IDENTITY, None, "ACTUAL_NOT_INDEPENDENT",
+         _STABLE_IDENTITY | _STABLE_REVISION),
+    )
+    results = {}
+    b1 = None
+    for label, case, identity, reused_revision, code, expected_unchanged in cases:
+        board, capture, _, actual, deviation = observe(label, case, identity, reused_revision)
+        unchanged = _unchanged_capture_evidence(base_capture, capture)
+        replay.require(unchanged == expected_unchanged and board.document.title == base_board.document.title,
+                       f"{label}: this control does not isolate the expected identity and revision evidence")
+        snapshot = loads(Snapshot, actual.read_bytes("snapshot.json"))
+        if code is None:
+            b1 = snapshot
+        elif case == "B1":
+            replay.require(replace(snapshot, source=b1.source) == b1,
+                           f"{label}: identity/revision control changed the B1 geometry or conditions")
+        exit_code = 0 if code is None else 4
+        run, stdout = invoke(f"{label}-compare", "compare", code=exit_code,
+                             status="COMPLETE" if code is None else "PARTIAL",
+                             **common, actual=actual.directory, actual_capture=capture.directory)
+        diff = _comparison_diff(run, plan, base, actual, comparable=code is None, identity_refusal=code is not None,
+                                same_key=identity == _IDENTITY)
+        expected_status = "COMPARABLE" if code is None else "INCOMPARABLE"
+        replay.require(stdout["diff"] == diff.status == expected_status, f"{label}: wrong real R01 comparison status")
+        result = {"compare_exit": exit_code, "status": diff.status, "unchanged_vs_base": sorted(unchanged)}
+        if code is None:
+            check_size_diagnostics(diff)
+            check_diff_metrics(diff, (d0, predicted, deviation))
+            replay.require(diff.actual_improvement_frac == diff.predicted_improvement_frac >= 0.30,
+                           "same-board revision did not reproduce the on-plan improvement")
+            result["modeled_improvement_frac"] = diff.actual_improvement_frac
+        else:
+            _check_identity_refusal(run, diff, code)
+            result["blocking_diagnostic"] = {"code": code, "path": "/after/capture"}
+        results[label] = result
+
+    _unchanged_inputs(root, sources, data)
+    return {"kind": IDENTITY_TEST_DOUBLE, "engineering_acceptance": False, "live_capture": False,
+            "native_project_created": False, "input_sha256": {name: replay.digest(payload) for name, payload in data.items()},
+            "cli_exit_counts": dict(counts), "cases": results}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--fixtures", required=True, type=Path, help="Pinned B02 generated directory, never a native project")
+    parser.add_argument("--identity-controls", action="store_true",
+                        help="Run same-board and independent-revision controls instead of the default G05 controls")
     args = parser.parse_args(argv)
     try:
         api = _joint_api()
-        frozen = frozen_b_inputs(args.fixtures)
+        frozen = frozen_b_inputs(args.fixtures, ("B0", "B1") if args.identity_controls else CASES)
         with TemporaryDirectory(prefix="v03-g05-test-double-") as folder, patch(
             "subprocess.Popen", side_effect=replay.ReplayError("child processes are forbidden in this development control"),
         ):
-            result = _exercise(Path(folder), api, *frozen)
+            result = (_exercise_identity(Path(folder), api, *frozen[:2]) if args.identity_controls
+                      else _exercise(Path(folder), api, *frozen))
     except replay.ReplayError as exc:
         print(f"V03 G05: {exc}", file=sys.stderr)
         return 1
