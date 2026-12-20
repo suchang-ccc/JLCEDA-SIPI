@@ -1,0 +1,50 @@
+{
+  "version": "1.0",
+  "kind": "synthetic",
+  "board_id": "synthetic-witness-覆铜",
+  "revision": "synthetic-open-replay-01",
+  "coordinates_unit": "mil",
+  "stack_unit": "mm",
+  "x_positive": "right",
+  "y_positive": "down",
+  "editor_version": "synthetic-1",
+  "input_sha256": "137f97390633d95ec479e6137ea3f23f76858af1dc7934af9b5b9153d7c5fe5d",
+  "selection": {
+    "version": "1.0",
+    "pair": {
+      "p": {"net": "P", "from_pad": "J1.1", "to_pad": "J2.1"},
+      "n": {"net": "N", "from_pad": "J1.2", "to_pad": "J2.2"}
+    }
+  },
+  "layers": [
+    {"id": "L1", "kind": "copper", "thickness": 0.035},
+    {"id": "D1", "kind": "dielectric", "thickness": 0.2, "er": 4},
+    {"id": "L2", "kind": "copper", "thickness": 0.035}
+  ],
+  "pads": [
+    {"id": "pad-1p", "endpoint": "J1.1", "net": "P", "layers": ["L1"], "center": [0, 5]},
+    {"id": "pad-2p", "endpoint": "J2.1", "net": "P", "layers": ["L1"], "center": [40, 5]},
+    {"id": "pad-1n", "endpoint": "J1.2", "net": "N", "layers": ["L1"], "center": [0, -5]},
+    {"id": "pad-2n", "endpoint": "J2.2", "net": "N", "layers": ["L1"], "center": [40, -5]}
+  ],
+  "lines": [
+    {"id": "line-p", "net": "P", "layer": "L1", "start": [0, 5], "end": [40, 5], "width": 3, "locked": false},
+    {"id": "line-n", "net": "N", "layer": "L1", "start": [0, -5], "end": [40, -5], "width": 3, "locked": false}
+  ],
+  "arcs": [],
+  "vias": [],
+  "pours": [
+    {"id": "poured-a", "parent_id": "boundary-a", "layer": "L2", "net": "GND", "fill_status": "unknown", "fills": []},
+    {"id": "poured-b", "parent_id": "poured-b", "layer": "L2", "net": "REF", "fill_status": "unknown", "fills": []}
+  ],
+  "diagnostics": {
+    "version": "1.0",
+    "items": [
+      {"stage": "capture", "code": "UNVERIFIED_FILL_GEOMETRY", "path": "/pours", "message": "Native fill coordinates or polarity unverified", "blocking": false, "primitive_ids": ["region-z"]},
+      {"stage": "capture", "code": "UNVERIFIED_FILL_GEOMETRY", "path": "/pours", "message": "Native fill coordinates or polarity unverified", "blocking": false, "primitive_ids": ["region-a"]},
+      {"stage": "capture", "code": "UNKNOWN_FRESHNESS", "path": "/pours", "message": "Poured cache freshness unverified", "blocking": false, "primitive_ids": ["poured-a"]},
+      {"stage": "capture", "code": "UNKNOWN_FRESHNESS", "path": "/pours", "message": "Poured cache freshness unverified", "blocking": false, "primitive_ids": ["poured-b"]},
+      {"stage": "capture", "code": "UNKNOWN_PLANE", "path": "/pours", "message": "No live LAYER_FILL evidence", "blocking": false}
+    ]
+  }
+}
