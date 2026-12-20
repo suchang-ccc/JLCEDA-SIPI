@@ -99,6 +99,26 @@ def raw_capture_test_double(case, *, geometry=None, partial=False):
     )
 
 
+def geometry_in_mm_test_double(raw):
+    def mm(value):
+        return float(Fraction(str(value)) * Fraction("0.0254"))
+
+    def point_mm(point):
+        return tuple(map(mm, point))
+
+    def polygon_mm(poly):
+        return replace(poly, outline=tuple(map(point_mm, poly.outline)),
+                       holes=tuple(tuple(map(point_mm, ring)) for ring in poly.holes))
+
+    return replace(raw, coordinates_unit="mm",
+                   lines=tuple(replace(line, start=point_mm(line.start), end=point_mm(line.end), width=mm(line.width))
+                               for line in raw.lines),
+                   pads=tuple(replace(pad, center=point_mm(pad.center), copper=tuple(map(polygon_mm, pad.copper)))
+                              for pad in raw.pads),
+                   pours=tuple(replace(pour, fills=tuple(map(polygon_mm, pour.fills)),
+                                       outline=tuple(map(point_mm, pour.outline))) for pour in raw.pours))
+
+
 def snapshot_test_double(case, raw):
     points = (.005, .025, .035, .065)
     segments = []
@@ -502,17 +522,7 @@ class CaptureHistoryTests(_HistoryFixture):
         self.assertEqual(self.run_check()[0], 0)
 
     def test_mm_pad_coordinate_boundary_includes_one_micrometre_but_not_more(self):
-        raw = raw_capture_test_double("B1")
-
-        def mm(point):
-            return tuple(float(Fraction(str(value)) * Fraction("0.0254")) for value in point)
-
-        raw_mm = replace(raw, coordinates_unit="mm",
-                         lines=tuple(replace(line, start=mm(line.start), end=mm(line.end), width=.127)
-                                     for line in raw.lines),
-                         pads=tuple(replace(pad, center=mm(pad.center), copper=tuple(
-                             replace(poly, outline=tuple(map(mm, poly.outline))) for poly in pad.copper
-                         )) for pad in raw.pads))
+        raw_mm = geometry_in_mm_test_double(raw_capture_test_double("B1"))
         for offset in (1000, -1000, 1001, -1001):
             with self.subTest(offset_nm=offset):
                 x, y = 5_000_000 + offset, 5_127_000 + offset
@@ -540,6 +550,48 @@ class CaptureHistoryTests(_HistoryFixture):
         self.assertEqual(self.run_check()[0], 0)
         self.table("B1", P_from_pad_center=("4.999751;5.126752", "mm"))
         self.assert_blocked("P_from_pad_center CAPTURE_PAD_CENTER_MISMATCH")
+
+    def test_resealed_raw_geometry_cannot_hide_extra_precision_at_float64_boundary(self):
+        raw = geometry_in_mm_test_double(raw_capture_test_double("B1"))
+        copper = Polygon(((4.751, 5.052), (5.251, 5.052), (5.251, 5.202), (4.751, 5.202)))
+        raw = change_test_double_pad(raw, PAIR.p.from_pad, center=(5.001, 5.127), copper=copper)
+        p = next(i for i, pad in enumerate(raw.pads) if pad.endpoint == PAIR.p.from_pad)
+        # Line endpoints at -1 um still contact the pad centered at +1 um.
+        # Both are within the frozen bounds; no additional coincidence test.
+        lines = tuple(replace(line, start=(4.999, line.start[1])) if line.id.endswith("trace-P-s1") else
+                      replace(line, end=(4.999, line.end[1])) if line.id.endswith("trace-N-s1") else line
+                      for line in raw.lines)
+        raw = replace(raw, lines=lines)
+        line_i = next(i for i, line in enumerate(raw.lines) if line.id.endswith("trace-P-s1"))
+
+        def reseal(paths, token):
+            document = to_document(raw)
+            for path in paths:
+                owner = document
+                for key in path[:-1]:
+                    owner = owner[key]
+                owner[path[-1]] = "synthetic-number-literal"
+            payload = json.dumps(document, sort_keys=True).replace('"synthetic-number-literal"', token).encode()
+            self.capture("B1", raw=raw, files={"raw.json": payload, "inputs/raw.json": payload})
+
+        center = ("pads", p, "center", 0)
+        for equal_token in ("5.0010", "5001e-3"):
+            with self.subTest(equivalent=equal_token):
+                reseal((center,), equal_token)
+                code, output = self.run_check()
+                self.assertEqual(code, 0, output)
+                self.assertTrue(output.startswith("REVIEW_REQUIRED:"))
+        for field, paths, token in (
+            ("center", (center,), "5.0010000000000001"),
+            ("outline", tuple(("pads", p, "copper", 0, "outline", i, 0) for i in (0, 3)), "4.7510000000000001"),
+            ("line endpoint", (("lines", line_i, "start", 0),), "4.9989999999999999"),
+            ("line width", (("lines", line_i, "width"),), "0.127000000000000001"),
+        ):
+            with self.subTest(wire_field=field):
+                reseal(paths, token)
+                output = self.assert_blocked("B1 - CAPTURE_RAW_GEOMETRY_PRECISION_LOSS")
+                self.assertNotIn(token, output)
+                self.assertNotIn("B1 - RAW_CORRESPONDENCE_ONLY", output)
 
     def test_known_synthetic_and_explicit_d01_test_double_are_blocked(self):
         normal = raw_capture_test_double("B1")

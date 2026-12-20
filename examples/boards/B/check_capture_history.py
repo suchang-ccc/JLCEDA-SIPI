@@ -2,6 +2,7 @@
 
 import csv
 from dataclasses import dataclass
+from decimal import Decimal
 from fractions import Fraction
 from hashlib import sha256
 from importlib import import_module
@@ -88,6 +89,29 @@ def _json_object(data):
     return obj
 
 
+def _raw_geometry_is_exact(content, raw):
+    # K02 has already validated the JSON shape and unique keys. Compare
+    # numeric values, not spellings, to the numbers v1 would write back.
+    wire = json.loads(content.decode("utf-8"), parse_float=str)
+
+    def same_number(observed, decoded):
+        if isinstance(decoded, tuple):
+            return all(same_number(a, b) for a, b in zip(observed, decoded, strict=True))
+        # Any accepted spelling of zero is exact: K02 rejects nonzero underflow.
+        return decoded == 0 or Decimal(observed) == Decimal(str(decoded))
+
+    for observed, pad in zip(wire["pads"], raw.pads, strict=True):
+        if not same_number(observed["center"], pad.center):
+            return False
+        for polygon, copper in zip(observed.get("copper", ()), pad.copper, strict=True):
+            if (not same_number(polygon["outline"], copper.outline)
+                    or not same_number(polygon.get("holes", ()), copper.holes)):
+                return False
+    return all(same_number(observed[key], getattr(line, key))
+               for observed, line in zip(wire["lines"], raw.lines, strict=True)
+               for key in ("start", "end", "width"))
+
+
 def _capture(path):
     if str(path).startswith(("\\\\", "//")):
         raise CaptureProblem("LOCAL_CAPTURE_REQUIRED")
@@ -113,6 +137,8 @@ def _capture(path):
         if raw_bytes != loaded.read_bytes("raw.json"):
             raise CaptureProblem("CAPTURE_RAW_BYTES_MISMATCH")
         raw = loads(RawBoard, raw_bytes)
+        if not _raw_geometry_is_exact(raw_bytes, raw):
+            raise CaptureProblem("CAPTURE_RAW_GEOMETRY_PRECISION_LOSS")
         selection = loads(Selection, loaded.read_bytes("inputs/selection.json"))
         overrides = loaded.read_bytes("inputs/overrides.json")
         _json_object(overrides)
