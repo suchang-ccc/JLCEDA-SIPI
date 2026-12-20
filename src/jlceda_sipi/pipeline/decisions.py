@@ -758,6 +758,30 @@ def _report_evidence_mismatch(path: str) -> NoReturn:
                    "Expected one supported analyze, optimize or compare source with matching published evidence")
 
 
+def _verify_report_diff(diff: Diff, before: Snapshot, after: Snapshot) -> None:
+    # R01 groups consecutive overlap intervals and emits each segment once,
+    # in its own directed route order. The group sizes can differ by revision.
+    for field, snapshot in (("before_ids", before), ("after_ids", after)):
+        published = tuple(id_ for match in diff.matches for id_ in getattr(match, field))
+        if published != tuple(segment.id for segment in snapshot.segments):
+            _report_evidence_mismatch("/diff.json/matches")
+
+    mismatches = tuple(note for note in diff.diagnostics.items if note.code == "ACTUAL_DIMENSION_DIFFERS_FROM_PLAN")
+    if (diff.status == DiffStatus.PLAN_MISMATCH) != bool(mismatches):
+        _report_evidence_mismatch("/diff.json/diagnostics")
+    if mismatches:
+        # Check the recorded diagnosis points into the archived actual path.
+        # The plan itself is not present here; do not recalculate dimensions.
+        dimensions = {
+            f"/after/segments/{i}/{field}_mm": frozenset(segment.p.ids + segment.n.ids)
+            for i, segment in enumerate(after.segments) for field in ("width", "gap")
+        }
+        for note in mismatches:
+            ids = dimensions.get(note.path)
+            if note.stage != Stage.COMPARE or note.blocking or ids is None or not ids.issubset(note.primitive_ids):
+                _report_evidence_mismatch("/diff.json/diagnostics")
+
+
 def _verify_report_source(source: LoadedRun) -> None:
     """Require one verified product source for a complete report, without replaying physics."""
     if source.run.status != RunStatus.COMPLETE:
@@ -778,10 +802,13 @@ def _verify_report_source(source: LoadedRun) -> None:
     elif diff_claim:
         marker = _json(source, "comparison.json")
         diff = _record(source, "diff.json", Diff)
+        # _publish deduplicates Run diagnostics in first-seen order. Diff
+        # keeps R01's original notes; the only added note is the display role.
+        expected_notes = tuple(dict.fromkeys((*diff.diagnostics.items, _ACTUAL_PATH_ONLY)))
         if (marker != {"version": "1.0", "mode": "r01-reconciliation", "path_role": "actual",
                        "before_directory": "roles/before", "after_directory": "roles/after",
                        "prediction_argument": "--plan", "business_artifacts": _hashes(source, _DIFF_FILES)}
-                or _role_notes(source.run.diagnostics) != (_ACTUAL_PATH_ONLY,) or _role_notes(diff.diagnostics)
+                or source.run.diagnostics.items != expected_notes or _role_notes(diff.diagnostics)
                 or diff.status == DiffStatus.INCOMPARABLE
                 or source.run.parents != (diff.before, diff.prediction, diff.after)
                 or source.run.comparison_key != diff.after.comparison_key
@@ -792,12 +819,15 @@ def _verify_report_source(source: LoadedRun) -> None:
             _open(source.directory / "roles" / name, f"/roles/{name}", expected=ref)
             for name, ref in (("before", diff.before), ("after", diff.after))
         )
+        before_snapshot, after_snapshot = (_record(item, "snapshot.json", Snapshot) for item in (before, after))
         if (not _DISPLAY_FILES <= display.keys() or _json(after, "analysis-artifacts.json") != display
                 or _read(source, "snapshot.json") != _read(after, "snapshot.json")
                 or any(len(item.run.parents) != 1 or item.run.adapter_version != source.run.adapter_version
-                       or _record(item, "snapshot.json", Snapshot).source.kind != "jlceda-cli" for item in (before, after))
+                       for item in (before, after))
+                or any(item.source.kind != "jlceda-cli" for item in (before_snapshot, after_snapshot))
                 or source.run.adapter_version is None or before.run.parents == after.run.parents):
             _report_evidence_mismatch("/roles")
+        _verify_report_diff(diff, before_snapshot, after_snapshot)
     else:  # The analysis identity requires both markers and all read-only K04 checks.
         _read_analysis(source, _analysis_marker(source, "/run"))
 

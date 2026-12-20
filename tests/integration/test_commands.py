@@ -612,10 +612,11 @@ class SyntheticAnalysisEvidenceTestDouble:
 class SyntheticReconciliationTestDouble:
     AnalysisEvidence = SyntheticAnalysisEvidenceTestDouble
 
-    def __init__(self, status):
+    def __init__(self, status, *, matches=None):
         self.status = status
         self.key = comparison_key({"synthetic-test-double": "no capture provenance"})
         self.calls = []
+        self.matches = matches
 
     def comparison_key(self, computed, capture, limits, *, normalize, baseline=None):
         assert normalize is analysis.replay_normalization
@@ -640,14 +641,32 @@ class SyntheticReconciliationTestDouble:
             return Diff(self.status, *refs, (), diagnostics=Diagnostics((reason,)))
         assert actual.role.ref.comparison_key == self.key
         d0, want, found = (run.run.worst_point.deviation_rel for run in (before.analysis, prediction, actual.analysis))
-        return Diff(self.status, *refs, (SegmentMatch(("neck",), ("neck",)),),
-                    d0, want, found, (d0 - want) / d0, (d0 - found) / d0)
+        snapshots = tuple(loads(Snapshot, run.read_bytes("snapshot.json"))
+                          for run in (before.analysis, prediction, actual.analysis))
+        original, planned, observed = (snap.segments for snap in snapshots)
+        matches = self.matches or tuple(SegmentMatch((a.id,), (b.id,)) for a, b in zip(original, observed, strict=True))
+        notes = ()
+        if self.status == DiffStatus.PLAN_MISMATCH:
+            position = next(i for i, seg in enumerate(observed) if seg.id in ("neck", "neck-head"))
+            read = observed[position]
+            expected = next(seg for seg in planned if seg.id == "neck")
+            assert read.width_m != expected.width_m
+            mismatch = Diagnostic(
+                Stage.COMPARE, "ACTUAL_DIMENSION_DIFFERS_FROM_PLAN", f"/after/segments/{position}/width_mm",
+                "Induced wrong width in the synthetic comparison wiring", blocking=False,
+                primitive_ids=tuple(dict.fromkeys(expected.p.ids + expected.n.ids + read.p.ids + read.n.ids)),
+            )
+            # Exercise the writer's ordered deduplication without changing
+            # the archived Diff.
+            notes = (mismatch, mismatch)
+        return Diff(self.status, *refs, matches, d0, want, found, (d0 - want) / d0, (d0 - found) / d0,
+                    diagnostics=Diagnostics(notes))
 
 
-def _synthetic_comparison_chain(tmp_path, baseline, plan):
+def _synthetic_comparison_chain(tmp_path, baseline, plan, *, different_observation=None):
     before, capture = _synthetic_capture_chain(tmp_path, "original", baseline)
     # Distinct but still explicitly synthetic; no claims about an editor or board.
-    actual, actual_capture = _synthetic_capture_chain(tmp_path, "modified", baseline)
+    actual, actual_capture = _synthetic_capture_chain(tmp_path, "modified", different_observation or baseline)
     key = comparison_key({"synthetic-test-double": "no capture provenance"})
     marker = json.loads(plan.read_bytes("optimization.json"))
     marker["input_mode"] = "capture-parent"  # Wiring only; synthetic snapshot and missing live evidence remain ineligible.
@@ -726,31 +745,70 @@ def test_explicit_capture_parent_cannot_carry_witness_even_if_resealed(
     assert not any((out / name).exists() for name in ("candidates.json", "diff.json", "roles"))
 
 
+@pytest.fixture(scope="module")
+def report_structure_comparison_test_double(tmp_path_factory):
+    """Produce archived roles with one real geometric split and merge on invented data."""
+    root = tmp_path_factory.mktemp("synthetic-comparison-report")
+    setup = replace(loads(Setup, SETUP.read_bytes()), frequency=FrequencySweep(0, 3e9, 1e9))
+    setup_path = _file(root / "setup.json", setup)
+    snapshot = loads(Snapshot, SNAPSHOT.read_bytes())
+
+    def split_test_snapshot(label, split_index):
+        # The live-shaped metadata exercises reporting only; these are
+        # offline calculations with an explicitly fake capture and R01.
+        segment = snapshot.segments[split_index]
+        p_mid, n_mid = ((leg.start_m[0] + (leg.end_m[0] - leg.start_m[0]) / 2, leg.start_m[1])
+                        for leg in (segment.p, segment.n))
+        head = replace(segment, id=segment.id + "-head", p=replace(segment.p, end_m=p_mid),
+                       n=replace(segment.n, end_m=n_mid))
+        tail = replace(segment, id=segment.id + "-tail", p=replace(segment.p, start_m=p_mid),
+                       n=replace(segment.n, start_m=n_mid))
+        supplied = replace(snapshot, source=replace(
+            snapshot.source, kind="jlceda-cli", revision=label + "-test-double",
+            editor_version="synthetic-report-structure-test-double", input_sha256=sha256(label.encode()).hexdigest(),
+        ), segments=(*snapshot.segments[:split_index], head, tail, *snapshot.segments[split_index + 1:]))
+        result = analysis.analyze_run(snapshot=_file(root / f"{label}.json", supplied), setup=setup_path,
+                                      out=root / label)
+        assert result.exit_code == 0, result.diagnostics
+        return result.run
+
+    original = split_test_snapshot("original", 2)
+    observed = split_test_snapshot("observed", 1)
+    optimization = decisions.optimize_run(run=original.directory, limits=LIMITS, out=root / "optimization")
+    assert optimization.exit_code == 0 and optimization.business_status == "CHANGE", optimization.diagnostics
+    before, capture, prediction, actual, actual_capture = _synthetic_comparison_chain(
+        root, original, optimization.run, different_observation=observed,
+    )
+    double = SyntheticReconciliationTestDouble(DiffStatus.PLAN_MISMATCH, matches=(
+        SegmentMatch(("in",), ("in",)),
+        SegmentMatch(("neck",), ("neck-head", "neck-tail")),
+        SegmentMatch(("out-head", "out-tail"), ("out",)),
+    ))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(decisions, "_r01", lambda: double)
+        result = decisions.compare_run(base=before.directory, plan=prediction.directory, actual=actual.directory,
+                                       base_capture=capture.directory, actual_capture=actual_capture.directory,
+                                       out=root / "comparison")
+    assert (result.exit_code, result.run.run.status) == (0, RunStatus.COMPLETE), result.diagnostics
+    return result.run
+
+
+def _reseal_diff(source, diff, target, **changes):
+    diff_bytes = dumps(diff).encode()
+    marker = json.loads(source.read_bytes("comparison.json"))
+    marker["business_artifacts"]["diff.json"] = sha256(diff_bytes).hexdigest()
+    altered = _republish(source, target, files={"diff.json": diff_bytes, "comparison.json": json.dumps(marker).encode()},
+                         **changes)
+    assert load_run(altered.directory, expected=altered.ref) == altered
+    return altered
+
+
 @pytest.mark.parametrize("placement", ["top-level", "nested-role-case-variant"])
 def test_complete_comparison_report_rejects_witness_role_contamination(
-    tmp_path, capsys, baseline, plan, monkeypatch, placement,
+    tmp_path, capsys, report_structure_comparison_test_double, monkeypatch, placement,
 ):
-    # Shape-only substitute for H01's checks on archived comparison roles.
-    # The snapshot and R01 below are synthetic, not an independent reread.
-    snapshot = loads(Snapshot, baseline.read_bytes("snapshot.json"))
-    view = dumps(replace(snapshot, source=replace(
-        snapshot.source, kind="jlceda-cli", editor_version="synthetic-report-structure-test-double",
-        input_sha256=sha256(b"report structure test double").hexdigest(),
-    ))).encode()
-    observation = _republish(baseline, tmp_path / "report-structure-test-double", files={"snapshot.json": view})
-    before, capture, prediction, actual, actual_capture = _synthetic_comparison_chain(tmp_path, observation, plan)
-    double = SyntheticReconciliationTestDouble(DiffStatus.PLAN_MISMATCH)
-    monkeypatch.setattr(decisions, "_r01", lambda: double)
-    output = tmp_path / "comparison-structure-test-double"
-    code, summary = _compare(capsys, before, prediction, actual, output,
-                             "--base-capture", capture.directory, "--actual-capture", actual_capture.directory)
-    assert (code, summary["status"]) == (0, "COMPLETE")
-    source = load_run(output)
-    monkeypatch.setattr(analysis, "_response", _never)
-    monkeypatch.setattr(copper, "loads", _never)
-    code, summary = _report(capsys, source, tmp_path / "expected-comparison-report")
-    assert (code, summary["status"]) == (0, "COMPLETE")
-
+    source = report_structure_comparison_test_double
+    monkeypatch.setattr(report, "render", _never)
     if placement == "top-level":
         altered = _republish(source, tmp_path / "sealed-with-witness",
                              files={"copper-witness.json": WITNESS.read_bytes()})
@@ -776,6 +834,73 @@ def test_complete_comparison_report_rejects_witness_role_contamination(
     code, summary = _report(capsys, altered, refused)
     assert (code, summary["status"]) == (3, "FAILED") and _codes(summary) == {"REPORT_EVIDENCE_MISMATCH"}
     assert not any((refused / name).exists() for name in ("report.html", "report.json", "evidence"))
+
+
+@pytest.mark.parametrize(("change", "field"), [
+    ("status", "/diff.json/diagnostics"),
+    ("drop-diff-diagnostics", "/diff.json"),
+    ("drop-all-mismatch-evidence", "/diff.json/diagnostics"),
+    ("mislocated-diagnostic", "/diff.json/diagnostics"),
+    ("drop-match", "/diff.json/matches"),
+    ("reverse-split", "/diff.json/matches"),
+    ("foreign-id", "/diff.json/matches"),
+])
+def test_report_rejects_inconsistent_resealed_comparison(
+    tmp_path, capsys, report_structure_comparison_test_double, monkeypatch, change, field,
+):
+    source = report_structure_comparison_test_double
+    diff = loads(Diff, source.read_bytes("diff.json"))
+    updates = {}
+    if change == "status":
+        diff = replace(diff, status=DiffStatus.COMPARABLE)
+    elif change == "drop-diff-diagnostics":
+        diff = replace(diff, diagnostics=Diagnostics())
+    elif change in ("drop-all-mismatch-evidence", "mislocated-diagnostic"):
+        notes = () if change == "drop-all-mismatch-evidence" else tuple(
+            replace(item, path="/after/segments/99/width_mm") for item in diff.diagnostics.items
+        )
+        diff = replace(diff, diagnostics=Diagnostics(notes))
+        role_note = next(item for item in source.run.diagnostics.items if item.code == "ACTUAL_PATH_ONLY")
+        updates["diagnostics"] = Diagnostics(tuple(dict.fromkeys((*notes, role_note))))
+    elif change == "drop-match":
+        diff = replace(diff, matches=diff.matches[:-1])
+    elif change == "reverse-split":
+        split = diff.matches[1]
+        diff = replace(diff, matches=(diff.matches[0], replace(split, after_ids=split.after_ids[::-1]), diff.matches[2]))
+    else:
+        diff = replace(diff, matches=(replace(diff.matches[0], after_ids=("nonexistent",)), *diff.matches[1:]))
+    altered = _reseal_diff(source, diff, tmp_path / "altered", **updates)
+    monkeypatch.setattr(report, "render", _never)
+    rejected = tmp_path / "no-comparison-report"
+    code, summary = _report(capsys, altered, rejected)
+    assert (code, summary["status"]) == (3, "FAILED") and _codes(summary) == {"REPORT_EVIDENCE_MISMATCH"}
+    assert summary["diagnostics"]["items"][0]["path"] == field
+    assert not any((rejected / name).exists() for name in ("report.html", "report.json", "evidence"))
+
+
+@pytest.mark.parametrize("zero_baseline", [False, True])
+def test_report_preserves_checked_splits_merges_and_undefined_zero_baseline_improvement(
+    tmp_path, capsys, report_structure_comparison_test_double, monkeypatch, zero_baseline,
+):
+    source = report_structure_comparison_test_double
+    diff = loads(Diff, source.read_bytes("diff.json"))
+    if zero_baseline:
+        diff = replace(diff, baseline_worst_rel_error=0, predicted_improvement_frac=None, actual_improvement_frac=None,
+                       improvement_unavailable_reason="Test-only zero baseline: improvement is undefined.")
+        source = _reseal_diff(source, diff, tmp_path / "zero-baseline-test-double")
+    assert len(diff.diagnostics.items) == 2 and diff.diagnostics.items[0] == diff.diagnostics.items[1]
+    assert len(source.run.diagnostics.items) == 2  # one dimension mismatch plus the role note
+    for stage in ("_response", "solve", "normalize", "replay_normalization", "discover"):
+        monkeypatch.setattr(analysis, stage, _never)
+    monkeypatch.setattr(decisions, "_r01", _never)
+    output = tmp_path / "comparison-report"
+    code, summary = _report(capsys, source, output)
+    assert (code, summary["status"]) == (0, "COMPLETE")
+    html = load_run(output).read_bytes("report.html").decode()
+    for text in ("实际改版偏离方案", "neck-head", "neck-tail", "out-head", "out-tail"):
+        assert text in html
+    if zero_baseline:
+        assert "Test-only zero baseline: improvement is undefined." in html
 
 
 @pytest.mark.parametrize(("status", "expected_code"), [(DiffStatus.PLAN_MISMATCH, 0), (DiffStatus.INCOMPARABLE, 4)])
