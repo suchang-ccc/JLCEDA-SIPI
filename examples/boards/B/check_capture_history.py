@@ -4,6 +4,7 @@ import csv
 from dataclasses import dataclass
 from fractions import Fraction
 from hashlib import sha256
+from importlib import import_module
 import json
 from math import isfinite
 from ntpath import isreserved
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 import warnings
 
 try:
-    from jlceda_sipi.contracts import RawBoard, RunStatus, Selection, Snapshot, SnapshotSource, loads
+    from jlceda_sipi.contracts import Diagnostics, RawBoard, RunStatus, Selection, Snapshot, SnapshotSource, dumps, loads
     from jlceda_sipi.geometry.pairing import pair_routes
     from jlceda_sipi.storage import LoadedRun, comparison_key, load_run
     from shapely.errors import ShapelyError
@@ -37,6 +38,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _PCB_PATH = re.compile(r"pcb/[^/\\:\x00-\x1f]+[.]epcb2", re.IGNORECASE)
 _SYNTHETIC = re.compile(r"(?<![a-z0-9])(?:synthetic|fixture|test[-_ ]double)(?![a-z0-9])", re.IGNORECASE)
 _NM_PER_M = 1_000_000_000
+_REPLAY_REQUIRED = "CAPTURE_NORMALIZATION_REPLAY_REQUIRED"
 
 
 class CaptureProblem(ValueError):
@@ -49,6 +51,8 @@ class Capture:
     raw: RawBoard
     marker: dict
     raw_sha256: str
+    overrides: bytes
+    snapshot: Snapshot | None
 
     @property
     def pcb_sha256(self):
@@ -110,15 +114,15 @@ def _capture(path):
             raise CaptureProblem("CAPTURE_RAW_BYTES_MISMATCH")
         raw = loads(RawBoard, raw_bytes)
         selection = loads(Selection, loaded.read_bytes("inputs/selection.json"))
-        # Check the preserved original input, but do not apply its overrides.
-        _json_object(loaded.read_bytes("inputs/overrides.json"))
+        overrides = loaded.read_bytes("inputs/overrides.json")
+        _json_object(overrides)
         if (marker.keys() != _CAPTURE_FIELDS or (marker["version"], marker["mode"]) != ("1.0", "live")
                 or not isinstance(marker["board_uuid"], str) or not marker["board_uuid"].strip()
                 or not isinstance(marker["board_file"], str) or not _PCB_PATH.fullmatch(marker["board_file"])
                 or isreserved(marker["board_file"].split("/", 1)[1])):
             raise CaptureProblem("K04_CAPTURE_MARKER_REQUIRED")
         if raw.kind != "jlceda-cli" or any(
-            _SYNTHETIC.search(value) for value in (marker["board_uuid"], raw.editor_version)
+            _SYNTHETIC.search(value) for value in (marker["board_uuid"], raw.editor_version, run.program_version)
         ):
             raise CaptureProblem("SYNTHETIC_CAPTURE_NOT_ALLOWED")
         if (selection != raw.selection or selection != run.selection
@@ -135,6 +139,7 @@ def _capture(path):
         if (run_diagnostics[:len(raw_diagnostics)] != raw_diagnostics
                 or (complete and run_diagnostics != raw_diagnostics)):
             raise CaptureProblem("CAPTURE_DIAGNOSTICS_MISMATCH")
+        snapshot = None
         if complete:
             content = loaded.read_bytes("snapshot.json")
             snapshot = loads(Snapshot, content)
@@ -149,7 +154,40 @@ def _capture(path):
         raise
     except (OSError, ValueError, RuntimeError, ArithmeticError):
         raise CaptureProblem("INVALID_CAPTURE_ARTIFACT") from None
-    return Capture(loaded, raw, marker, sha256(raw_bytes).hexdigest())
+    return Capture(loaded, raw, marker, sha256(raw_bytes).hexdigest(), overrides, snapshot)
+
+
+def _load_replay():
+    """B02 alone can read raw correspondence; COMPLETE needs installed K04."""
+    try:
+        module = import_module("jlceda_sipi.pipeline.analysis")
+    except (ImportError, OSError):
+        return None
+    replay = getattr(module, "replay_normalization", None)
+    return replay if callable(replay) else None
+
+
+def _snapshot_problems(capture):
+    replay = _load_replay()
+    if replay is None:
+        return (_REPLAY_REQUIRED,)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            result = replay(capture.raw, capture.overrides)
+        if isinstance(result, Diagnostics):
+            # Only publish fixed codes, never D04 messages, paths or primitive IDs.
+            geometry = ("UNKNOWN_PLANE", "PLANE_GAP")
+            blocked = {item.code for item in result.items if item.blocking}
+            return ("CAPTURE_NORMALIZATION_BLOCKED", *(code for code in geometry if code in blocked))
+        if not isinstance(result, Snapshot):
+            return ("CAPTURE_NORMALIZATION_REPLAY_FAILED",)
+        # The saved snapshot is the same SI/mm/SI v1 wire round trip K04 uses.
+        if loads(Snapshot, dumps(result)) != capture.snapshot:
+            return ("CAPTURE_NORMALIZATION_MISMATCH",)
+    except (TypeError, ValueError, LookupError, RuntimeError, ArithmeticError, RuntimeWarning, OSError, ShapelyError):
+        return ("CAPTURE_NORMALIZATION_REPLAY_FAILED",)
+    return ()
 
 
 def _independence(form, previous, current):
@@ -170,13 +208,44 @@ def _independence(form, previous, current):
             form.issue("CAPTURE_NOT_INDEPENDENT", field)
 
 
+def _layer_checks(form, raw):
+    get = form.field
+    signal = get("L1_layer_identity", "tt")[1]
+    thickness = get(forms.D1_THICKNESS, "ttttq")
+    dielectric, dielectric_nm = thickness[1], thickness[-1]
+    _, reference, reference_nm = get("L2_layer_identity_and_copper_thickness", "ttq")
+    layers = {layer.id: layer for layer in raw.layers}
+    copper = [i for i, layer in enumerate(raw.layers) if layer.kind == "copper"]
+    if tuple(raw.layers[i].id for i in copper) != (signal, reference):
+        form.issue("CAPTURE_LAYER_ORDER_MISMATCH", "L1_layer_identity")
+    elif tuple(layer.id for layer in raw.layers[copper[0] + 1:copper[1]]) != (dielectric,):
+        form.issue("CAPTURE_LAYER_ORDER_MISMATCH", forms.D1_THICKNESS)
+    scale = forms.UNIT_NM[raw.stack_unit]
+    for identity, expected, item in (
+        (signal, get("L1_copper_thickness", "q")[0], "L1_copper_thickness"),
+        (dielectric, dielectric_nm, forms.D1_THICKNESS),
+        (reference, reference_nm, "L2_layer_identity_and_copper_thickness"),
+    ):
+        layer = layers.get(identity)
+        # Missing/invalid inputs are not filled here; only K04 may apply sourced overrides.
+        if layer and layer.thickness not in (None, 0) and Fraction(str(layer.thickness)) * scale != expected:
+            form.issue("CAPTURE_THICKNESS_MISMATCH", item)
+    layer = layers.get(dielectric)
+    if layer and layer.er is not None and layer.er >= 1:
+        if Fraction(str(layer.er)) != get("D1_Dk_and_source", "td")[1]:
+            form.issue("CAPTURE_DK_MISMATCH", "D1_Dk_and_source")
+    return signal
+
+
 def _lines(form, raw, shape, signal):
     scale = forms.UNIT_NM[raw.coordinates_unit]
     lines = {line.id: line for line in raw.lines}
     design_ids = {segment[f"{side}_design_id"] for segment in shape for side in ("p", "n")}
     mapping = {}
+    lengths_nm = {}
     for side in ("P", "N"):
         net, = form.field(f"{side}_net", "t")
+        lengths = []
         for segment in shape:
             slot = segment["id"]
             prefix = f"{side}_{slot}"
@@ -197,22 +266,25 @@ def _lines(form, raw, shape, signal):
             endpoints = tuple(Fraction(str(v)) * scale for point in sorted((line.start, line.end)) for v in point)
             if not forms.near(endpoints, expected):
                 form.issue("CAPTURE_ENDPOINTS_MISMATCH", item)
+            if endpoints[1] != endpoints[3]:
+                form.issue("CAPTURE_NONHORIZONTAL_LINE", item)
+            else:
+                lengths.append(endpoints[2] - endpoints[0])
             width = f"{prefix}_width"
             if Fraction(str(line.width)) * scale != form.field(width, "q")[0]:
                 form.issue("CAPTURE_WIDTH_MISMATCH", width)
             lock = f"{prefix}_lock"
             if line.locked != (form.field(lock, "t")[0] == "locked"):
                 form.issue("CAPTURE_LOCK_MISMATCH", lock)
-    return mapping
+        if len(lengths) == len(shape):
+            lengths_nm[side] = sum(lengths)
+    return mapping, lengths_nm
 
 
 def _route(form, raw, design):
     get = form.field
     report = form.issue
-    signal = get("L1_layer_identity", "tt")[1]
-    reference = get("L2_layer_identity_and_copper_thickness", "ttq")[1]
-    if tuple(layer.id for layer in raw.layers if layer.kind == "copper") != (signal, reference):
-        report("CAPTURE_LAYER_ORDER_MISMATCH", "L1_layer_identity")
+    signal = _layer_checks(form, raw)
     if (raw.x_positive, raw.y_positive) != ("right", "up"):
         report("CAPTURE_AXES_MISMATCH", "board_outline_and_axes")
         return
@@ -220,8 +292,9 @@ def _route(form, raw, design):
     if len(raw.pads) != 4 or len(raw.lines) != len(shape) * 2 or raw.arcs or raw.vias:
         report("CAPTURE_ROUTE_SHAPE_MISMATCH")
         return
-    mapping = _lines(form, raw, shape, signal)
+    mapping, lengths_nm = _lines(form, raw, shape, signal)
     ports_match = True
+    scale = forms.UNIT_NM[raw.coordinates_unit]
     pads = {pad.endpoint: pad for pad in raw.pads}
     for side in ("P", "N"):
         leg = getattr(raw.selection.pair, side.lower())
@@ -235,8 +308,13 @@ def _route(form, raw, design):
             if getattr(leg, f"{port}_pad") != endpoint or pad is None or (pad.id, pad.net) != (identity, leg.net):
                 report("CAPTURE_PORT_MISMATCH", item)
                 ports_match = False
-            elif pad.layers != (signal,):
-                report("CAPTURE_LAYER_MISMATCH", item)
+            else:
+                if pad.layers != (signal,):
+                    report("CAPTURE_LAYER_MISMATCH", item)
+                center = f"{side}_{port}_pad_center"
+                measured = tuple(Fraction(str(v)) * scale for v in pad.center)
+                if not forms.near(measured, get(center, "cc")):
+                    report("CAPTURE_PAD_CENTER_MISMATCH", center)
     if not ports_match:
         return
     try:
@@ -261,8 +339,10 @@ def _route(form, raw, design):
     for side, leg in (("P", paired.p), ("N", paired.n)):
         item = f"{side}_length_and_segment_count"
         length, count = get(item, "ln")
+        # Use exact original horizontal spans, not D03's float64 SI sum:
+        # exactly +/-0.10 mm must land on the accepted side of the boundary.
         if (leg.path_lengths.line_count != count
-                or abs(Fraction(str(leg.path_lengths.line_length_m)) * _NM_PER_M - length) > forms.LENGTH_TOL_NM):
+                or (side in lengths_nm and abs(lengths_nm[side] - length) > forms.LENGTH_TOL_NM)):
             report("CAPTURE_LENGTH_OR_COUNT_MISMATCH", item)
 
 
@@ -303,12 +383,19 @@ def main(argv=None):
             if capture.raw.editor_version != observed["editor"]:
                 form.issue("CAPTURE_EDITOR_VERSION_MISMATCH", "editor_version")
             _route(form, capture.raw, design)
-            if capture.loaded.run.status == RunStatus.PARTIAL:
-                if len(problems) == prior_problem_count:
-                    notices.append(f"{form.label} - RAW_CORRESPONDENCE_ONLY: no analysis authorization.")
+            raw_corresponds = len(problems) == prior_problem_count
+            if capture.snapshot is None:
+                raw_only = raw_corresponds
                 form.issue("CAPTURE_PARTIAL")
                 if any(item.blocking and item.code == "UNKNOWN_PLANE" for item in capture.loaded.run.diagnostics.items):
                     form.issue("UNKNOWN_PLANE")
+            else:
+                replay_problems = _snapshot_problems(capture) if raw_corresponds else ()
+                raw_only = _REPLAY_REQUIRED in replay_problems
+                for reason in replay_problems:
+                    form.issue(reason, "snapshot.json")
+            if raw_only:
+                notices.append(f"{form.label} - RAW_CORRESPONDENCE_ONLY: no analysis authorization.")
             if observed["fill"] is None:
                 form.issue("MANUAL_PLANE_OBSERVATION_MISSING", forms.FILL)
 

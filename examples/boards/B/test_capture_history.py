@@ -3,14 +3,17 @@
 from contextlib import redirect_stderr, redirect_stdout
 import csv
 from dataclasses import replace
+from fractions import Fraction
 from hashlib import sha256
 from io import StringIO
+import json
 from pathlib import Path
 from runpy import run_path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from jlceda_sipi.contracts import (
     Diagnostic, Diagnostics, Pair, Polygon, PortLeg, RawBoard, RawLayer, RawLine, RawPad, RawPour,
@@ -31,6 +34,12 @@ PCB_FILE = "pcb/勿回显-private-PCB.epcb2"
 PAIR = Pair(PortLeg("TX_P", "J1.1", "J2.1"), PortLeg("TX_N", "J1.2", "J2.2"))
 WIDTHS_MIL = {"B0": 3, "Bwrong": 4, "B1": 5}
 TEST_DOUBLE = "synthetic-b02-k04-capture-protocol-test-double"
+OVERRIDES = json.dumps({
+    "reference_net": "GND", "return_margin_m": .0005,
+    "return_band_m": [.004, .004, .066, .006],
+    "coat": {"source": TEST_DOUBLE, "thickness_m": .00002032},
+}, indent=2).encode()
+REAL_K04 = __name__ == "__main__" and "--k04" in sys.argv
 
 
 def digest(tag):
@@ -91,7 +100,15 @@ def snapshot_test_double(case, raw):
     return Snapshot(source, raw.selection.pair, stack, tuple(segments), ())
 
 
-class CaptureHistoryTests(unittest.TestCase):
+def normalization_test_double(raw, overrides):
+    """Contract test double: callers must pass the original override bytes unchanged."""
+    if overrides != OVERRIDES:
+        raise AssertionError("not the original fixture input bytes")
+    case = next(case for case in CASES if raw.input_sha256 == digest(f"projection-{case}"))
+    return snapshot_test_double(case, raw)
+
+
+class _HistoryFixture(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory(prefix="synthetic-b02-capture-history-")
         self.addCleanup(temporary.cleanup)
@@ -134,7 +151,10 @@ class CaptureHistoryTests(unittest.TestCase):
                 writer.writerow((key, *fields))
         self.tables[case] = path
 
-    def capture(self, case, *, raw=None, partial=False, marker_changes=None, files=None, **metadata):
+    def snapshot_for(self, case, raw):
+        return snapshot_test_double(case, raw)
+
+    def capture(self, case, *, raw=None, snapshot=None, partial=False, marker_changes=None, files=None, **metadata):
         """Seal a K03 run from fixture data only; no genuine PCB bytes even exist."""
         raw = raw if raw is not None else raw_capture_test_double(case, partial=partial)
         marker = {
@@ -146,11 +166,11 @@ class CaptureHistoryTests(unittest.TestCase):
         marker.update(marker_changes or {})
         content = {
             "capture.json": marker, "raw.json": raw, "inputs/raw.json": raw,
-            "inputs/selection.json": raw.selection, "inputs/overrides.json": {"reference_net": "GND"},
+            "inputs/selection.json": raw.selection, "inputs/overrides.json": OVERRIDES,
         }
         key = None
         if not partial:
-            snapshot = snapshot_test_double(case, raw)
+            snapshot = self.snapshot_for(case, raw) if snapshot is None else snapshot
             content["snapshot.json"] = snapshot
             key = comparison_key({
                 "scope": "selected-path-capture-v1", "capture": marker, "snapshot": to_document(snapshot),
@@ -168,7 +188,7 @@ class CaptureHistoryTests(unittest.TestCase):
         settings = {
             "id": f"private-run-{case}",
             "status": RunStatus.PARTIAL if partial else RunStatus.COMPLETE,
-            "scope": "selected-path", "program_version": "synthetic-test-only", "adapter_version": "d01-read-v1",
+            "scope": "selected-path", "program_version": "0.1.0", "adapter_version": "d01-read-v1",
             "artifacts": (), "comparison_key": key, "selection": raw.selection,
             "diagnostics": Diagnostics(raw.diagnostics.items + ((BLOCKED,) if partial else ())),
         }
@@ -206,14 +226,36 @@ class CaptureHistoryTests(unittest.TestCase):
     def local_bytes(self):
         return {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
 
+
+class CaptureHistoryTests(_HistoryFixture):
+    def run(self, result=None):
+        with patch.dict(MAIN.__globals__, _load_replay=lambda: normalization_test_double):
+            return super().run(result)
+
     def test_three_captures_with_rebuilt_ids_and_reversed_line_storage_only_go_to_review(self):
         before = self.local_bytes()
-        result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(SCRIPT), *self.args()],
-                                capture_output=True, check=False, text=True, encoding="utf-8")
-        self.assert_redacted(result.stdout + result.stderr)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(result.stdout.startswith("REVIEW_REQUIRED:"), result.stdout)
+        code, output = self.run_check()
+        self.assertEqual(code, 0, output)
+        self.assertTrue(output.startswith("REVIEW_REQUIRED:"), output)
         self.assertEqual(self.local_bytes(), before)
+
+    def test_complete_without_installed_replay_offers_only_raw_correspondence(self):
+        with patch.dict(MAIN.__globals__, _load_replay=lambda: None):
+            self.assert_blocked("CAPTURE_NORMALIZATION_REPLAY_REQUIRED", "B1 - RAW_CORRESPONDENCE_ONLY")
+
+    def test_replay_error_is_blocking_and_redacted(self):
+        def failed_replay_test_double(raw, overrides):
+            raise ValueError("private-local-stack-details")
+
+        with patch.dict(MAIN.__globals__, _load_replay=lambda: failed_replay_test_double):
+            self.assert_blocked("CAPTURE_NORMALIZATION_REPLAY_FAILED")
+
+    def test_snapshot_resealed_with_wrong_dimensions_differs_from_replay(self):
+        raw = raw_capture_test_double("B1")
+        good = snapshot_test_double("B1", raw)
+        wrong = replace(good.segments[1], width_m=.0001016, gap_m=.0001524)
+        self.capture("B1", raw=raw, snapshot=replace(good, segments=(good.segments[0], wrong, good.segments[2])))
+        self.assert_blocked("CAPTURE_NORMALIZATION_MISMATCH")
 
     def test_wrong_and_repair_roles_must_bind_their_own_source_bytes(self):
         self.captures["Bwrong"], self.captures["B1"] = self.captures["B1"], self.captures["Bwrong"]
@@ -294,6 +336,60 @@ class CaptureHistoryTests(unittest.TestCase):
                 self.capture("B1", raw=replace(normal, pads=pads))
                 self.assert_blocked(f"P_from_pad_id {reason}")
 
+    def test_raw_d1_physical_fields_and_pad_centers_cannot_contradict_the_table(self):
+        raw = raw_capture_test_double("B1")
+        for index, change, reason in (
+            (1, {"id": "999"}, "D1_thickness_and_end_surfaces CAPTURE_LAYER_ORDER_MISMATCH"),
+            (1, {"thickness": 4.2}, "D1_thickness_and_end_surfaces CAPTURE_THICKNESS_MISMATCH"),
+            (1, {"er": 3.5}, "D1_Dk_and_source CAPTURE_DK_MISMATCH"),
+            (0, {"thickness": 1.3}, "L1_copper_thickness CAPTURE_THICKNESS_MISMATCH"),
+        ):
+            with self.subTest(reason=reason):
+                layers = tuple(replace(layer, **change) if i == index else layer
+                               for i, layer in enumerate(raw.layers))
+                self.capture("B1", raw=replace(raw, layers=layers))
+                self.assert_blocked(reason)
+        # Move both the actual landing and its center; the wide test pad still touches TX.
+        dx = .125 / .0254
+        pads = tuple(
+            replace(pad, center=(pad.center[0] + dx, pad.center[1]), copper=tuple(
+                replace(polygon, outline=tuple((x + dx, y) for x, y in polygon.outline))
+                for polygon in pad.copper
+            )) if pad.endpoint == PAIR.p.from_pad else pad for pad in raw.pads
+        )
+        self.capture("B1", raw=replace(raw, pads=pads))
+        result = self.assert_blocked("P_from_pad_center CAPTURE_PAD_CENTER_MISMATCH")
+        self.assertNotIn("CAPTURE_ROUTE_SHAPE_MISMATCH", result)
+
+    def test_length_boundary_is_closed_for_raw_mil_and_mm(self):
+        raw = raw_capture_test_double("B1")
+        # 60.00000002516 mm minus 59.90000002516 mm is exactly 0.10 mm.
+        def mil(point):
+            return (196.8503927, point[1]) if point[0] == 196.8503937 else point
+
+        lines = tuple(replace(line, start=mil(line.start), end=mil(line.end)) for line in raw.lines)
+        self.capture("B1", raw=replace(raw, lines=lines))
+        self.table("B1", P_length_and_segment_count=("59.90000002516;3", "mm"))
+        self.assertEqual(self.run_check()[0], 0)
+        self.table("B1", P_length_and_segment_count=("59.90000002515;3", "mm"))
+        self.assert_blocked("P_length_and_segment_count CAPTURE_LENGTH_OR_COUNT_MISMATCH")
+
+        x_mm = {196.8503937: 4.999999, 984.2519685: 25.000001,
+                1377.9527559: 34.999999, 2559.0551181: 64.999999}
+
+        def mm(point):
+            x, y = point
+            convert = lambda value: float(Fraction(str(value)) * Fraction("0.0254"))
+            return x_mm.get(x, convert(x)), convert(y)
+
+        lines = tuple(replace(line, start=mm(line.start), end=mm(line.end), width=.127) for line in raw.lines)
+        pads = tuple(replace(pad, center=mm(pad.center), copper=tuple(
+            replace(poly, outline=tuple(map(mm, poly.outline))) for poly in pad.copper
+        )) for pad in raw.pads)
+        self.capture("B1", raw=replace(raw, coordinates_unit="mm", pads=pads, lines=lines))
+        self.table("B1", P_length_and_segment_count=("60.1;3", "mm"), N_length_and_segment_count=("59.9;3", "mm"))
+        self.assertEqual(self.run_check()[0], 0)
+
     def test_known_synthetic_and_explicit_d01_test_double_are_blocked(self):
         normal = raw_capture_test_double("B1")
         for raw in (
@@ -303,6 +399,8 @@ class CaptureHistoryTests(unittest.TestCase):
             with self.subTest(kind=raw.kind):
                 self.capture("B1", raw=raw)
                 self.assert_blocked("SYNTHETIC_CAPTURE_NOT_ALLOWED")
+        self.capture("B1", program_version="V03-G05-D01-IN-MEMORY-TEST-DOUBLE")
+        self.assert_blocked("SYNTHETIC_CAPTURE_NOT_ALLOWED")
 
     def test_frozen_design_id_cannot_be_used_as_a_site_primitive_id(self):
         raw = raw_capture_test_double("B1")
@@ -353,5 +451,57 @@ class CaptureHistoryTests(unittest.TestCase):
         self.assert_redacted(result.stdout + result.stderr)
 
 
+@unittest.skipUnless(REAL_K04, "Run explicitly with --k04 in an installed K04 environment")
+class K04ReplayTests(_HistoryFixture):
+    def setUp(self):
+        self.replay = MAIN.__globals__["_load_replay"]()
+        self.assertIsNotNone(self.replay, "--k04 requires the installed K04 offline normalization entry")
+        super().setUp()
+
+    def snapshot_for(self, case, raw):
+        produced = self.replay(raw, OVERRIDES)
+        self.assertIsInstance(produced, Snapshot, "K04 must normalize the known-copper test double")
+        return produced
+
+    def test_k04_positive_offline_review_and_no_writes_via_cli(self):
+        before = self.local_bytes()
+        result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(SCRIPT), *self.args()],
+                                capture_output=True, check=False, text=True, encoding="utf-8")
+        self.assert_redacted(result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith("REVIEW_REQUIRED:"), result.stdout)
+        self.assertEqual(self.local_bytes(), before)
+
+    def test_k04_refuses_resealed_wrong_dimensions_primitive_lock_and_signal_layer(self):
+        raw = raw_capture_test_double("B1")
+        saved = self.snapshot_for("B1", raw)
+        first, middle, last = saved.segments
+        altered_width = replace(middle, width_m=.0001016, gap_m=.0001524)
+        altered_p = replace(first, p=replace(first.p, ids=("private-stale-line",)), locked=False)
+        for edited in (
+            replace(saved, segments=(first, altered_width, last)),
+            replace(saved, segments=(altered_p, middle, last)),
+            replace(saved, stack=replace(saved.stack, signal="private-unbound-layer")),
+        ):
+            self.capture("B1", raw=raw, snapshot=edited)
+            self.assert_blocked("CAPTURE_NORMALIZATION_MISMATCH")
+
+    def test_k04_refuses_forged_verified_snapshot_for_unknown_or_slotted_copper(self):
+        raw = raw_capture_test_double("B1")
+        solid = raw.pours[0]
+        saved = self.snapshot_for("B1", raw)
+        slot = ((1040, 120), (1060, 120), (1060, 270), (1040, 270))
+        for changed, diagnostic in (
+            (replace(raw, pours=(replace(solid, fill_status="unknown", fills=()),),
+                     diagnostics=Diagnostics((UNKNOWN,))), "UNKNOWN_PLANE"),
+            (replace(raw, pours=(replace(solid, fills=(replace(solid.fills[0], holes=(slot,)),)),)), "PLANE_GAP"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.capture("B1", raw=changed, snapshot=saved)
+                self.assert_blocked("CAPTURE_NORMALIZATION_BLOCKED", diagnostic)
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if REAL_K04:
+        sys.argv.remove("--k04")
+    unittest.main(defaultTest="K04ReplayTests" if REAL_K04 else "CaptureHistoryTests")
