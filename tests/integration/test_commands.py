@@ -745,6 +745,17 @@ def test_explicit_capture_parent_cannot_carry_witness_even_if_resealed(
     assert not any((out / name).exists() for name in ("candidates.json", "diff.json", "roles"))
 
 
+def _split_fixture_segment(segment):
+    p_mid, n_mid = ((leg.start_m[0] + (leg.end_m[0] - leg.start_m[0]) / 2, leg.start_m[1])
+                    for leg in (segment.p, segment.n))
+    return (
+        replace(segment, id=segment.id + "-head", p=replace(segment.p, end_m=p_mid),
+                n=replace(segment.n, end_m=n_mid)),
+        replace(segment, id=segment.id + "-tail", p=replace(segment.p, start_m=p_mid),
+                n=replace(segment.n, start_m=n_mid)),
+    )
+
+
 @pytest.fixture(scope="module")
 def report_structure_comparison_test_double(tmp_path_factory):
     """Produce archived roles with one real geometric split and merge on invented data."""
@@ -756,13 +767,7 @@ def report_structure_comparison_test_double(tmp_path_factory):
     def split_test_snapshot(label, split_index):
         # The live-shaped metadata exercises reporting only; these are
         # offline calculations with an explicitly fake capture and R01.
-        segment = snapshot.segments[split_index]
-        p_mid, n_mid = ((leg.start_m[0] + (leg.end_m[0] - leg.start_m[0]) / 2, leg.start_m[1])
-                        for leg in (segment.p, segment.n))
-        head = replace(segment, id=segment.id + "-head", p=replace(segment.p, end_m=p_mid),
-                       n=replace(segment.n, end_m=n_mid))
-        tail = replace(segment, id=segment.id + "-tail", p=replace(segment.p, start_m=p_mid),
-                       n=replace(segment.n, start_m=n_mid))
+        head, tail = _split_fixture_segment(snapshot.segments[split_index])
         supplied = replace(snapshot, source=replace(
             snapshot.source, kind="jlceda-cli", revision=label + "-test-double",
             editor_version="synthetic-report-structure-test-double", input_sha256=sha256(label.encode()).hexdigest(),
@@ -876,6 +881,52 @@ def test_report_rejects_inconsistent_resealed_comparison(
     assert (code, summary["status"]) == (3, "FAILED") and _codes(summary) == {"REPORT_EVIDENCE_MISMATCH"}
     assert summary["diagnostics"]["items"][0]["path"] == field
     assert not any((rejected / name).exists() for name in ("report.html", "report.json", "evidence"))
+
+
+@pytest.mark.parametrize(("source_ids", "observed_ids", "valid"), [
+    (("P2", "N2"), ("read-p", "read-n"), True),
+    (("tail-p", "tail-n"), ("read-p", "read-n"), True),
+    (("P2", "N2"), ("P2", "read-n"), True),  # P ID retained in the new revision.
+    ((), ("read-p", "read-n"), False),
+    (("P1", "N1"), ("read-p", "read-n"), False),  # outside the matched group
+    (("P2", "tail-n"), ("read-p", "read-n"), False),  # not from one original segment
+    (("N2", "P2"), ("read-p", "read-n"), False),
+    (("P2", "N2"), ("read-n", "read-p"), False),
+    (("P2", "N2", "foreign-p"), ("read-p", "read-n"), False),
+])
+def test_report_dimension_note_binds_ordered_remapped_primitives(source_ids, observed_ids, valid):
+    """Exercise structural signatures only, with a merged pair of invented original segments."""
+    snapshot = loads(Snapshot, SNAPSHOT.read_bytes())
+    lead, neck, exit_segment = snapshot.segments
+    head, tail = _split_fixture_segment(neck)
+    tail = replace(tail, p=replace(tail.p, ids=("tail-p",)), n=replace(tail.n, ids=("tail-n",)))
+    before = replace(snapshot, segments=(lead, head, tail, exit_segment))
+    actual_p = "P2" if "P2" in observed_ids else "read-p"
+    actual = replace(neck, id="read-neck", p=replace(neck.p, ids=(actual_p,)), n=replace(neck.n, ids=("read-n",)))
+    after = replace(snapshot, segments=(lead, actual, exit_segment))
+    matches = (SegmentMatch((lead.id,), (lead.id,)), SegmentMatch((head.id, tail.id), (actual.id,)),
+               SegmentMatch((exit_segment.id,), (exit_segment.id,)))
+    note = Diagnostic(Stage.COMPARE, "ACTUAL_DIMENSION_DIFFERS_FROM_PLAN", "/after/segments/1/width_mm",
+                      "Synthetic note signature", blocking=False,
+                      primitive_ids=tuple(dict.fromkeys(source_ids + observed_ids)))
+    fixture = loads(Diff, (EXAMPLES / "contracts/diff.incomparable.v1.json").read_bytes())
+    comparable = replace(
+        fixture, status=DiffStatus.PLAN_MISMATCH, matches=matches, diagnostics=Diagnostics((note,)),
+        prediction=replace(fixture.prediction, comparison_key=fixture.before.comparison_key),
+        after=replace(fixture.after, comparison_key=fixture.before.comparison_key),
+        baseline_worst_rel_error=0, predicted_worst_rel_error=0, actual_worst_rel_error=0,
+        improvement_unavailable_reason="Synthetic zero baseline",
+    )
+    comparable = loads(Diff, dumps(comparable))
+    if valid:
+        decisions._verify_report_diff(comparable, before, after)
+    else:
+        with pytest.raises(analysis._Failure) as rejected:
+            decisions._verify_report_diff(comparable, before, after)
+        assert rejected.value.exit_code == 3
+        assert [(d.code, d.path) for d in rejected.value.diagnostics.items] == [
+            ("REPORT_EVIDENCE_MISMATCH", "/diff.json/diagnostics"),
+        ]
 
 
 @pytest.mark.parametrize("zero_baseline", [False, True])

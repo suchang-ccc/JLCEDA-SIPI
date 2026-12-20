@@ -770,15 +770,22 @@ def _verify_report_diff(diff: Diff, before: Snapshot, after: Snapshot) -> None:
     if (diff.status == DiffStatus.PLAN_MISMATCH) != bool(mismatches):
         _report_evidence_mismatch("/diff.json/diagnostics")
     if mismatches:
-        # Check the recorded diagnosis points into the archived actual path.
-        # The plan itself is not present here; do not recalculate dimensions.
+        # Prediction keeps the baseline primitive IDs. R01 records the first-seen
+        # P/N union of one baseline segment and the pointed-to actual segment.
+        # Require a candidate in the archived group, without redoing alignment.
+        original = {segment.id: segment.p.ids + segment.n.ids for segment in before.segments}
+        matched = {id_: match.before_ids for match in diff.matches for id_ in match.after_ids}
         dimensions = {
-            f"/after/segments/{i}/{field}_mm": frozenset(segment.p.ids + segment.n.ids)
+            f"/after/segments/{i}/{field}_mm": segment
             for i, segment in enumerate(after.segments) for field in ("width", "gap")
         }
         for note in mismatches:
-            ids = dimensions.get(note.path)
-            if note.stage != Stage.COMPARE or note.blocking or ids is None or not ids.issubset(note.primitive_ids):
+            segment = dimensions.get(note.path)
+            if note.stage != Stage.COMPARE or note.blocking or segment is None:
+                _report_evidence_mismatch("/diff.json/diagnostics")
+            observed = segment.p.ids + segment.n.ids
+            if not any(note.primitive_ids == tuple(dict.fromkeys(original[id_] + observed))
+                       for id_ in matched[segment.id]):
                 _report_evidence_mismatch("/diff.json/diagnostics")
 
 
