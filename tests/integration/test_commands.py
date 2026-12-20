@@ -13,9 +13,9 @@ import pytest
 from jlceda_sipi import channel, report
 from jlceda_sipi.cli import main
 from jlceda_sipi.contracts import (
-    CandidateStatus, ContractError, Decision, Diagnostic, Diagnostics, Diff, DiffStatus, FrequencySweep,
-    Limits, Polygon, RawBoard, Response, RunStatus, SectionResult, SegmentMatch, Setup, Snapshot, Stage,
-    copper, dumps, loads,
+    CandidateStatus, ContractError, Decision, DecisionStatus, Diagnostic, Diagnostics, Diff, DiffStatus, FrequencySweep,
+    Limits, Polygon, RawBoard, Response, RunRef, RunStatus, SectionResult, SegmentMatch, Setup, Snapshot, Stage,
+    WorstPoint, copper, dumps, loads,
 )
 from jlceda_sipi.pipeline import analysis, decisions
 from jlceda_sipi.report import render
@@ -435,6 +435,77 @@ def test_witness_changed_after_rendering_does_not_publish_a_report(
     assert (code, summary["status"]) == (3, "FAILED")
     assert _codes(summary) == {"RUN_ARTIFACT_UNAVAILABLE"}
     assert not any((output / name).exists() for name in ("report.html", "report.json", "evidence/manifest.json"))
+
+
+@needs_geometry
+@pytest.mark.parametrize("conflict", [
+    "snapshot.json", "setup.json", "response.json", "sections.json", "record/Sections/prior.JSON",
+    "analysis.json", "optimization.json", "diff.json", "record/Roles/before/metadata.json",
+    "parent", "comparison-key", "worst-point", "decision", "role-note",
+])
+def test_witness_failure_refuses_stale_display_or_derived_evidence(
+    tmp_path, capsys, monkeypatch, blocked_capture_at_d01_test_boundary, conflict,
+):
+    capture = blocked_capture_at_d01_test_boundary(with_witness=True)
+    files, changes = {}, {}
+    if "/" in conflict or "." in conflict:
+        files[conflict] = SNAPSHOT.read_bytes() if conflict == "snapshot.json" else b"{}"
+    elif conflict == "parent":
+        changes["parents"] = (RunRef("prior-analysis-test-double", "1" * 64, "2" * 64),)
+    elif conflict == "comparison-key":
+        changes["comparison_key"] = "2" * 64
+    elif conflict == "worst-point":
+        changes["worst_point"] = WorstPoint("neck", ("P2", "N2"), 125, 0.25)
+    elif conflict == "decision":
+        changes["decision"] = Decision(DecisionStatus.INSUFFICIENT, (), False, diagnostics=capture.run.diagnostics)
+    else:
+        changes["diagnostics"] = Diagnostics((*capture.run.diagnostics.items, decisions._ACTUAL_PATH_ONLY))
+
+    mixed = _republish(capture, tmp_path / "mixed-failure", files=files, **changes)
+    assert load_run(mixed.directory, allow_incomplete=True) == mixed
+    original = _publication_bytes(mixed)
+    monkeypatch.setattr(copper, "loads", _never)
+    monkeypatch.setattr(report, "render", _never)
+    output = tmp_path / "refused-report"
+    code, summary = _report(capsys, mixed, output)
+    assert (code, summary["status"]) == (3, "FAILED") and _codes(summary) == {"REPORT_EVIDENCE_MISMATCH"}
+    assert not any((output / name).exists() for name in ("report.html", "report.json", "evidence"))
+    assert _publication_bytes(mixed) == original
+
+
+@needs_geometry
+def test_witness_failure_can_preserve_undisplayed_original_bytes(
+    tmp_path, capsys, monkeypatch, blocked_capture_at_d01_test_boundary,
+):
+    capture = blocked_capture_at_d01_test_boundary(with_witness=True)
+    name, opaque = "notes/projection.blob", b"\x00opaque-geometry-private-token\xff"
+    packed = _republish(capture, tmp_path / "capture-with-opaque-local-attachment", files={name: opaque})
+    monkeypatch.setattr(copper, "loads", _never)
+    output = tmp_path / "failure-report"
+    code, summary = _report(capsys, packed, output)
+    assert (code, summary["status"]) == (3, "PARTIAL")
+    wrapper = load_run(output, allow_incomplete=True)
+    assert not wrapper.run.parents and wrapper.run.comparison_key is None
+    embedded = load_run(output / "evidence", allow_incomplete=True)
+    assert _publication_bytes(embedded) == _publication_bytes(packed)
+    html = wrapper.read_bytes("report.html").decode()
+    assert "UNKNOWN_PLANE" in html and "<svg" not in html and "opaque-geometry-private-token" not in html
+
+
+def test_non_witness_analysis_failure_can_show_its_current_partial_snapshot(tmp_path, capsys, monkeypatch):
+    setup = loads(Setup, SETUP.read_bytes())
+    changed = replace(setup.selection.pair, p=replace(setup.selection.pair.p, net="wrong-P-test-port"))
+    settings = _file(tmp_path / "setup.json", replace(setup, selection=replace(setup.selection, pair=changed)))
+    monkeypatch.setattr(analysis, "solve", _never)
+    failure = analysis.analyze_run(snapshot=SNAPSHOT, setup=settings, out=tmp_path / "analysis")
+    assert (failure.exit_code, failure.run.run.status) == (2, RunStatus.PARTIAL)
+    output = tmp_path / "failure-report"
+    code, summary = _report(capsys, failure.run, output)
+    assert (code, summary["status"]) == (3, "PARTIAL") and _codes(summary) == {"CHANNEL_PORT_MISMATCH"}
+    wrapper = load_run(output, allow_incomplete=True)
+    html = wrapper.read_bytes("report.html").decode()
+    assert "证据不足" in html and "<svg" in html
+    assert wrapper.read_bytes("evidence/snapshot.json") == SNAPSHOT.read_bytes()
 
 
 @pytest.mark.parametrize("role", ["analysis", "plan"])

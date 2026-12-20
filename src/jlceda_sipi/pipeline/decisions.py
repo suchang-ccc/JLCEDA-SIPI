@@ -35,6 +35,10 @@ _DISPLAY_FILES = frozenset({
 })
 _PLAN_FILES = frozenset({"inputs/limits.json", "limits.json", "candidates.json"})
 _DIFF_FILES = frozenset({"diff.json"})
+_DERIVED_REPORT_FILES = _DISPLAY_FILES | _PLAN_FILES | _DIFF_FILES | frozenset({
+    "sections.json", "analysis.json", "conditions.json", "analysis-artifacts.json",
+    "optimization.json", "comparison.json",
+})
 _PREDICTION_ONLY = Diagnostic(
     Stage.OPTIMIZE, "PREDICTION_ONLY", "/optimization.json/path_role",
     "本页快照、最坏点和曲线是首选方案的计算预测；板版本字段属于原版，不代表已改板或实测。",
@@ -186,6 +190,20 @@ def _hashes(run: LoadedRun, files: frozenset[str]) -> dict[str, str]:
 def _role_notes(diagnostics: Diagnostics) -> tuple[Diagnostic, ...]:
     return tuple(item for item in diagnostics.items
                  if item.code in _ROLE_CODES or item.path in _ROLE_PATHS)
+
+
+def _witness_failure_is_mixed(run: Run, files: set[str]) -> bool:
+    if not _has_copper_witness(files):
+        return False
+    if (run.parents or run.comparison_key is not None or run.worst_point is not None
+            or run.decision is not None or _role_notes(run.diagnostics)):
+        return True
+    for path in files:
+        *folders, name = path.casefold().split("/")
+        if (name in _DERIVED_REPORT_FILES or "roles" in folders
+                or (folders[-1:] == ["sections"] and name.endswith(".json"))):
+            return True
+    return False
 
 
 def _claims(run: LoadedRun, files: set[str]) -> tuple[bool, bool]:
@@ -844,10 +862,13 @@ def _report_role_snapshots(
 
 
 def _verify_report_source(source: LoadedRun) -> None:
-    """Require one verified product source for a complete report, without replaying physics."""
-    if source.run.status != RunStatus.COMPLETE:
-        return  # H01 displays only the checked failure evidence in this case.
+    """Check source roles before rendering without replaying physics."""
     files = _paths(source)
+    if source.run.status != RunStatus.COMPLETE:
+        if _witness_failure_is_mixed(source.run, files):
+            analysis._fail(3, Stage.REPORT, "REPORT_EVIDENCE_MISMATCH", "/run",
+                           "A capture failure with native copper evidence cannot contain derived results or parents")
+        return  # H01 displays only the checked failure evidence in this case.
     display = _display_hashes(source)
     analysis_markers = {"analysis.json", "conditions.json"}
     analysis_claim = bool(analysis_markers & files)
