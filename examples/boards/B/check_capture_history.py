@@ -269,20 +269,22 @@ def _layer_checks(form, raw):
     return signal
 
 
-def _lines(form, raw, shape, signal):
+def _lines(form, raw, shape, centerlines, signal):
     scale = forms.UNIT_NM[raw.coordinates_unit]
     lines = {line.id: line for line in raw.lines}
     design_ids = {segment[f"{side}_design_id"] for segment in shape for side in ("p", "n")}
+    x = centerlines["x_breakpoints_nm"]
     mapping = {}
     lengths_nm = {}
     for side in ("P", "N"):
         net, = form.field(f"{side}_net", "t")
+        y = centerlines[side.lower()]["y_nm"]
         lengths = []
-        for segment in shape:
+        for i, segment in enumerate(shape):
             slot = segment["id"]
             prefix = f"{side}_{slot}"
             item = f"{prefix}_primitive_id_and_endpoints"
-            identity, *expected = form.field(item, "tcccc")
+            identity, *observed = form.field(item, "tcccc")
             mapping[side, slot] = identity
             if identity in design_ids:
                 form.issue("CAPTURE_DESIGN_ID_NOT_ALLOWED", item)
@@ -296,7 +298,8 @@ def _lines(form, raw, shape, signal):
                 form.issue("CAPTURE_LAYER_MISMATCH", item)
             # Frozen B runs in +X; the original LINE may be stored either way.
             endpoints = tuple(Fraction(str(v)) * scale for point in sorted((line.start, line.end)) for v in point)
-            if not forms.near(endpoints, expected):
+            frozen = (x[i], y, x[i + 1], y)
+            if not forms.near(endpoints, observed) or not forms.near(endpoints, frozen):
                 form.issue("CAPTURE_ENDPOINTS_MISMATCH", item)
             if endpoints[1] != endpoints[3]:
                 form.issue("CAPTURE_NONHORIZONTAL_LINE", item)
@@ -342,17 +345,20 @@ def _route(form, raw, design):
     if len(raw.pads) != 4 or len(raw.lines) != len(shape) * 2 or raw.arcs or raw.vias:
         report("CAPTURE_ROUTE_SHAPE_MISMATCH")
         return
-    mapping, lengths_nm = _lines(form, raw, shape, signal)
+    centerlines = design["centerlines"]
+    x = centerlines["x_breakpoints_nm"]
+    mapping, lengths_nm = _lines(form, raw, shape, centerlines, signal)
     ports_match = True
     scale = forms.UNIT_NM[raw.coordinates_unit]
     pad_size = get("pad_size_xy", "cc")
     pads = {pad.endpoint: pad for pad in raw.pads}
     for side in ("P", "N"):
         leg = getattr(raw.selection.pair, side.lower())
+        y = centerlines[side.lower()]["y_nm"]
         if leg.net != get(f"{side}_net", "t")[0]:
             report("CAPTURE_PORT_MISMATCH", f"{side}_net")
             ports_match = False
-        for port in ("from", "to"):
+        for port, frozen_x in (("from", x[0]), ("to", x[-1])):
             item = f"{side}_{port}_pad_id"
             endpoint, identity = get(item, "tt")
             pad = pads.get(endpoint)
@@ -363,15 +369,19 @@ def _route(form, raw, design):
                 if pad.layers != (signal,):
                     report("CAPTURE_LAYER_MISMATCH", item)
                 center = f"{side}_{port}_pad_center"
-                measured = tuple(Fraction(str(v)) * scale for v in pad.center)
-                if not forms.near(measured, get(center, "cc")):
+                api_center = tuple(Fraction(str(v)) * scale for v in pad.center)
+                observed = get(center, "cc")
+                frozen = (frozen_x, y)
+                # The table already agrees with the frozen design. Do not
+                # spend the coordinate budget again by using it as a bridge.
+                if not forms.near(api_center, observed) or not forms.near(api_center, frozen):
                     report("CAPTURE_PAD_CENTER_MISMATCH", center)
                 rectangle = _pad_rectangle_nm(pad, scale)
                 if rectangle is None:
                     report("CAPTURE_PAD_RECTANGLE_UNVERIFIED", item)
                 else:
                     copper_center, copper_size = rectangle
-                    if not forms.near(copper_center, measured):
+                    if any(not forms.near(copper_center, target) for target in (api_center, observed, frozen)):
                         report("CAPTURE_PAD_CENTER_MISMATCH", center)
                     if (not forms.near(copper_size, pad_size)
                             or not forms.near(copper_size, design["pad_size_xy_nm"])):

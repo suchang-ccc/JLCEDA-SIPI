@@ -61,6 +61,14 @@ def rectangular_copper_mil(center, width_mm=.500, height_mm=.150):
     return Polygon(((x - w, y - h), (x + w, y - h), (x + w, y + h), (x - w, y + h)))
 
 
+def change_test_double_pad(raw, endpoint, *, center=None, copper=None):
+    return replace(raw, pads=tuple(
+        replace(pad, center=center if center is not None else pad.center,
+                copper=(copper,) if copper is not None else pad.copper)
+        if pad.endpoint == endpoint else pad for pad in raw.pads
+    ))
+
+
 def raw_capture_test_double(case, *, geometry=None, partial=False):
     # Invented geometry independent of the production pairing function.
     x = (196.8503937, 984.2519685, 1377.9527559, 2559.0551181)
@@ -368,6 +376,79 @@ class CaptureHistoryTests(_HistoryFixture):
         result = self.assert_blocked("P_from_pad_center CAPTURE_PAD_CENTER_MISMATCH")
         self.assertNotIn("CAPTURE_ROUTE_SHAPE_MISMATCH", result)
 
+    def test_four_pad_centers_on_a_tenth_mil_grid_do_not_change_the_unchanged_line_endpoints(self):
+        raw = raw_capture_test_double("B1")
+        pads = []
+        for pad in raw.pads:
+            center = tuple(round(value, 1) for value in pad.center)
+            pads.append(replace(pad, center=center, copper=(rectangular_copper_mil(center),)))
+        self.capture("B1", raw=replace(raw, pads=tuple(pads)))
+        output = self.assert_blocked(*(f"{side}_{end}_pad_center CAPTURE_PAD_CENTER_MISMATCH"
+                                       for side in ("P", "N") for end in ("from", "to")))
+        self.assertNotIn("CAPTURE_ENDPOINTS_MISMATCH", output)
+        self.assertNotIn("CAPTURE_ROUTE_SHAPE_MISMATCH", output)
+
+    def test_manual_center_cannot_bridge_out_of_tolerance_capture_sources(self):
+        # API at 196.9/201.9 mil is +1.26 um on each axis. Both independent
+        # readings are separately within 1 um of the intermediate table value.
+        near_manual = (196.87, 201.87)
+        grid_center = (196.9, 201.9)
+        self.table("B1", P_from_pad_center=("5.0005;5.1275", "mm"))
+        for center, copper_center in (
+            (grid_center, near_manual),
+            (near_manual, grid_center),
+            (grid_center, grid_center),
+        ):
+            with self.subTest(center=center, copper_center=copper_center):
+                raw = change_test_double_pad(raw_capture_test_double("B1"), PAIR.p.from_pad,
+                                             center=center, copper=rectangular_copper_mil(copper_center))
+                self.capture("B1", raw=raw)
+                output = self.assert_blocked("P_from_pad_center CAPTURE_PAD_CENTER_MISMATCH")
+                self.assertNotIn("CAPTURE_ROUTE_SHAPE_MISMATCH", output)
+
+    def test_copper_center_must_also_agree_directly_with_manual_and_api_readings(self):
+        raw = raw_capture_test_double("B1")
+        # Opposite signed offsets each below 1 um of the frozen center.
+        left, right = 196.82, 196.88
+        y = 201.8503937
+        for api_x, manual_x in ((196.8503937, left), (left, 196.8503937)):
+            with self.subTest(api_x=api_x, manual_x=manual_x):
+                self.table("B1", P_from_pad_center=(f"{manual_x};{y}", "mil"))
+                self.capture("B1", raw=change_test_double_pad(
+                    raw, PAIR.p.from_pad, center=(api_x, y), copper=rectangular_copper_mil((right, y)),
+                ))
+                self.assert_blocked("P_from_pad_center CAPTURE_PAD_CENTER_MISMATCH")
+
+    def test_center_error_with_unknown_copper_never_gets_raw_correspondence(self):
+        center = (196.9, 201.9)
+        raw = change_test_double_pad(raw_capture_test_double("B1", partial=True), PAIR.p.from_pad,
+                                     center=center, copper=rectangular_copper_mil(center))
+        self.capture("B1", raw=raw, partial=True)
+        self.table("B1", P_from_pad_center=("5.0005;5.1275", "mm"),
+                   L2_real_fill_ids_and_check_rectangle_coverage=("missing", "", "", "private-reason"))
+        output = self.assert_blocked("P_from_pad_center CAPTURE_PAD_CENTER_MISMATCH", "B1 - UNKNOWN_PLANE",
+                                     "L2_real_fill_ids_and_check_rectangle_coverage MANUAL_PLANE_OBSERVATION_MISSING")
+        self.assertNotIn("B1 - RAW_CORRESPONDENCE_ONLY", output)
+
+    def test_manual_line_endpoints_cannot_bridge_an_out_of_tolerance_capture(self):
+        raw = raw_capture_test_double("B1")
+
+        def displaced(point):
+            x, y = point
+            return (984.302, y) if x == 984.2519685 else point
+
+        lines = tuple(replace(line, start=displaced(line.start), end=displaced(line.end)) for line in raw.lines)
+        self.capture("B1", raw=replace(raw, lines=lines))
+        self.table("B1", **{
+            f"{side}_{slot}_primitive_id_and_endpoints":
+            (f"{identity('B1', f'trace-{side}-{slot}')};{a};{y};{b};{y}", "mm")
+            for side, y in (("P", "5.127"), ("N", "4.873"))
+            for slot, a, b in (("s1", "5", "25.0005"), ("s2", "25.0005", "35"))
+        })
+        output = self.assert_blocked(*(f"{side}_{slot}_primitive_id_and_endpoints CAPTURE_ENDPOINTS_MISMATCH"
+                                       for side in ("P", "N") for slot in ("s1", "s2")))
+        self.assertNotIn("CAPTURE_ROUTE_SHAPE_MISMATCH", output)
+
     def test_pad_rectangular_copper_size_and_shape_are_not_inferred_from_contact_or_bounds(self):
         raw = raw_capture_test_double("B1")
         pad = next(pad for pad in raw.pads if pad.endpoint == PAIR.p.from_pad)
@@ -419,6 +500,46 @@ class CaptureHistoryTests(_HistoryFixture):
         self.capture("B1", raw=replace(raw, coordinates_unit="mm", pads=pads, lines=lines))
         self.table("B1", P_length_and_segment_count=("60.1;3", "mm"), N_length_and_segment_count=("59.9;3", "mm"))
         self.assertEqual(self.run_check()[0], 0)
+
+    def test_mm_pad_coordinate_boundary_includes_one_micrometre_but_not_more(self):
+        raw = raw_capture_test_double("B1")
+
+        def mm(point):
+            return tuple(float(Fraction(str(value)) * Fraction("0.0254")) for value in point)
+
+        raw_mm = replace(raw, coordinates_unit="mm",
+                         lines=tuple(replace(line, start=mm(line.start), end=mm(line.end), width=.127)
+                                     for line in raw.lines),
+                         pads=tuple(replace(pad, center=mm(pad.center), copper=tuple(
+                             replace(poly, outline=tuple(map(mm, poly.outline))) for poly in pad.copper
+                         )) for pad in raw.pads))
+        for offset in (1000, -1000, 1001, -1001):
+            with self.subTest(offset_nm=offset):
+                x, y = 5_000_000 + offset, 5_127_000 + offset
+
+                def coord(x, y):
+                    return x / 1_000_000, y / 1_000_000
+
+                copper = Polygon(tuple(coord(x + dx, y + dy) for dx, dy in (
+                    (-250_000, -75_000), (250_000, -75_000), (250_000, 75_000), (-250_000, 75_000),
+                )))
+                changed = change_test_double_pad(raw_mm, PAIR.p.from_pad, center=coord(x, y), copper=copper)
+                self.capture("B1", raw=changed)
+                if abs(offset) == 1000:
+                    self.assertEqual(self.run_check()[0], 0)
+                else:
+                    self.assert_blocked("P_from_pad_center CAPTURE_PAD_CENTER_MISMATCH")
+
+    def test_mil_to_mm_center_comparison_includes_exactly_one_micrometre(self):
+        raw = raw_capture_test_double("B1")
+        # 196.88/201.88 mil are 5.000752/5.127752 mm. Their exact midpoint
+        # rectangle and API center are both within the frozen bounds.
+        copper = Polygon(((187.04, 198.93), (206.72, 198.93), (206.72, 204.83), (187.04, 204.83)))
+        self.capture("B1", raw=change_test_double_pad(raw, PAIR.p.from_pad, center=(196.88, 201.88), copper=copper))
+        self.table("B1", P_from_pad_center=("4.999752;5.126752", "mm"))
+        self.assertEqual(self.run_check()[0], 0)
+        self.table("B1", P_from_pad_center=("4.999751;5.126752", "mm"))
+        self.assert_blocked("P_from_pad_center CAPTURE_PAD_CENTER_MISMATCH")
 
     def test_known_synthetic_and_explicit_d01_test_double_are_blocked(self):
         normal = raw_capture_test_double("B1")
@@ -594,6 +715,14 @@ class K04ReplayTests(_HistoryFixture):
                      for pad in raw.pads)
         self.publish_with_options(replace(raw, pads=pads), json.loads(OVERRIDES))
         self.assert_blocked("P_from_pad_id CAPTURE_PAD_SIZE_MISMATCH", "N_to_pad_id CAPTURE_PAD_SIZE_MISMATCH")
+
+    def test_k04_completed_normalization_does_not_prove_the_frozen_pad_center(self):
+        center = (196.9, 201.9)
+        raw = change_test_double_pad(raw_capture_test_double("B1"), PAIR.p.from_pad,
+                                     center=center, copper=rectangular_copper_mil(center))
+        self.publish_with_options(raw, json.loads(OVERRIDES))
+        self.table("B1", P_from_pad_center=("5.0005;5.1275", "mm"))
+        self.assert_blocked("P_from_pad_center CAPTURE_PAD_CENTER_MISMATCH")
 
 
 if __name__ == "__main__":
