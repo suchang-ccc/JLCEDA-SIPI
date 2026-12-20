@@ -477,7 +477,10 @@ def test_g05_resealed_refusal_report_never_inherits_an_old_rate(tmp_path, blocke
     has_diff = blocker == "SETUP_CHANGED"
     stage, path, status = ((Stage.COMPARE, "/after/setup", RunStatus.PARTIAL) if has_diff else
                            (Stage.STORAGE, "/actual-capture", RunStatus.FAILED))
-    diagnostics = Diagnostics((Diagnostic(stage, blocker, path, "G05 report verifier test double"),))
+    diagnostics = Diagnostics((Diagnostic(
+        stage, blocker, path, "G05 report verifier test double: seed metadata 33%, 1.25 recorded",
+        primitive_ids=("B-P-S2", "B-N-S2"), hint="Use the fixed Setup",
+    ),))
     selection = loads(Setup, (replay.TEMPLATES / "setup.v1.json").read_bytes()).selection if has_diff else None
     source_run = Run("g05-failure-test-double", status, "selected-path", "0.1.0", (),
                      adapter_version="d01-read-v1" if has_diff else None, selection=selection, diagnostics=diagnostics)
@@ -489,6 +492,7 @@ def test_g05_resealed_refusal_report_never_inherits_an_old_rate(tmp_path, blocke
                     replace(prior.after, comparison_key="b" * 64),
                     (SegmentMatch(("s1",), ("s1",)),), diagnostics=diagnostics)
         writer.write_json("diff.json", diff)
+        source_run = replace(source_run, parents=(diff.before, diff.prediction, diff.after))
     source = writer.finish(source_run)
     html = render(source)
 
@@ -505,18 +509,33 @@ def test_g05_resealed_refusal_report_never_inherits_an_old_rate(tmp_path, blocke
     assert report_with(html, "pristine") == 3
     marker = '<section id="comparison"><h2>原版、预测与实改</h2>'
     conditions = '<section id="conditions"><h2>工况与模型边界</h2>'
+    diagnostic_sha = next(item.sha256 for item in source.run.artifacts if item.path == "diagnostics.json")
     stale = '<p class="comparison-summary">实改改善率：67.809824%</p>'
+    integer_rate = "实改改善率（比例）：1"
     mutants = (
         ("old-rate-in-panel", html.replace(marker, marker + stale, 1), "comparison panel|without a Diff"),
         ("old-rate-outside-panel", html.replace("</body>", stale + "</body>", 1), "unsupported comparison"),
         ("old-encoded-rate-in-conditions",
          html.replace(conditions, conditions + "<p>实改<span>改善</span>率：67.809824&#37;</p>", 1),
-         "unsupported comparison"),
+         "conditions: expected only missing-evidence"),
         ("old-fraction-in-conditions", html.replace(conditions, conditions + "<p>0.6780982394664956</p>", 1),
-         "unsupported comparison"),
+         "conditions: expected only missing-evidence"),
+        ("old-integer-in-conditions", html.replace(conditions, conditions + f"<p>{integer_rate}</p>", 1),
+         "conditions: expected only missing-evidence"),
+        ("old-integer-instead-of-missing-text", html.replace("未提供已校验的叠层或工况。", integer_rate, 1),
+         "conditions: expected only missing-evidence"),
+        ("wrong-version", html.replace("0.1.0 /", "9.1.0 /", 1), "identity differs"),
+        ("wrong-artifact-sha", html.replace(diagnostic_sha, "f" * 64, 1), "diagnostics.json: report row"),
         ("unscoped-report-tail", html + stale, "single failed report document"),
     )
-    if not has_diff:
+    if has_diff:
+        mutants += (
+            ("wrong-directed-pad", html.replace("J2.1", "J1.1", 1), "identity differs"),
+            ("wrong-diff-note-pointer", html.replace("diff.json#/diagnostics/items/0", "diff.json#/diagnostics/items/1", 1),
+             "diff.json#/diagnostics/items/0: report row"),
+            ("wrong-inventory-parent", html.replace("run.json#/parents/0", "run.json#/parents/1", 1), "parent/0: report row"),
+        )
+    else:
         mutants += (("old-roles-without-diff", html.replace(marker, marker + _comparison(comparison_test_double(), False), 1),
                      "without a Diff"),)
     for label, changed, message in mutants:
