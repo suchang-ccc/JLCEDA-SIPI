@@ -7,9 +7,9 @@ import subprocess
 
 import pytest
 
-from jlceda_sipi.adapters.jlceda import Session, capture, discover
+from jlceda_sipi.adapters.jlceda import Session, _capture, capture, capture_with_copper, discover
 from jlceda_sipi.contracts import (
-    ContractError, RawBoard, Selection, dumps, loads, to_document,
+    ContractError, RawBoard, Selection, copper, dumps, loads, to_document,
 )
 from jlceda_sipi.contracts._validation import validate_normalization_dk
 
@@ -270,6 +270,131 @@ def test_native_serialization_preserves_routes_and_coating(native_sample):
     assert any(x.code == "UNVERIFIED_FILL_GEOMETRY" for x in raw.diagnostics.items)
     assert raw.revision == session.board.document.state_sha256
     assert raw == capture(session, selection)
+
+
+def test_opt_in_reuses_one_capture_and_preserves_distinct_api_id(native_sample):
+    session, selection, cli = native_sample
+    before = cli.path.read_bytes()
+    ordinary = capture(session, selection)
+    cli.calls.clear()
+
+    raw, witness = capture_with_copper(session, selection)
+
+    assert [call[1] for call in cli.calls] == ["session", "invoke", "session"]
+    assert cli.path.read_bytes() == before and dumps(raw) == dumps(ordinary)
+    assert witness.raw_sha256 == copper.raw_sha256(ordinary)
+    assert witness.pcb_sha256 == session.board.file_sha256 and witness.pcb_uuid == "doc-a"
+    assert witness.coverage == "UNKNOWN" and not raw.pours[0].fills
+    assert (witness.pours[0].id, witness.pours[0].parent_id) == ("filled", "parent")
+    region, = witness.pours[0].regions
+    assert (region.id, region.strokeWidth, region.path[0][:5]) == ("part", 0, (-20, -10, "L", -20, 10))
+
+
+def test_opt_in_rejects_a_post_capture_change_when_reopening_source(native_sample, monkeypatch):
+    session, selection, cli = native_sample
+    read = _capture.saved_bytes
+
+    def change_before_reread(board):
+        # Adds only whitespace, leaving the logical revision unchanged.
+        cli.path.write_bytes(cli.path.read_bytes() + b"\n")
+        return read(board)
+
+    monkeypatch.setattr(_capture, "saved_bytes", change_before_reread)
+    with pytest.raises(ContractError, match="SOURCE_CHANGED") as fault:
+        capture_with_copper(session, selection)
+    assert str(cli.path) not in str(fault.value)
+    assert [call[1] for call in cli.calls] == ["session", "invoke", "session"]
+
+
+def test_only_the_opt_in_rejects_unsupported_serializers(sample):
+    session, selection, cli = sample
+    assert capture(session, selection).editor_version == "4.1.test"
+    with pytest.raises(ContractError, match="UNSUPPORTED_SERIALIZER"):
+        capture_with_copper(session, selection)
+
+
+def test_opt_in_hides_source_record_names_and_primitive_ids(native_sample):
+    session, selection, cli = native_sample
+    marker = "invented-sensitive-marker"
+    disk_id = "C:/" + marker
+    disk_only_record = records(record(marker, disk_id, source="invented-raw-record-value"))
+    with cli.path.open("ab") as output:
+        output.write(disk_only_record.encode("utf-8"))
+    session = replace(session, board=discover(session.board.index)[0])
+
+    with pytest.raises(ContractError, match="SOURCE_CHANGED") as legacy:
+        capture(session, selection)
+    assert marker in str(legacy.value) and legacy.value.diagnostics.items[0].primitive_ids == (disk_id,)
+
+    with pytest.raises(ContractError, match="SOURCE_CHANGED") as fault:
+        capture_with_copper(session, selection)
+    diagnostic, = fault.value.diagnostics.items
+    assert diagnostic.blocking and not diagnostic.primitive_ids and "rediscover" in diagnostic.hint
+    assert marker not in str(fault.value) and marker not in dumps(fault.value.diagnostics)
+    assert fault.value.__cause__ is None and fault.value.__context__ is None
+
+
+def test_opt_in_hides_bad_record_filename_before_cli(sample):
+    session, selection, cli = sample
+    filename = "invented-private-pcb.epcb2"
+    renamed = cli.path.rename(cli.path.with_name(filename))
+    with renamed.open("ab") as output:
+        output.write(b"\nsynthetic malformed private record")
+
+    with pytest.raises(ContractError, match="BAD_RECORD") as legacy:
+        capture(session, selection)
+    assert filename in str(legacy.value)
+
+    with pytest.raises(ContractError, match="BAD_RECORD") as fault:
+        capture_with_copper(session, selection)
+    assert filename not in str(fault.value) and filename not in dumps(fault.value.diagnostics)
+    assert not cli.calls
+
+
+@pytest.mark.parametrize(("observed_code", "published_code"), [
+    ("invented-sensitive-cli-code", "CAPTURE_FAILED"),
+    ("SOURCE_CHANGED", "CAPTURE_FAILED"),  # Not a code emitted by read.js.
+    ("MISSING_API", "MISSING_API"),         # Known script category, not its details.
+])
+def test_opt_in_preserves_only_known_read_script_errors(sample, observed_code, published_code):
+    session, selection, cli = sample
+    version = "invented-private-editor-version"
+    method = "invented-private-method"
+    disk_id = "C:/invented-cli-primitive-ID"
+    cli.value.update(version=version, errors=[dict(code=observed_code, method=method, id=disk_id)])
+
+    with pytest.raises(ContractError, match=observed_code) as legacy:
+        capture(session, selection)
+    assert version in str(legacy.value) and method in str(legacy.value)
+    assert legacy.value.diagnostics.items[0].primitive_ids == (disk_id,)
+
+    with pytest.raises(ContractError, match=published_code) as fault:
+        capture_with_copper(session, selection)
+    diagnostic, = fault.value.diagnostics.items
+    assert diagnostic.code == published_code and diagnostic.hint and not diagnostic.primitive_ids
+    rendered = dumps(fault.value.diagnostics) + str(fault.value)
+    assert all(token not in rendered for token in (version, method, disk_id))
+    if observed_code != published_code:
+        assert observed_code not in rendered
+
+
+def test_opt_in_preserves_safe_field_for_local_stack_verification(native_sample):
+    session, selection, cli = native_sample
+    cli.value["stack"]["layers"][1]["thickness"] = 0
+    with pytest.raises(ContractError, match="STACKUP_MISMATCH") as fault:
+        capture_with_copper(session, selection)
+    diagnostic, = fault.value.diagnostics.items
+    assert diagnostic.path == "/layers" and not diagnostic.primitive_ids
+
+
+def test_opt_in_uses_only_safe_prefix_of_contract_pointer(sample):
+    session, selection, cli = sample
+    key = "C:/invented-private-key"
+    cli.value["lines"][0][key] = "synthetic extra detail"
+    with pytest.raises(ContractError, match="UNKNOWN_FIELD") as fault:
+        capture_with_copper(session, selection)
+    diagnostic, = fault.value.diagnostics.items
+    assert diagnostic.path == "/lines" and "invented-private-key" not in dumps(fault.value.diagnostics)
 
 
 @pytest.mark.parametrize(("old", "new", "code"), [

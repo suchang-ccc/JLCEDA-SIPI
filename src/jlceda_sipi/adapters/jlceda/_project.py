@@ -33,8 +33,16 @@ def _number(text):
     return value
 
 
-def decode(text):
-    return json.loads(text, object_pairs_hook=_object, parse_float=_number, parse_constant=_number)
+def _strict_number(text):
+    value = _number(text)
+    if value == 0.0 and any(digit in "123456789" for digit in text.lower().partition("e")[0]):
+        raise ValueError("nonzero value underflows to zero")
+    return value
+
+
+def decode(text, *, strict_numbers=False):
+    parse_float = _strict_number if strict_numbers else _number
+    return json.loads(text, object_pairs_hook=_object, parse_float=parse_float, parse_constant=_number)
 
 
 def digest(value) -> str:
@@ -69,7 +77,7 @@ def _required(obj, key):
 
 
 def documents(records: Iterable[bytes], label: str, *, state_records=None,
-              allow_missing_meta=False, single_document=False) -> tuple[Document, ...]:
+              allow_missing_meta=False, single_document=False, strict_numbers=False) -> tuple[Document, ...]:
     # Logical state is keyed by (type, id), not by ticket or file position.
     # Only retain a digest per live atom, including objects unknown to v1.
     found = []
@@ -102,12 +110,12 @@ def documents(records: Iterable[bytes], label: str, *, state_records=None,
             header, separator, payload = text.partition("||")
             if not separator:
                 raise ValueError("missing separator")
-            header = decode(header)
+            header = decode(header, strict_numbers=strict_numbers)
             if not isinstance(header, dict):
                 raise ValueError("invalid envelope")
             kind = _required(header, "type")
             payload = payload.removesuffix("|")
-            data = decode(payload) if payload else None
+            data = decode(payload, strict_numbers=strict_numbers) if payload else None
             if kind == "DOCHEAD":
                 if not isinstance(data, dict):
                     raise ValueError("invalid DOCHEAD")
@@ -154,15 +162,20 @@ def _local(path: Path) -> Path:
     return path
 
 
-def saved_state(board: Board):
-    """Read the selected disk records again, bound to the discovery byte hash."""
+def saved_bytes(board: Board) -> bytes:
+    """Reread the selected file under the same discovery token and byte hash."""
     pcb = _local(board.index.parent / "pcb")
     path = _local(pcb / Path(board.relative_path).name)
     content = path.read_bytes()
     if sha256(content).hexdigest() != board.file_sha256:
         reject("SOURCE_CHANGED", "Selected PCB file changed since discovery")
+    return content
+
+
+def saved_state(board: Board):
+    """Read the selected disk records again, bound to the discovery byte hash."""
     state = {}
-    documents(BytesIO(content), board.relative_path, state_records=state)
+    documents(BytesIO(saved_bytes(board)), board.relative_path, state_records=state)
     return state[board.document.uuid]
 
 

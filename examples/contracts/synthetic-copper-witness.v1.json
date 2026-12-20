@@ -1,0 +1,51 @@
+{
+  "format": "copper-witness/1",
+  "kind": "synthetic",
+  "board_id": "synthetic-witness-覆铜",
+  "revision": "synthetic-open-replay-01",
+  "editor_version": "synthetic-1",
+  "input_sha256": "137f97390633d95ec479e6137ea3f23f76858af1dc7934af9b5b9153d7c5fe5d",
+  "raw_sha256": "a8588982bd296ae517c8c04449c09d58fdafd70714e1917a314042db519819cb",
+  "pcb_uuid": "synthetic-pcb-doc",
+  "pcb_sha256": "1e8f470dbc0fefa5b80f754c976a6fb2ababd01b80d092428172b3de593f8fbd",
+  "units": "native",
+  "scale": "UNVERIFIED",
+  "axes": "UNVERIFIED",
+  "polarity": "UNVERIFIED",
+  "freshness": "UNVERIFIED",
+  "coverage": "UNKNOWN",
+  "pours": [
+    {
+      "kind": "POURED",
+      "id": "poured-a",
+      "parent_id": "boundary-a",
+      "layer": "L2",
+      "net": "GND",
+      "regions": [
+        {
+          "id": "region-z",
+          "fill": true,
+          "strokeWidth": 0,
+          "path": [
+            [-7, -4.0, "L", 14, -4.0, 14, 7.5, -7, 7.5, -7, -4.0],
+            [2, 0.0, "ARC", -90, 1, -1.25, "L", -1.25, -1.25, "ARC", -90.0, -2, 0.0]
+          ]
+        },
+        {
+          "id": "region-a",
+          "fill": false,
+          "strokeWidth": 1.5,
+          "path": [[-0.0, 2, "L", 9007199254740993, 2.0]]
+        }
+      ]
+    },
+    {
+      "kind": "POURED",
+      "id": "poured-b",
+      "parent_id": "poured-b",
+      "layer": "L2",
+      "net": "REF",
+      "regions": []
+    }
+  ]
+}
