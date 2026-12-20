@@ -1,5 +1,6 @@
 """D02 offline regression on public A. No live editor calls or manual sign-off."""
 
+from copy import deepcopy
 from dataclasses import replace
 from decimal import Decimal
 from hashlib import sha256
@@ -26,6 +27,9 @@ spec.loader.exec_module(probe)
 poured_spec = spec_from_file_location("d02_a_poured", A / "check_poured.py")
 poured = module_from_spec(poured_spec)
 poured_spec.loader.exec_module(poured)
+pads_spec = spec_from_file_location("d02_a_pads", A / "check_pads.py")
+pads = module_from_spec(pads_spec)
+pads_spec.loader.exec_module(pads)
 
 
 @pytest.fixture
@@ -141,6 +145,194 @@ def test_poured_command_in_a_minimal_archive_has_no_git_or_package_dependency(tm
     assert failed.returncode == 1 and not failed.stdout
     assert failed.stderr.strip() == b"D02 POURED witness rejected: Source is not the pinned public B01 PCB bytes"
     assert {path.name for path in tmp_path.iterdir()} == files
+
+
+def test_saved_pad_command_fails_closed_in_an_archive_without_explicit_pinned_bytes(tmp_path):
+    names = {"check_pads.py", "check_poured.py", *poured.FROZEN}
+    initial = {name: (A / name).read_bytes() for name in names}
+    for name in names:
+        copyfile(A / name, tmp_path / name)
+    args = [sys.executable, "-I", "-S", "-B", "check_pads.py"]
+    env = {**os.environ, "PATH": ""}
+    wrong_pcb = b"synthetic wrong public PCB source".ljust(poured.PCB_BYTES, b" ")
+    for options, source, error in (
+        ([], b"", b"Usage:"),
+        (["--source-pcb-stdin"], b"", b"not the pinned public B01 PCB bytes"),
+        (["--source-pcb-stdin"], wrong_pcb, b"not the pinned public B01 PCB bytes"),
+    ):
+        result = subprocess.run(
+            [*args, *options], cwd=tmp_path, input=source, capture_output=True, env=env, timeout=10,
+        )
+        assert result.returncode == 1 and not result.stdout and error in result.stderr
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == initial
+
+
+@pytest.fixture
+def synthetic_saved_pad_source():
+    # Named semantic test double, not a copy of the public source or capture.
+    source = {"pcb_uuid": "synthetic-pcb", "board_uuid": "synthetic-board"}
+    layer = {pads.TOP: {"layerId": 1, "layerType": "TOP", "layerName": "L1"}}
+    fp = {"layerId": 1, "defaultPad": {"padType": "RECT"}, "hole": None, "plated": False,
+          "specialPad": [], "padAngle": 0, "relativeAngle": 0, "padOffsetX": 0, "padOffsetY": 0, "centerX": 0.125}
+    footprint = {**layer, ("PAD", "synthetic-local-P"): {**fp, "num": "1", "centerY": 6.25},
+                 ("PAD", "synthetic-local-N"): {**fp, "num": "2", "centerY": -6.25}}
+    device = {("META", "META"): {"attributes": {"Footprint": "synthetic-footprint"}}}
+    pcb = {**layer, ("META", "META"): {"board": source["board_uuid"]}}
+    observed = []
+    for label, x, api_x in (("J7", 23.1234567, "23.2"), ("J8", 108.7654321, "108.9")):
+        instance = "synthetic-" + label
+        pcb["COMPONENT", instance] = {
+            "groupId": 0, "layerId": 1, "locked": False, "zIndex": -1, "x": x, "y": 42.9876543, "angle": 0,
+            "attrs": {"DeviceName": '{"uuid":"synthetic-device"}'}, "footprintPrimitives": True,
+        }
+        for key, value in (("Device", "synthetic-device"), ("Footprint", "synthetic-footprint"), ("Designator", label)):
+            # These are displayed text properties, not placement transforms.
+            pcb["ATTR", f"{instance}-{key}"] = {
+                "parentId": instance, "key": key, "value": value, "layerId": 3,
+                "x": 123, "y": -456, "angle": 180, "mirror": True, "reverse": True,
+            }
+        for leg, pin, api_y in (("P", "1", "49.3"), ("N", "2", "36.7")):
+            pad_id = "synthetic-local-" + leg
+            net = "synthetic-net-" + leg
+            pcb["PAD_NET", json.dumps(["PAD_NET", instance, pin, pad_id])] = {"padNet": net}
+            observed.append({
+                "endpoint": f"{label}.{pin}", "id": instance + pad_id, "net": net, "layers": ["1"],
+                "center": [Decimal(api_x), Decimal(api_y)],
+            })
+    raw = {
+        "coordinates_unit": "mil", "x_positive": "right", "y_positive": "up", "pads": observed[::-1],
+        "selection": {
+            "pair": {leg.lower(): {"net": "synthetic-net-" + leg, "from_pad": f"J7.{pin}", "to_pad": f"J8.{pin}"}
+                     for leg, pin in (("P", "1"), ("N", "2"))},
+        },
+        "lines": [{"start": [999, 999], "end": [-999, -999]}],  # Decoy, never a center source.
+    }
+    docs = {"FOOTPRINT": ("synthetic-footprint", footprint), "DEVICE": ("synthetic-device", device),
+            "PCB": (source["pcb_uuid"], pcb)}
+    return docs, raw, source
+
+
+def encode_synthetic_saved_documents(docs):
+    def record(kind, data, identity=None):
+        header = {"type": kind} if identity is None else {"type": kind, "id": identity}
+        return f"{json.dumps(header)}||{json.dumps(data)}|\n"
+
+    return "".join(
+        record("DOCHEAD", {"docType": scope, "uuid": uuid, "version": "1"})
+        + "".join(record(kind, data, identity) for (kind, identity), data in rows.items())
+        for scope, (uuid, rows) in docs.items()
+    ).encode("utf-8")
+
+
+def test_saved_pad_deltas_are_decimal_directed_and_independent_of_api_or_line_centers(synthetic_saved_pad_source):
+    docs, raw, source = synthetic_saved_pad_source
+    native = pads.parse_documents(encode_synthetic_saved_documents(docs))
+    before = deepcopy(raw)
+    rows = pads.compare_saved_pads(native, raw, source)["pads"]
+    assert raw == before
+    assert [(row["leg"], row["port"], row["endpoint"]) for row in rows] == [
+        ("P", "TX", "J7.1"), ("P", "RX", "J8.1"), ("N", "TX", "J7.2"), ("N", "RX", "J8.2"),
+    ]
+    centers = [row["saved_center_mil"] for row in rows]
+    assert centers == [
+        ["23.2484567", "49.2376543"], ["108.8904321", "49.2376543"],
+        ["23.2484567", "36.7376543"], ["108.8904321", "36.7376543"],
+    ]
+    assert [row["saved_minus_api_um"] for row in rows] == [
+        ["1.23080018", "-1.58358078"], ["-0.24302466", "-1.58358078"],
+        ["1.23080018", "0.95641922"], ["-0.24302466", "0.95641922"],
+    ]
+    raw.pop("lines")
+    for row in raw["pads"]:
+        row["center"] = [42, 42]
+    changed = pads.compare_saved_pads(native, raw, source)["pads"]
+    assert [row["saved_center_mil"] for row in changed] == centers
+    assert all(row["api_center_mil"] == ["42", "42"] for row in changed)
+    assert changed[0]["saved_minus_api_um"] != rows[0]["saved_minus_api_um"]
+
+
+def test_only_footprint_moved_preserves_pcb_atoms_but_fails_whole_source_digest(synthetic_saved_pad_source, monkeypatch):
+    docs, raw, source = synthetic_saved_pad_source
+    original = encode_synthetic_saved_documents(docs)
+    initial = pads.parse_documents(original)
+    docs["FOOTPRINT"][1]["PAD", "synthetic-local-P"]["centerY"] = 6.75
+    moved = encode_synthetic_saved_documents(docs)
+    changed = pads.parse_documents(moved)
+    assert initial["PCB"] == changed["PCB"] and len(original) == len(moved)
+    assert pads.compare_saved_pads(changed, raw, source)["pads"][0]["saved_center_mil"] == ["23.2484567", "49.7376543"]
+
+    # Test the actual, reused source-byte gate with a synthetic pin and PCB atoms.
+    source["source_pcb_sha256"] = sha256(original).hexdigest()
+    hashes = {key: poured.digest(atom) for key, atom in docs["PCB"][1].items()}
+    monkeypatch.setattr(poured, "PCB_BYTES", len(original))
+    poured.verify_source_pcb(original, source, hashes)
+    with pytest.raises(ValueError, match="not the pinned public B01 PCB bytes"):
+        poured.verify_source_pcb(moved, source, hashes)
+
+
+@pytest.mark.parametrize("edit,reason", [
+    ("wrong_scope", "two saved footprint pads"),
+    ("duplicate_pin", "ambiguous footprint pin number"),
+    ("wrong_device_footprint", "Wrong device footprint link"),
+    ("orphan_attr", "Orphaned or duplicate placement attribute"),
+    ("duplicate_attr", "Orphaned or duplicate placement attribute"),
+    ("wrong_attr_footprint", "Unbound component device or footprint"),
+    ("rotation", "Unsupported saved component placement"),
+    ("bottom", "Unsupported saved component placement"),
+    ("explicit_mirror", "Unsupported saved component placement"),
+    ("offset", "Unsupported saved footprint pad geometry"),
+    ("pad_rotation", "Unsupported saved footprint pad geometry"),
+    ("wrong_pad_net_id", "Wrong or duplicate saved PAD_NET binding"),
+    ("wrong_pad_net", "API endpoint instance, net or layer"),
+    ("wrong_api_id", "API endpoint instance, net or layer"),
+    ("wrong_api_layer", "API endpoint instance, net or layer"),
+    ("reversed_tx_rx", "do not retain A's directed P/N"),
+])
+def test_saved_placement_links_fail_closed(synthetic_saved_pad_source, edit, reason):
+    docs, raw, source = synthetic_saved_pad_source
+    pcb, fp, device = [docs[key][1] for key in ("PCB", "FOOTPRINT", "DEVICE")]
+    component = pcb["COMPONENT", "synthetic-J7"]
+    land = "PAD", "synthetic-local-P"
+    attr = "ATTR", "synthetic-J7-Footprint"
+    binding = "PAD_NET", json.dumps(["PAD_NET", "synthetic-J7", "1", "synthetic-local-P"])
+    if edit == "wrong_scope":
+        pcb[land] = fp.pop(land)
+    elif edit == "duplicate_pin":
+        fp["PAD", "synthetic-duplicate-land"] = dict(fp[land])
+    elif edit == "wrong_device_footprint":
+        device["META", "META"]["attributes"]["Footprint"] = "synthetic-other-footprint"
+    elif edit == "orphan_attr":
+        pcb[attr]["parentId"] = "synthetic-orphan"
+    elif edit == "duplicate_attr":
+        pcb["ATTR", "synthetic-duplicate-attr"] = dict(pcb[attr])
+    elif edit == "wrong_attr_footprint":
+        pcb[attr]["value"] = "synthetic-other-footprint"
+    elif edit in {"rotation", "bottom", "explicit_mirror"}:
+        component.update({"rotation": {"angle": 90}, "bottom": {"layerId": 2}, "explicit_mirror": {"mirror": True}}[edit])
+    elif edit in {"offset", "pad_rotation"}:
+        fp[land]["padOffsetX" if edit == "offset" else "relativeAngle"] = 1
+    elif edit == "wrong_pad_net_id":
+        wrong = "PAD_NET", json.dumps(["PAD_NET", "synthetic-J7", "1", "synthetic-local-N"])
+        pcb[wrong] = pcb.pop(binding)
+    elif edit == "wrong_pad_net":
+        pcb[binding]["padNet"] = "synthetic-swapped-net"
+    elif edit == "wrong_api_id":
+        raw["pads"][0]["id"] = "synthetic-unrelated-pad"
+    elif edit == "wrong_api_layer":
+        raw["pads"][0]["layers"] = ["2"]
+    else:
+        for leg in raw["selection"]["pair"].values():
+            leg["from_pad"], leg["to_pad"] = leg["to_pad"], leg["from_pad"]
+
+    with pytest.raises(ValueError, match=reason):
+        pads.compare_saved_pads(pads.parse_documents(encode_synthetic_saved_documents(docs)), raw, source)
+
+
+def test_saved_placement_does_not_accept_another_document_version(synthetic_saved_pad_source):
+    docs, _, _ = synthetic_saved_pad_source
+    changed = encode_synthetic_saved_documents(docs).replace(b'"version": "1"', b'"version": "2"', 1)
+    with pytest.raises(ValueError, match="Unsupported saved document identity"):
+        pads.parse_documents(changed)
 
 
 @pytest.fixture
