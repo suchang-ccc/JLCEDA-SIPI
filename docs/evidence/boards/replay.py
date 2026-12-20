@@ -28,6 +28,10 @@ TEMPLATES = ROOT / "examples" / "contracts"
 lossless_sdd = run_path(str(Path(__file__).with_name("waves.py")))["lossless_sdd"]
 A_SHA256 = "b27aba4d79a3ee83056a1f2cf493f435e27368b7bfa8eaf8b5ee1bc317178aba"
 INDEX_SHA256 = "6880c78230eecc1e3ed11109d31d950c8e591961f4c1fe3dfe37321257386cbf"
+TEMPLATE_PINS = {
+    "setup.json": ("setup.v1.json", "b42bfb046b78814ab3aece7a35ef8bb110e885af332ab2275e3c08e8cc780864"),
+    "mesh.json": ("mesh-policy.v1.json", "9cd04abd236b017e2dc38a6b8f29d03e2558034d71ef54e81350d5448dbec457"),
+}
 A_OVERRIDES = {"reference_net": "GND", "return_margin_m": 0, "return_band_m": [0.004, 0.004, 0.066, 0.006]}
 A_IDS = ("aaddcabf4ddb2e20", "b47df379c1f5d6b7", "8ae04fdd0c579834")
 B_IDS = ("B-P-S2", "B-N-S2")
@@ -84,39 +88,44 @@ def new_output(out, source_dirs):
     return resolved
 
 
-def public_inputs(fixtures, raw_a):
-    """Preflight pinned bytes before creating anything; index entries are allowlisted."""
-    sources = {
-        "fixture-inputs.json": fixtures / "fixture-inputs.json",
-        "A/raw.json": raw_a,
-        "setup.json": TEMPLATES / "setup.v1.json",
-        "mesh.json": TEMPLATES / "mesh-policy.v1.json",
-    }
-    pins = {
-        "fixture-inputs.json": INDEX_SHA256,
-        "A/raw.json": A_SHA256,
-        "setup.json": "b42bfb046b78814ab3aece7a35ef8bb110e885af332ab2275e3c08e8cc780864",
-        "mesh.json": "9cd04abd236b017e2dc38a6b8f29d03e2558034d71ef54e81350d5448dbec457",
-    }
-    data = {name: pinned(path, pins[name], name) for name, path in sources.items()}
+def fixture_inputs(fixtures, cases):
+    """Check the allowlisted pinned B02 index, requested fixture bytes, and Setup/Mesh."""
+    sources = {"fixture-inputs.json": fixtures / "fixture-inputs.json"}
+    data = {"fixture-inputs.json": pinned(sources["fixture-inputs.json"], INDEX_SHA256, "fixture-inputs.json")}
     index = json.loads(data["fixture-inputs.json"])["file_sha256"]
     expected_names = {"overrides.json"} | {
         f"{case}/{file}.json" for case in (*ACTIVE, *BLOCKED[1:]) for file in ("raw", "selection", "limits")
     }
     require(index.keys() == expected_names, "B02 fixture index does not cover the expected seven cases")
     for name, expected_hash in index.items():
+        if name != "overrides.json" and name.split("/", 1)[0] not in cases:
+            continue
         path = fixtures / name
         require(path.resolve() == fixtures.resolve() / name, f"{name}: linked fixture input")
         sources[name] = path
         data[name] = pinned(path, expected_hash, name)
-    expected_selection = loads(Setup, data["setup.json"]).selection
-    limits = loads(Limits, data["B0/limits.json"])
+    for name, (filename, expected_hash) in TEMPLATE_PINS.items():
+        sources[name] = TEMPLATES / filename
+        data[name] = pinned(sources[name], expected_hash, name)
+    return sources, data
+
+
+def check_frozen_b_limits(limits):
     require(limits.segment_ids == ("s2",) and not limits.move_centerlines and limits.band is None
             and (limits.target_ohm, limits.max_impedance_rel_error, limits.max_candidates) == (100, 0.1, 9)
             and (limits.min_width_nm, limits.max_width_nm) == PROCESS_WIDTH_NM
             and (limits.min_gap_nm, limits.max_gap_nm) == PROCESS_GAP_NM and limits.max_total_width_nm == B_MAX_TOTAL_NM
             and set(itertools.product(limits.width_nm, limits.gap_nm)) == GRID,
             "B0: frozen process, search grid or electrical limits changed")
+
+
+def public_inputs(fixtures, raw_a):
+    """Preflight pinned bytes before creating anything; index entries are allowlisted."""
+    sources, data = fixture_inputs(fixtures, (*ACTIVE, *BLOCKED[1:]))
+    sources["A/raw.json"], data["A/raw.json"] = raw_a, pinned(raw_a, A_SHA256, "A/raw.json")
+    expected_selection = loads(Setup, data["setup.json"]).selection
+    limits = loads(Limits, data["B0/limits.json"])
+    check_frozen_b_limits(limits)
     require(data["C-no-room/raw.json"] == data["B0/raw.json"], "C-no-room must differ only in limits")
     for case in (*ACTIVE, *BLOCKED):
         raw = loads(RawBoard, data[f"{case}/raw.json"])
@@ -195,11 +204,13 @@ def _within_two_ulps(actual, expected):
     return math.isclose(actual, expected, abs_tol=2 * math.ulp(expected), rel_tol=0)
 
 
-def check_snapshot(snapshot, selection, revision, middle):
-    require(snapshot.source.kind == "synthetic" and snapshot.source.board_id == "synthetic:B02-board-B"
-            and snapshot.source.revision == revision and snapshot.source.original_unit == "mm"
-            and snapshot.source.editor_version is None and snapshot.source.input_sha256 is None
-            and snapshot.pair == selection.pair and not snapshot.issues
+def check_snapshot(snapshot, selection, revision, middle, *, captured_source=None):
+    source = snapshot.source
+    expected_source = (source.kind == "synthetic" and source.board_id == "synthetic:B02-board-B"
+                       and source.revision == revision and source.original_unit == "mm"
+                       and source.editor_version is None and source.input_sha256 is None
+                       if captured_source is None else source == captured_source)
+    require(expected_source and snapshot.pair == selection.pair and not snapshot.issues
             and tuple(s.id for s in snapshot.segments) == ("s1", "s2", "s3"),
             f"{revision}: board identity, path or directed ports changed")
     stack = snapshot.stack
@@ -353,14 +364,15 @@ def checked_sections(run, snapshot, mesh):
     return indexed
 
 
-def path_evidence(run, staged, revision, middle):
+def path_evidence(run, staged, revision, middle, *, captured_source=None):
     setup_bytes, mesh_bytes = staged["setup.json"], staged["mesh.json"]
     setup = loads(Setup, setup_bytes)
-    require(run.run.selection == setup.selection and run.run.adapter_version is None
+    require(run.run.selection == setup.selection
+            and (run.run.adapter_version is not None) == (captured_source is not None)
             and json.loads(run.read_bytes("setup.json")) == json.loads(setup_bytes)
             and json.loads(run.read_bytes("mesh.json")) == json.loads(mesh_bytes), "Setup or Mesh changed")
     snapshot = loads(Snapshot, run.read_bytes("snapshot.json"))
-    check_snapshot(snapshot, setup.selection, revision, middle)
+    check_snapshot(snapshot, setup.selection, revision, middle, captured_source=captured_source)
     records = checked_sections(run, snapshot, loads(MeshPolicy, mesh_bytes))
     sections = []
     for s in snapshot.segments:
@@ -513,7 +525,8 @@ def check_report_graphics(html, snapshot=None, *, prediction=False, diagnostics=
             "SVG line coordinates do not match the directed snapshot")
 
 
-def check_report(run, report):
+def report_binding(run, report):
+    """Check source identity/copy for both offline and comparison reports."""
     complete = run.run.status == "COMPLETE"
     meta = json.loads(report.read_bytes("report.json"))
     require(meta["source_id"] == run.run.id and meta["source_manifest_sha256"] == run.manifest_sha256
@@ -523,12 +536,8 @@ def check_report(run, report):
     require(run.run.id in html and run.manifest_sha256 in html, "report page does not identify its source run")
     if complete:
         load_run(run.directory, expected=report.run.parents[0])
-        heading = {"KEEP": "满足目标 · 保留设计", "CHANGE": "建议修改", "INFEASIBLE": "无可行解"}
-        require(meta["source_evidence_directory"] is None and heading[run.run.decision.status] in html
-                and "证据不足 · 不给整链合格或改版结论" not in html,
-                "success report showed a wrong decision")
-        check_report_graphics(html, loads(Snapshot, run.read_bytes("snapshot.json")),
-                              prediction=run.run.decision.status == "CHANGE")
+        require(meta["source_evidence_directory"] is None and "证据不足 · 不给整链合格或改版结论" not in html,
+                "success report showed a blocked result")
     else:
         check_blocked_run(report)
         embedded = load_run(report.directory / "evidence", allow_incomplete=True)
@@ -537,6 +546,17 @@ def check_report(run, report):
                 and report.run.diagnostics == run.run.diagnostics and
                 files(report) == embedded_files | {"report.json", "report.html", "diagnostics.json"} and
                 "证据不足 · 不给整链合格或改版结论" in html, "blocked report did not preserve the original failure")
+    return html
+
+
+def check_report(run, report):
+    html = report_binding(run, report)
+    if run.run.status == "COMPLETE":
+        heading = {"KEEP": "满足目标 · 保留设计", "CHANGE": "建议修改", "INFEASIBLE": "无可行解"}
+        require(heading[run.run.decision.status] in html, "success report showed a wrong decision")
+        check_report_graphics(html, loads(Snapshot, run.read_bytes("snapshot.json")),
+                              prediction=run.run.decision.status == "CHANGE")
+    else:
         check_report_graphics(html, diagnostics=run.run.diagnostics.items)
 
 

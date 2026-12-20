@@ -10,11 +10,12 @@ import pytest
 
 from jlceda_sipi.channel.eye import evaluate_eye
 from jlceda_sipi.contracts import (
-    Candidate, CandidateStatus, Decision, DecisionStatus, Diagnostic, Diagnostics, MeshLevel, MeshPolicy,
-    Run, RunStatus, SectionResult, SectionStatus, SectionValues, Selection, Setup, Snapshot, Stage, WorstPoint, loads,
+    Candidate, CandidateStatus, Decision, DecisionStatus, Diagnostic, Diagnostics, Diff, DiffStatus, MeshLevel,
+    MeshPolicy, Run, RunRef, RunStatus, SectionResult, SectionStatus, SectionValues, Selection, Setup, Snapshot,
+    SnapshotSource, Stage, WorstPoint, loads,
 )
 from jlceda_sipi.report import render
-from jlceda_sipi.report._render import _BoardLinks
+from jlceda_sipi.report._render import _BoardLinks, _comparison
 from jlceda_sipi.storage import RunWriter, comparison_key, load_run
 
 
@@ -22,6 +23,9 @@ _path = Path(__file__).resolve().parents[2] / "docs" / "evidence" / "boards" / "
 _spec = spec_from_file_location("v03_board_replay", _path)
 replay = module_from_spec(_spec)
 _spec.loader.exec_module(replay)
+_g05_spec = spec_from_file_location("v03_g05_compare", _path.with_name("g05_compare.py"))
+g05 = module_from_spec(_g05_spec)
+_g05_spec.loader.exec_module(g05)
 
 
 def test_preflight_never_reserves_existing_or_input_directories(tmp_path):
@@ -366,3 +370,103 @@ def test_published_failure_cannot_pass_with_stale_success_artifact(tmp_path):
     writer.finish(raw)
     with pytest.raises(replay.ReplayError, match="success artifact"):
         replay.check_blocked_run(load_run(mixed, allow_incomplete=True))
+
+
+def comparison_test_double():
+    """Only the evidence verifier is under test; these are not G05 product results."""
+    keys = tuple(RunRef(f"{role}-test-double", sha256(role.encode()).hexdigest(), "a" * 64)
+                 for role in ("before", "prediction", "after"))
+    items = tuple(Diagnostic(
+        Stage.COMPARE, "ACTUAL_DIMENSION_DIFFERS_FROM_PLAN", f"/after/segments/1/{field}_mm",
+        f"s2 vs s2 over 20–30 mm: expected 0.127 mm, read {observed} mm",
+        blocking=False, primitive_ids=("B-P-S2", "B-N-S2"),
+    ) for field, observed in (("width", "0.1016"), ("gap", "0.1524")))
+    return Diff(DiffStatus.PLAN_MISMATCH, *keys, (), 0.25, 0.125, 0.125, 0.5, 0.5, diagnostics=Diagnostics(items))
+
+
+def test_g05_requires_fixed_index_before_entering_any_test_double(tmp_path, capsys, monkeypatch):
+    fixtures = tmp_path / "not-b02"
+    fixtures.mkdir()
+    (fixtures / "fixture-inputs.json").write_bytes(b"{}")
+    monkeypatch.setattr(g05, "_joint_api", lambda: None)  # No backend code should be reached.
+    monkeypatch.setattr(g05, "_exercise", lambda *args: pytest.fail("unpinned fixture reached the control"))
+    assert g05.main(["--fixtures", str(fixtures)]) == 1
+    messages = capsys.readouterr()
+    assert messages.out == "" and "fixture-inputs.json: unexpected input SHA-256" in messages.err
+    assert str(fixtures) not in messages.err
+
+
+def test_g05_rejects_missing_joint_dependencies_without_cli_execution(tmp_path, capsys, monkeypatch):
+    def unavailable(name):
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(g05, "import_module", unavailable)
+    assert g05.main(["--fixtures", str(tmp_path)]) == 1
+    messages = capsys.readouterr()
+    assert messages.out == "" and g05.JOINT_REQUIRED in messages.err and str(tmp_path) not in messages.err
+
+
+def test_g05_snapshot_requires_the_exact_stub_revision_and_cannot_pass_offline_verifier():
+    source = SnapshotSource("jlceda-cli", "b" * 64, "c" * 64, "mm", g05.TEST_DOUBLE, "d" * 64)
+    snapshot = replace(path_test_double(), source=source)
+    selection = Selection(snapshot.pair)
+    middle = (76200, 177800)
+    replay.check_snapshot(snapshot, selection, "B0", middle, captured_source=source)
+    for wrong_source in (None, replace(source, revision="e" * 64)):
+        with pytest.raises(replay.ReplayError, match="board identity"):
+            replay.check_snapshot(snapshot, selection, "B0", middle, captured_source=wrong_source)
+
+
+def test_g05_tied_scores_cannot_mask_both_size_differences():
+    diff = comparison_test_double()
+    width, gap = diff.diagnostics.items
+    wrong = (101600, 152400)
+    g05.check_size_diagnostics(diff, wrong)
+    ok = replace(diff, status=DiffStatus.COMPARABLE, diagnostics=Diagnostics())
+    g05.check_size_diagnostics(ok)
+    for wrong_items in (
+        (width, width), (gap,), (replace(width, message=gap.message), gap),
+        (replace(width, primitive_ids=("B-P-S2", "B-N-S1")), gap),
+    ):
+        with pytest.raises(g05.replay.ReplayError, match="width|gap"):
+            g05.check_size_diagnostics(replace(diff, diagnostics=Diagnostics(wrong_items)), wrong)
+    with pytest.raises(g05.replay.ReplayError, match="mismatch"):
+        g05.check_size_diagnostics(ok, wrong)
+
+
+def test_g05_report_roles_are_not_interchangeable_even_with_equal_metrics():
+    diff = comparison_test_double()
+    html = f'<section id="comparison">{_comparison(diff, False)}</section>'
+    g05.check_diff_rows(html, diff)
+    for stale in (
+        html.replace(diff.after.id, diff.prediction.id), html.replace(diff.after.manifest_sha256, diff.before.manifest_sha256),
+        html.replace("diff.json#/after", "diff.json#/prediction"),
+    ):
+        with pytest.raises(g05.replay.ReplayError, match="after: report row"):
+            g05.check_diff_rows(stale, diff)
+
+
+def test_g05_both_gains_recomputed_and_refused_results_never_have_rates():
+    diff = comparison_test_double()
+    g05.check_diff_metrics(diff, (0.25, 0.125, 0.125))
+    with pytest.raises(g05.replay.ReplayError, match="underlying section records"):
+        g05.check_diff_metrics(replace(diff, actual_improvement_frac=0.75), (0.25, 0.125, 0.125))
+    blocked = replace(diff, status=DiffStatus.INCOMPARABLE, baseline_worst_rel_error=None,
+                      predicted_worst_rel_error=None, actual_worst_rel_error=None,
+                      predicted_improvement_frac=None, actual_improvement_frac=None)
+    g05.check_no_improvement(blocked)
+    for stale in (replace(blocked, actual_improvement_frac=0.0), replace(blocked, predicted_improvement_frac=0.5)):
+        with pytest.raises(g05.replay.ReplayError, match="rejected comparison"):
+            g05.check_no_improvement(stale)
+
+
+def test_g05_wrong_parent_cannot_carry_a_diff_even_under_a_valid_manifest(tmp_path):
+    run = Run("wrong-capture-parent-test-double", RunStatus.FAILED, "selected-path", "v03-test-double", (),
+              diagnostics=Diagnostics((Diagnostic(Stage.STORAGE, "INVALID_PARENT_RUN", "/actual-capture", "test double"),)))
+    clean = RunWriter(tmp_path / "clean").finish(run)
+    g05.check_refusal(clean, "INVALID_PARENT_RUN", "/actual-capture", has_diff=False)
+    writer = RunWriter(tmp_path / "stale")
+    writer.write_json("diff.json", comparison_test_double())
+    stale = writer.finish(run)
+    with pytest.raises(g05.replay.ReplayError, match="unrelated success artifacts"):
+        g05.check_refusal(stale, "INVALID_PARENT_RUN", "/actual-capture", has_diff=False)
