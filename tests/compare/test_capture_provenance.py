@@ -36,10 +36,10 @@ def _with_capture(fixture, source, **changes):
     return replace(source, capture=capture, analysis=analysis)
 
 
-def _sources(fixture):
-    before = fixture.publish_analysis("B0", fixture.base)
+def _sources(fixture, *, before_options=None, after_options=None):
+    before = fixture.publish_analysis("B0", fixture.base, **(before_options or {}))
     edited = fixture.revision(fixture.set_neck_width(fixture.base, 127_000), "B1")
-    after = fixture.publish_analysis("B1", edited)
+    after = fixture.publish_analysis("B1", edited, **(after_options or {}))
     return before, after, fixture.key(before)
 
 
@@ -118,6 +118,54 @@ def test_rekeyed_capture_marker_must_match_the_capture_format(synthetic_k04, cha
     with pytest.raises(ContractError, match=code):
         f.key(after, baseline=f.base)
     _assert_refused(_reconcile(f, before, after, key), code, f"/after/capture{suffix}")
+
+
+@pytest.mark.parametrize("change", ("value", "nested-key", "overflowing-integer"))
+def test_capture_marker_rejects_nonportable_json_before_hashing(synthetic_k04, change):
+    f = synthetic_k04
+    before, after, key = _sources(f)
+    marker = json.loads(after.capture.read_bytes("capture.json"))
+    if change == "value":
+        marker["board_uuid"] = "\ud800"
+    elif change == "nested-key":
+        marker["before"]["\udfff"] = "test-only"
+    else:
+        marker["board_uuid"] = 10**400
+    after = _with_capture(f, after, files={"capture.json": json.dumps(marker, ensure_ascii=True).encode("utf-8")})
+    code = "INVALID_EVIDENCE_DOCUMENT"
+    with pytest.raises(ContractError, match=code):
+        f.key(after, baseline=f.base)
+    _assert_refused(_reconcile(f, before, after, key), code, "/after/capture")
+
+
+def test_nonzero_override_underflow_does_not_compare_as_zero_margin(synthetic_k04):
+    f = synthetic_k04
+    before, after, key = _sources(
+        f, before_options={"overrides": b'{"reference_net":"GND","return_margin_m":0e-9999}'},
+        after_options={"overrides": b'{"reference_net":"GND","return_margin_m":1e-9999}'},
+    )
+    code = "INVALID_EVIDENCE_DOCUMENT"
+    with pytest.raises(ContractError, match=code):
+        f.key(after, baseline=f.base)
+    _assert_refused(_reconcile(f, before, after, key), code, "/after/capture/inputs/overrides")
+    assert after.snapshot.source.input_sha256 not in f.replay_calls
+
+
+def test_non_ascii_capture_marker_utf8_and_paired_escapes_remain_comparable(synthetic_k04):
+    f = synthetic_k04
+
+    def local_names(marker):
+        marker.update(board_uuid="复验-🧪", board_file="pcb/复验-🧪.epcb2")
+
+    options = {"cap_mutation": local_names}
+    before, after, key = _sources(f, before_options=options, after_options=options)
+    marker = json.loads(after.capture.read_bytes("capture.json"))
+    escaped_marker = json.dumps(marker, ensure_ascii=True).encode("utf-8")
+    after = _with_capture(f, after, files={"capture.json": escaped_marker})
+    assert f.key(after, baseline=f.base) == key
+    diff = _reconcile(f, before, after, key)
+    assert diff.status == DiffStatus.COMPARABLE
+    assert diff.predicted_improvement_frac == diff.actual_improvement_frac == 1
 
 
 def test_capture_notices_use_k04_deduplication_and_preserve_old_keys(synthetic_k04):

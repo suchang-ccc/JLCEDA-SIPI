@@ -78,8 +78,17 @@ def _object(pairs):
 
 def _finite(text: str) -> float:
     value = float(text)
+    if not isfinite(value) or (
+        value == 0.0 and any(digit in "123456789" for digit in text.lower().partition("e")[0])
+    ):
+        raise ValueError("Nonrepresentable number")
+    return value
+
+
+def _integer(text: str) -> int:
+    value = int(text)
     if not isfinite(value):
-        raise ValueError("Nonfinite number")
+        raise ValueError("Nonrepresentable number")
     return value
 
 
@@ -93,11 +102,15 @@ def document(run: LoadedRun, name: str, path: str, *, versioned: bool = True) ->
 def _decode(content: bytes, path: str) -> dict:
     try:
         value = json.loads(content.decode("utf-8"), object_pairs_hook=_object,
-                           parse_float=_finite, parse_constant=_finite)
-    except (ValueError, RecursionError):
-        fail("INVALID_EVIDENCE_DOCUMENT", path, "Expected a JSON evidence object")
-    if type(value) is not dict:
-        fail("INVALID_EVIDENCE_DOCUMENT", path, "Expected a JSON evidence object")
+                           parse_float=_finite, parse_int=_integer, parse_constant=_finite)
+        if type(value) is not dict:
+            raise ValueError("Expected object")
+        # Like K04, reject escaped lone surrogates in both keys and values
+        # before they can reach a UTF-8 comparison key or diagnostic.
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except (ValueError, OverflowError, RecursionError):
+        fail("INVALID_EVIDENCE_DOCUMENT", path,
+             "Expected a UTF-8 JSON evidence object without duplicate keys or nonrepresentable numbers")
     return value
 
 
@@ -109,10 +122,9 @@ def is_sha(value) -> bool:
     return isinstance(value, str) and _HEX.fullmatch(value) is not None
 
 
-def _normalization_policy(overrides: bytes, path: str) -> dict:
+def _normalization_policy(options: dict, path: str) -> dict:
     # D04 replay validates override types and physical coverage. Here hash the
     # fixed interpretation of the inputs, not the per-capture confirmation token.
-    options = _decode(overrides, path)
     margin, net = options.get("return_margin_m"), options.get("reference_net")
     if (type(margin) not in (int, float) or margin < 0
             or not isinstance(net, str) or not net.strip()):
@@ -228,6 +240,8 @@ def _capture(
     if normalize is None:
         fail("NORMALIZATION_REPLAY_REQUIRED", path + "/capture",
              "Provide the verified offline D04 normalization adapter; a snapshot plane label alone is not sufficient")
+    options_path = path + "/capture/inputs/overrides"
+    options = _decode(overrides, options_path)
     # Recheck actual reference copper and material qualification without
     # duplicating D04 or importing a draft module. The same adapter is used for
     # both observed revisions and receives the exact K03-bound options bytes.
@@ -250,7 +264,7 @@ def _capture(
             or from_document(Snapshot, checked(replayed, at)) != snapshot):
         fail("CAPTURE_NORMALIZATION_MISMATCH", at, "Re-normalizing the original inputs does not reproduce the snapshot")
     return Capture(raw, sha256(raw_bytes).hexdigest(), board, uuid, source["board_sha256"],
-                   _normalization_policy(overrides, path + "/capture/inputs/overrides"))
+                   _normalization_policy(options, options_path))
 
 
 def sections(run: LoadedRun, snapshot: Snapshot, mesh: MeshPolicy, solver: str, path: str) -> tuple[SectionResult, ...]:
