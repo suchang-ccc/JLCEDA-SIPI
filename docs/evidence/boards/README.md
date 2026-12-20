@@ -192,7 +192,8 @@ K04/K05/R01 和清单验证。这里的 `revision` 和 PCB 文件哈希是由固
 | 同一 B1 分别仅变工程 UUID、仅变相对 PCB 路径、仅变文档 UUID | 各退出 4，`INCOMPARABLE` / `BOARD_IDENTITY_CHANGED` |
 | 同板 B1 使用 B0 的逻辑修订标记；另一个对照完全重复观察 B0 | 各退出 4，`INCOMPARABLE` / `ACTUAL_NOT_INDEPENDENT` |
 
-五次拒绝都精确定位 `/after/capture`，且发生在区段对齐前。每条分支使用独立采集和分析运行，
+五次拒绝都精确定位 `/after/capture`。R01 在正式 `reconcile` 中拒绝发布区段映射，`Diff.matches` 为空；
+K05 可能已为比较角色预计算对齐键。每条分支使用独立采集和分析运行，
 核对嵌入比较角色的真实分析父、分析的真实采集父及预测的原版父，不允许以错父早退代替身份拒收。
 失败清单只保留诊断、比较记录和供检查的角色证据，不留改善率、最坏点、顶层成功快照或曲线。
 
