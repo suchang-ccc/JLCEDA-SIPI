@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 from importlib import import_module
 from io import StringIO
+from math import dist
 from os.path import abspath
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,6 +20,7 @@ from ..contracts import (
     MeshPolicy, RawBoard, Response, Run, RunRef, RunStatus, Section, SectionResult, SectionStatus, Setup,
     Snapshot, Stage, WorstPoint, dumps, loads, to_document, validate_business,
 )
+from ..contracts._validation import POSITION_TOLERANCE_M
 from ..optimize import PathEvidence, search_with_evidence
 from ..optimize.constraints import _interval, normalize_limits
 from ..storage import LoadedRun, RunWriter, StorageError, comparison_key, load_run
@@ -766,6 +768,22 @@ def _verify_report_diff(diff: Diff, before: Snapshot, after: Snapshot) -> None:
         if published != tuple(segment.id for segment in snapshot.segments):
             _report_evidence_mismatch("/diff.json/matches")
 
+    original_segments, actual_segments = ({segment.id: segment for segment in snapshot.segments}
+                                          for snapshot in (before, after))
+
+    def midpoint(segment, endpoint):
+        return tuple(p / 2 + n / 2 for p, n in
+                     zip(getattr(segment.p, endpoint), getattr(segment.n, endpoint), strict=True))
+
+    # Validate only the common edges of each archived group. Width/gap
+    # changes need not preserve either individual trace's endpoint.
+    for match in diff.matches:
+        for index, endpoint in ((0, "start_m"), (-1, "end_m")):
+            original = original_segments[match.before_ids[index]]
+            actual = actual_segments[match.after_ids[index]]
+            if dist(midpoint(original, endpoint), midpoint(actual, endpoint)) > POSITION_TOLERANCE_M:
+                _report_evidence_mismatch("/diff.json/matches")
+
     mismatches = tuple(note for note in diff.diagnostics.items if note.code == "ACTUAL_DIMENSION_DIFFERS_FROM_PLAN")
     if (diff.status == DiffStatus.PLAN_MISMATCH) != bool(mismatches):
         _report_evidence_mismatch("/diff.json/diagnostics")
@@ -773,7 +791,7 @@ def _verify_report_diff(diff: Diff, before: Snapshot, after: Snapshot) -> None:
         # Prediction keeps the baseline primitive IDs. R01 records the first-seen
         # P/N union of one baseline segment and the pointed-to actual segment.
         # Require a candidate in the archived group, without redoing alignment.
-        original = {segment.id: segment.p.ids + segment.n.ids for segment in before.segments}
+        original = {id_: segment.p.ids + segment.n.ids for id_, segment in original_segments.items()}
         matched = {id_: match.before_ids for match in diff.matches for id_ in match.after_ids}
         dimensions = {
             f"/after/segments/{i}/{field}_mm": segment
@@ -787,6 +805,42 @@ def _verify_report_diff(diff: Diff, before: Snapshot, after: Snapshot) -> None:
             if not any(note.primitive_ids == tuple(dict.fromkeys(original[id_] + observed))
                        for id_ in matched[segment.id]):
                 _report_evidence_mismatch("/diff.json/diagnostics")
+
+
+def _report_role_snapshots(
+    source: LoadedRun, before: LoadedRun, after: LoadedRun, display: dict[str, str],
+) -> tuple[Snapshot, Snapshot]:
+    before_bytes, after_bytes = (_read(role, "snapshot.json") for role in (before, after))
+    original_index = _json(before, "analysis-artifacts.json")
+    role_fields = ("scope", "program_version", "adapter_version", "selection")
+    # The before archive has only digest references for setup/mesh, not bytes.
+    # R01 checks their conditions at comparison time; equivalent inputs can
+    # even have different K04 mesh digests (implicit versus explicit default).
+    if (not _DISPLAY_FILES <= (original_index.keys() & display.keys())
+            or not all(analysis._hash_string(digest) for digest in original_index.values())
+            or original_index["snapshot.json"] != sha256(before_bytes).hexdigest()
+            or _json(after, "analysis-artifacts.json") != display
+            or _read(source, "snapshot.json") != after_bytes
+            or source.run.adapter_version is None
+            or any(len(role.run.parents) != 1 for role in (before, after))
+            or any(getattr(role.run, field) != getattr(source.run, field)
+                   for role in (before, after) for field in role_fields)):
+        _report_evidence_mismatch("/roles")
+
+    original, actual = (_decode(Snapshot, data, f"/roles/{role}/snapshot.json")
+                        for role, data in (("before", before_bytes), ("after", after_bytes)))
+    selected = _record(source, "setup.json", Setup).selection
+    old, new = original.source, actual.source
+    old_parent, new_parent = before.run.parents[0], after.run.parents[0]
+    if (selected != source.run.selection or original.pair != selected.pair or actual.pair != selected.pair
+            or original.stack != actual.stack
+            or old.kind != "jlceda-cli" or new.kind != "jlceda-cli" or old.board_id != new.board_id
+            or old.editor_version is None or old.editor_version != new.editor_version
+            or old.revision == new.revision or old.input_sha256 is None or new.input_sha256 is None
+            or old.input_sha256 == new.input_sha256
+            or old_parent.id == new_parent.id or old_parent.manifest_sha256 == new_parent.manifest_sha256):
+        _report_evidence_mismatch("/roles")
+    return original, actual
 
 
 def _verify_report_source(source: LoadedRun) -> None:
@@ -826,15 +880,7 @@ def _verify_report_source(source: LoadedRun) -> None:
             _open(source.directory / "roles" / name, f"/roles/{name}", expected=ref)
             for name, ref in (("before", diff.before), ("after", diff.after))
         )
-        before_snapshot, after_snapshot = (_record(item, "snapshot.json", Snapshot) for item in (before, after))
-        if (not _DISPLAY_FILES <= display.keys() or _json(after, "analysis-artifacts.json") != display
-                or _read(source, "snapshot.json") != _read(after, "snapshot.json")
-                or any(len(item.run.parents) != 1 or item.run.adapter_version != source.run.adapter_version
-                       for item in (before, after))
-                or any(item.source.kind != "jlceda-cli" for item in (before_snapshot, after_snapshot))
-                or source.run.adapter_version is None or before.run.parents == after.run.parents):
-            _report_evidence_mismatch("/roles")
-        _verify_report_diff(diff, before_snapshot, after_snapshot)
+        _verify_report_diff(diff, *_report_role_snapshots(source, before, after, display))
     else:  # The analysis identity requires both markers and all read-only K04 checks.
         _read_analysis(source, _analysis_marker(source, "/run"))
 

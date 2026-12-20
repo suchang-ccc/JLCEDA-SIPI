@@ -762,9 +762,15 @@ def report_structure_comparison_test_double(tmp_path_factory):
     root = tmp_path_factory.mktemp("synthetic-comparison-report")
     setup = replace(loads(Setup, SETUP.read_bytes()), frequency=FrequencySweep(0, 3e9, 1e9))
     setup_path = _file(root / "setup.json", setup)
+    alternate_setup = json.loads(setup_path.read_bytes())
+    alternate_setup["reference_ohm"] = int(setup.reference_ohm)
+    alternate_setup["frequency"]["start_hz"] = -0.0
+    alternate_path = root / "alternate-setup.json"
+    alternate_path.write_bytes(json.dumps(alternate_setup, sort_keys=True, separators=(",", ":")).encode())
+    explicit_mesh = EXAMPLES / "contracts/mesh-policy.v1.json"  # Equivalent to K04's in-code default.
     snapshot = loads(Snapshot, SNAPSHOT.read_bytes())
 
-    def split_test_snapshot(label, split_index):
+    def split_test_snapshot(label, split_index, *, setup_file, mesh_file=None):
         # The live-shaped metadata exercises reporting only; these are
         # offline calculations with an explicitly fake capture and R01.
         head, tail = _split_fixture_segment(snapshot.segments[split_index])
@@ -772,13 +778,17 @@ def report_structure_comparison_test_double(tmp_path_factory):
             snapshot.source, kind="jlceda-cli", revision=label + "-test-double",
             editor_version="synthetic-report-structure-test-double", input_sha256=sha256(label.encode()).hexdigest(),
         ), segments=(*snapshot.segments[:split_index], head, tail, *snapshot.segments[split_index + 1:]))
-        result = analysis.analyze_run(snapshot=_file(root / f"{label}.json", supplied), setup=setup_path,
-                                      out=root / label)
+        result = analysis.analyze_run(snapshot=_file(root / f"{label}.json", supplied), setup=setup_file,
+                                      mesh=mesh_file, out=root / label)
         assert result.exit_code == 0, result.diagnostics
         return result.run
 
-    original = split_test_snapshot("original", 2)
-    observed = split_test_snapshot("observed", 1)
+    original = split_test_snapshot("original", 2, setup_file=setup_path)
+    observed = split_test_snapshot("observed", 1, setup_file=alternate_path, mesh_file=explicit_mesh)
+    assert original.read_bytes("inputs/setup.json") != observed.read_bytes("inputs/setup.json")
+    original_setup, observed_setup = (item.read_bytes("setup.json") for item in (original, observed))
+    assert original_setup.replace(b'"start_hz": 0.0', b'"start_hz": -0.0') == observed_setup != original_setup
+    assert original.read_bytes("mesh.json") != observed.read_bytes("mesh.json")
     optimization = decisions.optimize_run(run=original.directory, limits=LIMITS, out=root / "optimization")
     assert optimization.exit_code == 0 and optimization.business_status == "CHANGE", optimization.diagnostics
     before, capture, prediction, actual, actual_capture = _synthetic_comparison_chain(
@@ -798,12 +808,12 @@ def report_structure_comparison_test_double(tmp_path_factory):
     return result.run
 
 
-def _reseal_diff(source, diff, target, **changes):
+def _reseal_diff(source, diff, target, *, files=None, **changes):
     diff_bytes = dumps(diff).encode()
     marker = json.loads(source.read_bytes("comparison.json"))
     marker["business_artifacts"]["diff.json"] = sha256(diff_bytes).hexdigest()
-    altered = _republish(source, target, files={"diff.json": diff_bytes, "comparison.json": json.dumps(marker).encode()},
-                         **changes)
+    updated = {**(files or {}), "diff.json": diff_bytes, "comparison.json": json.dumps(marker).encode()}
+    altered = _republish(source, target, files=updated, **changes)
     assert load_run(altered.directory, expected=altered.ref) == altered
     return altered
 
@@ -849,6 +859,7 @@ def test_complete_comparison_report_rejects_witness_role_contamination(
     ("drop-match", "/diff.json/matches"),
     ("reverse-split", "/diff.json/matches"),
     ("foreign-id", "/diff.json/matches"),
+    ("misplaced-split", "/diff.json/matches"),
 ])
 def test_report_rejects_inconsistent_resealed_comparison(
     tmp_path, capsys, report_structure_comparison_test_double, monkeypatch, change, field,
@@ -872,6 +883,10 @@ def test_report_rejects_inconsistent_resealed_comparison(
     elif change == "reverse-split":
         split = diff.matches[1]
         diff = replace(diff, matches=(diff.matches[0], replace(split, after_ids=split.after_ids[::-1]), diff.matches[2]))
+    elif change == "misplaced-split":
+        lead, split, merge = diff.matches
+        diff = replace(diff, matches=(lead, replace(split, after_ids=split.after_ids[:1]),
+                                      replace(merge, after_ids=split.after_ids[1:] + merge.after_ids)))
     else:
         diff = replace(diff, matches=(replace(diff.matches[0], after_ids=("nonexistent",)), *diff.matches[1:]))
     altered = _reseal_diff(source, diff, tmp_path / "altered", **updates)
@@ -881,6 +896,63 @@ def test_report_rejects_inconsistent_resealed_comparison(
     assert (code, summary["status"]) == (3, "FAILED") and _codes(summary) == {"REPORT_EVIDENCE_MISMATCH"}
     assert summary["diagnostics"]["items"][0]["path"] == field
     assert not any((rejected / name).exists() for name in ("report.html", "report.json", "evidence"))
+
+
+@pytest.mark.parametrize("conflict", [
+    "stale-snapshot-index", "board", "directed-ports", "stack", "malformed-index-digest", "missing-mesh-index",
+    "same-revision", "same-projection", "same-analysis-id",
+])
+def test_report_rejects_inconsistent_resealed_before_role(
+    tmp_path, capsys, report_structure_comparison_test_double, monkeypatch, conflict,
+):
+    source = report_structure_comparison_test_double
+    diff = loads(Diff, source.read_bytes("diff.json"))
+    before = load_run(source.directory / "roles/before", expected=diff.before)
+    after = load_run(source.directory / "roles/after", expected=diff.after)
+    original = loads(Snapshot, before.read_bytes("snapshot.json"))
+    actual = loads(Snapshot, after.read_bytes("snapshot.json"))
+    indexed = json.loads(before.read_bytes("analysis-artifacts.json"))
+    metadata = {}
+    if conflict == "stale-snapshot-index":
+        original = replace(original, source=replace(original.source, revision="another-synthetic-revision"))
+    elif conflict == "board":
+        original = replace(original, source=replace(original.source, board_id="another-synthetic-board"))
+    elif conflict == "directed-ports":
+        pair = replace(original.pair, p=replace(original.pair.p, net="different-synthetic-P"))
+        original = replace(original, pair=pair)
+        metadata["selection"] = replace(before.run.selection, pair=pair)
+    elif conflict == "stack":
+        original = replace(original, stack=replace(original.stack, er=original.stack.er + 0.5))
+    elif conflict == "malformed-index-digest":
+        indexed["setup.json"] = "not-a-sha256"
+    elif conflict == "missing-mesh-index":
+        del indexed["mesh.json"]
+    elif conflict == "same-revision":
+        original = replace(original, source=replace(original.source, revision=actual.source.revision))
+    elif conflict == "same-projection":
+        original = replace(original, source=replace(original.source, input_sha256=actual.source.input_sha256))
+    else:
+        # Same analysis ID under different K03 manifest bytes is still not an
+        # independently identified analysis.
+        metadata["parents"] = (replace(before.run.parents[0], id=after.run.parents[0].id),)
+
+    snapshot = dumps(original).encode() if conflict != "same-analysis-id" else before.read_bytes("snapshot.json")
+    if conflict != "stale-snapshot-index":
+        indexed["snapshot.json"] = sha256(snapshot).hexdigest()
+    role = _republish(before, tmp_path / "altered-before-role",
+                      files={"snapshot.json": snapshot, "analysis-artifacts.json": json.dumps(indexed).encode()},
+                      **metadata)
+    diff = replace(diff, before=role.ref)
+    files = {f"roles/before/{name}": body for name, body in _publication_bytes(role).items()}
+    altered = _reseal_diff(source, diff, tmp_path / "altered", files=files,
+                           parents=(diff.before, diff.prediction, diff.after))
+    assert load_run(altered.directory / "roles/before", expected=diff.before).run == role.run
+    monkeypatch.setattr(report, "render", _never)
+    output = tmp_path / "no-comparison-report"
+    code, summary = _report(capsys, altered, output)
+    assert (code, summary["status"]) == (3, "FAILED") and _codes(summary) == {"REPORT_EVIDENCE_MISMATCH"}
+    assert summary["diagnostics"]["items"][0]["path"] == "/roles"
+    assert not any((output / name).exists() for name in ("report.html", "report.json", "evidence"))
 
 
 @pytest.mark.parametrize(("source_ids", "observed_ids", "valid"), [
