@@ -8,6 +8,7 @@ from importlib.util import find_spec
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
+from runpy import run_path
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -36,6 +37,12 @@ RAW = EXAMPLES / "contracts/raw-board.v1.json"
 OPTIONS = (b'{  "reference_net":"GND", "return_margin_m": 0,\n'
            b'   "coat": {"source": "Synthetic fixture; no coat", "thickness_m":0}}\n')
 needs_geometry = pytest.mark.skipif(find_spec("shapely") is None, reason="requires the geometry extra")
+
+# Reuse D01's invented journal bytes and CLI transport fixture by explicit
+# repository path, including when pytest collects only this file in isolation.
+pad_source_capture_test_transport = run_path(str(
+    Path(__file__).resolve().parents[1] / "adapters" / "test_pad_source.py"
+))["pad_capture"]
 
 
 def _args(*args):
@@ -808,6 +815,88 @@ def _inspect(monkeypatch, capsysbinary, archive, pcb, *flags, pin=None):
 def _file_tree(directory):
     return {path.relative_to(directory).as_posix(): file_sha256(path) if path.is_file() else None
             for path in directory.rglob("*")}
+
+
+@needs_geometry
+def test_cli_inspect_pads_with_real_source_verification_stays_candidate_only(
+    tmp_path, tmp_path_factory, monkeypatch, capsysbinary, pad_source_capture_test_transport,
+):
+    from jlceda_sipi.contracts import pad_centers
+
+    # Only the editor transport is synthetic. Its journal and empty index are
+    # protocol inputs, not an editor-openable project or measured board.
+    session, selection, transport = pad_source_capture_test_transport
+    source_before = _file_tree(tmp_path)
+    pcb = transport.path.read_bytes()
+    board = session.board
+    output = tmp_path_factory.mktemp("offline-pad-inspection")
+    capture = output / "capture"
+    code, summary = _command(
+        capsysbinary, "capture", "--session", session.session_id, "--project", transport.index,
+        "--board-uuid", board.document.uuid, "--board-file", board.relative_path,
+        "--selection", _input_file(output / "selection.json", selection),
+        "--overrides", _input_file(output / "overrides.json", OPTIONS),
+        "--with-copper-witness", "--out", capture,
+    )
+    assert (code, summary["status"]) == (2, "PARTIAL")
+    assert [call[0] for call in transport.calls] == ["session", "invoke", "session"]
+    assert _file_tree(tmp_path) == source_before
+    archive = load_run(capture, allow_incomplete=True)
+    assert archive.run.status is RunStatus.PARTIAL
+    assert "copper-witness.json" in _paths(archive)
+    assert not {"snapshot.json", "response.json", "pad-center-witness.json"} & _paths(archive)
+    assert any(item.code == "UNKNOWN_PLANE" for item in archive.run.diagnostics.items)
+    pin = file_sha256(capture / "manifest.json")
+
+    # No editor or solver may be invoked by a later offline command.
+    monkeypatch.setattr(subprocess, "run", _unexpected)
+    monkeypatch.setattr(analysis, "discover", _unexpected)
+    monkeypatch.setattr(analysis, "solve", _unexpected)
+    monkeypatch.setattr(analysis.channel, "evaluate", _unexpected)
+    archive_before = _file_tree(capture)
+    before = _file_tree(output)
+    code, streams = _inspect(monkeypatch, capsysbinary, archive, pcb, pin=pin)
+    assert code == 0 and not streams.err
+    witness = pad_centers.loads(streams.out)
+    assert (witness.format, witness.status) == ("pad-center-witness/1", "CANDIDATE_ONLY")
+    assert [(pad.role, pad.endpoint, pad.net, pad.api_center_mil, pad.saved_center_mil)
+            for pad in witness.pads] == [
+        ("p.from_pad", "TA.1", "P", ("13.2", "-6.7"), ("13.2357967", "-6.69544")),
+        ("p.to_pad", "RA.1", "P", ("45", "-6.7"), ("44.98354", "-6.69544")),
+        ("n.from_pad", "TA.2", "N", ("13.2", "-12.4"), ("13.21345669", "-12.3656789")),
+        ("n.to_pad", "RA.2", "N", ("45", "-12.4"), ("44.96119999", "-12.3656789")),
+    ]
+    assert _file_tree(output) == before
+
+    # Change only the high-precision claim within the original grid cell.
+    first, *other_pads = witness.pads
+    changed = replace(first, saved_center_mil=("13.2258", first.saved_center_mil[1]))
+    claim = replace(witness, pads=(changed, *other_pads))
+    expected = _input_file(output / "external-expected.json", pad_centers.dumps(claim).encode("utf-8"))
+    raw = loads(RawBoard, archive.read_bytes("raw.json"))
+    pad_centers.validate_binding(pad_centers.loads(expected.read_bytes()), raw,
+                                 pcb_uuid=board.document.uuid, pcb_sha256=sha256(pcb).hexdigest())
+    before = _file_tree(output)
+    code, streams = _inspect(monkeypatch, capsysbinary, archive, pcb, "--expected", expected, pin=pin)
+    assert code == 2 and not streams.out
+    assert streams.err.rstrip(b"\r\n") == (
+        b"jlcsipi inspect-pads: error: Independent pad-center source verification rejected the PCB or expected witness"
+    )
+
+    wrong_pcb = pcb.replace(b'"centerX":0.01234', b'"centerX":0.00234', 1)
+    assert wrong_pcb != pcb  # Only embedded library bytes changed.
+    code, streams = _inspect(monkeypatch, capsysbinary, archive, wrong_pcb, pin=pin)
+    assert code == 2 and not streams.out
+    assert streams.err.rstrip(b"\r\n") == (
+        b"jlcsipi inspect-pads: error: Original PCB bytes do not match the locked capture"
+    )
+    assert _file_tree(output) == before
+
+    rejected = output / "rejected-analysis"
+    assert _analysis(capsysbinary, rejected, "--capture", capture)[0] == 3
+    assert _codes(load_run(rejected, allow_incomplete=True)) == {"INVALID_CAPTURE_PARENT"}
+    assert load_run(capture, allow_incomplete=True).run == archive.run
+    assert _file_tree(capture) == archive_before and _file_tree(tmp_path) == source_before
 
 
 @pytest.mark.parametrize("mode", ("partial", "partial-with-copper", "complete"))
