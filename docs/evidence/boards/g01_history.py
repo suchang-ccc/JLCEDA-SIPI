@@ -30,8 +30,8 @@ except (Exception, KeyboardInterrupt):
     raise SystemExit(1) from None
 _failure, _phase, _sha = _pad._failure, _pad._phase, _pad._sha
 _CHECKER = "check_g01_history.py"
-# B02 323c1ca8376f302e4692e1388583a6f8ba157e3c: the previous four inputs are unchanged.
-_PINS = {**_pad._PINS, _CHECKER: "445e79d777972b90527960f92d9eaf0715470892c63633fcc9464df4592b3e0b"}
+# B02 dcf49a0fdc728c2be27ce523102d41be861ce071: the previous four inputs are unchanged.
+_PINS = {**_pad._PINS, _CHECKER: "b74e1f570d0e6b7e8779b7feb9b9d74a26c15aec74bb36a31333d9d4523a222d"}
 _CASES = ("B0", "Bwrong", "B1")
 _OPTIONS = ("b0", "wrong", "b1")
 _PARTIAL = ("partial", "partial-agrees")
@@ -222,12 +222,14 @@ def _raw(case, profile, variant, label):
                 (Polygon(((0.5, 0.5), (69.5, 0.5), (69.5, 9.5), (0.5, 9.5))),))
         if profile not in _PARTIAL else RawPour("g01-test-fill", "g01-test-parent", "2", "GND", "unknown", ())
     )
+    reference_thickness = {"missing-reference-thickness": None, "zero-reference-thickness": 0}.get(variant, 1.4)
     return RawBoard(
         kind="jlceda-cli", board_id=_fixture_sha("different-board" if variant == "changed-board" else "same-board"),
         revision=_fixture_sha("Bwrong-partial-agrees:revision" if variant == "reused-revision" else f"{label}:revision"),
         input_sha256=_fixture_sha(f"{label}:projection"), editor_version=_EDITOR,
         coordinates_unit="mm", stack_unit="mil", x_positive="right", y_positive="up", selection=selection,
-        layers=(RawLayer("1", "copper", 1.4), RawLayer("361", "dielectric", 4, er=3.4), RawLayer("2", "copper", 1.4)),
+        layers=(RawLayer("1", "copper", 1.4), RawLayer("361", "dielectric", 4, er=3.4),
+                RawLayer("2", "copper", reference_thickness)),
         pads=tuple(reversed(pads)), lines=tuple(reversed(lines)), arcs=(), vias=(), pours=(fill,),
     )
 
@@ -543,6 +545,12 @@ def _exercise(root, inputs):
 
     run("bad-complete-replay", (*complete[:-1], archive("B1", profile="complete", variant="bad-complete-replay")),
         show=True, required=(_UNAVAILABLE, "B1 snapshot.json CAPTURE_NORMALIZATION_BLOCKED"))
+    for variant in ("missing-reference-thickness", "zero-reference-thickness"):
+        # K04 produces a real snapshot and the K03 archive is COMPLETE. The
+        # detailed manual claim cannot supply missing original copper thickness.
+        altered = archive("B1", profile="complete", variant=variant)
+        run(variant, (*complete[:-1], altered), show=True,
+            required=(_UNAVAILABLE, *b1("L2_layer_identity_and_copper_thickness", "CAPTURE_REFERENCE_THICKNESS_REQUIRED")))
     return dict(mode=TEST_DOUBLE, checks=checks, inputs_unchanged=True,
                 verified_delta_stdout_sha256=_sha(visible.encode("ascii")))
 

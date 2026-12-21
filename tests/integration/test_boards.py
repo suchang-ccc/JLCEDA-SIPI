@@ -74,6 +74,19 @@ def test_g01_history_uses_directed_decimal_nm_and_preserves_the_frozen_width_con
     assert g01_history._expected_stdout("manual-width-only") == complete.replace(agree, disagree)
 
 
+@pytest.mark.parametrize(("variant", "thickness"), (
+    ("missing-reference-thickness", None), ("zero-reference-thickness", 0),
+))
+def test_g01_history_missing_reference_copper_controls_change_only_the_reference_thickness(variant, thickness):
+    # Default tests need no joined K04. The explicit offline entry proves both
+    # variants can still produce a real snapshot and be sealed as COMPLETE.
+    raw = g01_history._raw("B1", "complete", None, "B1-reference-thickness-TEST_DOUBLE")
+    altered = g01_history._raw("B1", "complete", variant, "B1-reference-thickness-TEST_DOUBLE")
+    assert raw.layers[2].id == altered.layers[2].id == "2"
+    assert raw.layers[2].thickness == 1.4 and altered.layers[2].thickness == thickness
+    assert replace(altered, layers=(*altered.layers[:2], replace(altered.layers[2], thickness=1.4))) == raw
+
+
 def test_g01_history_rejects_every_changed_sign_and_mutated_row(golden_g01_delta_test_double):
     expected = golden_g01_delta_test_double
     result = CompletedProcess([], 2, expected, g01_history._BLOCKED + "\n")
