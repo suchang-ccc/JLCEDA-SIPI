@@ -343,7 +343,7 @@ class FakeReadOnlyTransport:
 class FakeReadOnlyNativeTransport(FakeReadOnlyTransport):
     """Invented native PCB records and API response for the real D01 verifier."""
 
-    def __init__(self, project, raw):
+    def __init__(self, project, raw, *, keep_wide_integer=False):
         super().__init__(project, raw)
         records = []
 
@@ -370,7 +370,7 @@ class FakeReadOnlyNativeTransport(FakeReadOnlyTransport):
             {"id": "unverified-copper", "fill": True, "strokeWidth": 0,
              "path": [[-20, -10, "L", 120, -10, 120, 10, -20, 10, -20, -10]]},
             {"id": "test-stroke", "fill": False, "strokeWidth": 1.5,
-             "path": [[-0.0, 2, "ARC", 90, 0, 3, "L", 2, 4]]},
+             "path": [[-0.0, 2, "ARC", 90, 0, 3, "L", 2, 9_007_199_254_740_993 if keep_wide_integer else 4]]},
         ]
         pour, = self.result["pours"]
         record("POUR", pour["parent_id"], layerId=pour["layer"], netName=pour["net"])
@@ -386,12 +386,12 @@ class FakeReadOnlyNativeTransport(FakeReadOnlyTransport):
 
 
 @pytest.fixture
-def native_capture(tmp_path, monkeypatch):
+def native_capture(tmp_path, monkeypatch, request):
     raw = _raw_board_test_fixture()
     index = _fake_project(tmp_path / "project", raw)
     selection = _input_file(tmp_path / "selection.json", raw.selection)
     overrides = _input_file(tmp_path / "overrides.json", OPTIONS)
-    fake = FakeReadOnlyNativeTransport(index, raw)
+    fake = FakeReadOnlyNativeTransport(index, raw, keep_wide_integer=getattr(request, "param", False))
     monkeypatch.setattr(subprocess, "run", fake)
     monkeypatch.setattr(analysis, "solve", _unexpected)
     monkeypatch.setattr(analysis.channel, "evaluate", _unexpected)
@@ -727,7 +727,7 @@ def pad_inspection_api_test_doubles(monkeypatch):
     expected_record, witness_record = object(), object()
     expected_bytes = '["编排测试替身"]\n'.encode("utf-8")
     serialized_witness = '"编排测试替身，不是产品证据"'
-    imported_bytes, verified = [], []
+    imported_bytes, verified, bound = [], [], []
 
     def load_expected_test_double(data):
         assert type(data) is bytes
@@ -744,13 +744,18 @@ def pad_inspection_api_test_doubles(monkeypatch):
         verified.append((pcb_bytes, raw, pcb_uuid, pcb_sha256, raw_sha256, expected))
         return witness_record
 
+    def check_binding_test_double(witness, raw, *, pcb_uuid, pcb_sha256):
+        assert witness is witness_record
+        bound.append((raw, pcb_uuid, pcb_sha256))
+
     monkeypatch.setattr(contracts, "pad_centers", SimpleNamespace(
-        loads=load_expected_test_double, dumps=dump_witness_test_double,
+        loads=load_expected_test_double, dumps=dump_witness_test_double, validate_binding=check_binding_test_double,
     ), raising=False)
     monkeypatch.setattr(jlceda, "verify_pad_center_source", verify_source_test_double, raising=False)
     return SimpleNamespace(
         expected_bytes=expected_bytes, expected_record=expected_record, imported_bytes=imported_bytes,
-        stdout=(serialized_witness + "\n").encode("utf-8"), verified=verified, rejection=rejection, private=private,
+        stdout=(serialized_witness + "\n").encode("utf-8"), verified=verified, bound=bound,
+        rejection=rejection, private=private,
     )
 
 
@@ -826,6 +831,7 @@ def test_inspect_pads_delegates_exact_pins_and_writes_only_stdout(
     assert code == 0 and streams.out == doubles.stdout and not streams.err
     request = (pcb, raw, marker["board_uuid"], marker["before"]["board_sha256"], raw_pin)
     assert doubles.verified == [(*request, None), (*request, doubles.expected_record)]
+    assert doubles.bound == [request[1:4]] * 2
     assert doubles.imported_bytes == [doubles.expected_bytes]
     assert _file_tree(tmp_path) == before
     assert load_run(archive.directory, allow_incomplete=True).run == archive.run
@@ -839,6 +845,61 @@ def _rewrap_capture(path, archive, *, files=None, **run_fields):
     for name in sorted((_paths(archive) | changes.keys()) - {"diagnostics.json"}):
         writer.write_bytes(name, changes[name] if name in changes else archive.read_bytes(name))
     return writer.finish(replace(archive.run, artifacts=(), **run_fields))
+
+
+@pytest.mark.parametrize("native_capture", [True], indirect=True)
+@pytest.mark.parametrize("edit", ("stroke", "integer-type", "hidden-decimal", "equivalent-spelling"))
+def test_inspect_pads_rechecks_real_copper_witness_against_the_same_original(
+    tmp_path, monkeypatch, capsysbinary, make_inspect_archive, pad_inspection_api_test_doubles, edit,
+):
+    archive, pcb = make_inspect_archive("partial-with-copper")
+    data = archive.read_bytes("copper-witness.json")
+    if edit == "stroke":
+        changed = data.replace(b'"strokeWidth": 0,', b'"strokeWidth": 0.125,', 1)
+    elif edit == "integer-type":
+        changed = data.replace(b'"strokeWidth": 0,', b'"strokeWidth": 0.0,', 1)
+    elif edit == "hidden-decimal":
+        changed = data.replace(b'"strokeWidth": 1.5,', b'"strokeWidth": 1.50000000000000001,', 1)
+    else:
+        assert edit == "equivalent-spelling"
+        changed = data.replace(b'"strokeWidth": 1.5,', b'"strokeWidth": 1.50,', 1)
+    assert changed != data
+    forged = _rewrap_capture(tmp_path / "with-a-new-valid-manifest", archive, files={"copper-witness.json": changed})
+    assert load_run(forged.directory, allow_incomplete=True).manifest_sha256 == forged.manifest_sha256
+
+    raw = loads(RawBoard, archive.read_bytes("raw.json"))
+    marker = json.loads(archive.read_bytes("capture.json"))
+    pins = {"pcb_uuid": marker["board_uuid"], "pcb_sha256": marker["before"]["board_sha256"]}
+    expected = copper.loads(changed)
+    exact_integer = expected.pours[0].regions[1].path[0][-1]
+    assert type(exact_integer) is int and exact_integer == 9_007_199_254_740_993
+    # Binding checks alone accept these edits, even though two alter the cache
+    # and another loses precision in the standard float64 reader.
+    copper.validate_binding(expected, raw, **pins)
+    if edit in ("stroke", "integer-type"):
+        with pytest.raises(ContractError) as exc:
+            jlceda.verify_copper_source(pcb, raw, **pins, raw_sha256=copper.raw_sha256(raw), expected=expected)
+        assert exc.value.diagnostics.items[0].code == "COPPER_WITNESS_MISMATCH"
+    else:
+        assert copper.dumps(expected) == copper.dumps(copper.loads(data))
+
+    before = _file_tree(tmp_path)
+    source = UnreadablePcbTestDouble() if edit == "hidden-decimal" else pcb
+    code, streams = _inspect(monkeypatch, capsysbinary, forged, source)
+    doubles = pad_inspection_api_test_doubles
+    if edit == "equivalent-spelling":
+        assert code == 0 and streams.out == doubles.stdout and not streams.err
+        assert len(doubles.verified) == len(doubles.bound) == 1
+    else:
+        message = (b"provenance and replay" if edit == "hidden-decimal"
+                   else b"Native copper witness does not match the locked PCB")
+        assert code in (2, 3) and not streams.out and message in streams.err
+        assert not doubles.verified and not doubles.bound
+        assert all(private not in streams.err for private in (str(tmp_path).encode(), b"test-stroke", b"Traceback"))
+    assert _file_tree(tmp_path) == before
+    assert _codes(archive) == {"UNKNOWN_PLANE"} and load_run(
+        archive.directory, allow_incomplete=True,
+    ).run.status == RunStatus.PARTIAL
 
 
 @pytest.mark.parametrize("problem", [
@@ -950,7 +1011,7 @@ def test_inspect_pads_complete_reuses_offline_snapshot_reconstruction(
 
 @pytest.mark.parametrize("problem", (
     "empty", "large", "changed-bytes", "text-stdin", "tty", "bad-expected", "large-expected",
-    "verifier-rejection", "missing-verifier", "missing-contract",
+    "verifier-rejection", "binding-rejection", "missing-verifier", "missing-contract",
 ))
 def test_inspect_pads_rejects_bad_source_inputs_portably(
     tmp_path, monkeypatch, capsysbinary, make_inspect_archive, pad_inspection_api_test_doubles, problem,
@@ -978,6 +1039,11 @@ def test_inspect_pads_rejects_bad_source_inputs_portably(
             raise doubles.rejection
 
         monkeypatch.setattr(jlceda, "verify_pad_center_source", reject_source_test_double)
+    elif problem == "binding-rejection":
+        def reject_binding_test_double(*args, **options):
+            raise doubles.rejection
+
+        monkeypatch.setattr(contracts.pad_centers, "validate_binding", reject_binding_test_double)
     elif problem == "missing-contract":
         monkeypatch.delattr(contracts, "pad_centers")
         monkeypatch.setitem(sys.modules, "jlceda_sipi.contracts.pad_centers", None)
@@ -991,7 +1057,7 @@ def test_inspect_pads_rejects_bad_source_inputs_portably(
     assert code == (3 if missing_dependency else 2)
     assert not streams.out and streams.err.startswith(b"jlcsipi inspect-pads: error:")
     assert all(private not in streams.err for private in (doubles.private.encode(), str(tmp_path).encode(), b"Traceback"))
-    assert not doubles.verified
+    assert bool(doubles.verified) == (problem == "binding-rejection") and not doubles.bound
     if missing_dependency:
         assert b"requires the installed D01 verifier and K02" in streams.err
 

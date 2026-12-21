@@ -146,7 +146,9 @@ def _input(state: _State, name: str, path: Path) -> bytes:
     return data
 
 
-def _object(data: bytes, pointer: str, *, code: int = 2, exact_numbers: bool = False) -> dict:
+def _object(
+    data: bytes, pointer: str, *, code: int = 2, exact_numbers: bool = False, native_integers: bool = False,
+) -> dict:
     def pairs(items):
         result = {}
         for key, value in items:
@@ -168,7 +170,8 @@ def _object(data: bytes, pointer: str, *, code: int = 2, exact_numbers: bool = F
     def integer(text):
         value = int(text)
         if not isfinite(value) or (
-            exact_numbers and (value != float(value) or Decimal(value) != Decimal(str(float(value))))
+            exact_numbers and not native_integers
+            and (value != float(value) or Decimal(value) != Decimal(str(float(value))))
         ):
             raise ValueError("nonrepresentable number")
         return value
@@ -462,12 +465,17 @@ def _inspect_layout(directory: Path) -> Path:
 
 def _inspect_partial(
     capture: LoadedRun, marker: dict, raw: RawBoard, override_bytes: bytes,
-) -> None:
-    with_copper = any(a.path == _COPPER_WITNESS for a in capture.run.artifacts)
-    if with_copper:
+) -> copper.CopperWitness | None:
+    witness = None
+    if any(a.path == _COPPER_WITNESS for a in capture.run.artifacts):
+        # This K02 format retains integers instead of binding them to float
+        # as RawBoard does. Reject hidden rounding of edited decimal tokens
+        # in the attachment, not equivalent spelling (e.g. 1.50 for 1.5).
+        document = _object(capture.read_bytes(_COPPER_WITNESS), "/copper-witness",
+                           exact_numbers=True, native_integers=True)
+        witness = copper.from_document(document)
         copper.validate_binding(
-            copper.loads(capture.read_bytes(_COPPER_WITNESS)), raw,
-            pcb_uuid=marker["board_uuid"], pcb_sha256=marker["before"]["board_sha256"],
+            witness, raw, pcb_uuid=marker["board_uuid"], pcb_sha256=marker["before"]["board_sha256"],
         )
     recomputed = replay_normalization(raw, override_bytes)
     if isinstance(recomputed, Diagnostics):
@@ -477,13 +485,14 @@ def _inspect_partial(
         ):
             _reject_capture_parent()
         issues = recomputed.items
-    elif with_copper and isinstance(recomputed, Snapshot):
+    elif witness is not None and isinstance(recomputed, Snapshot):
         # Same no-snapshot guard used at capture; it does not certify coverage.
         issues = (_UNVERIFIED_COPPER,)
     else:
         _reject_capture_parent()
     if capture.run.diagnostics.items != tuple(dict.fromkeys((*raw.diagnostics.items, *issues))):
         _reject_capture_parent()
+    return witness
 
 
 def inspect_pads(
@@ -494,7 +503,7 @@ def inspect_pads(
         _fail(2, Stage.STRUCTURE, "INVALID_MANIFEST_PIN", "",
               "Supply a lowercase manifest SHA-256 obtained independently")
     try:
-        from ..adapters.jlceda import verify_pad_center_source
+        from ..adapters.jlceda import verify_copper_source, verify_pad_center_source
         from ..contracts import pad_centers
     except ImportError:
         _fail(3, Stage.CAPTURE, "PAD_INSPECTION_UNAVAILABLE", "",
@@ -517,10 +526,11 @@ def inspect_pads(
         if archived.manifest_sha256 != manifest_sha256:
             _reject_capture_parent()
         marker, raw, options = _capture_inputs(archived, for_inspection=True)
+        copper_witness = None
         if archived.run.status == RunStatus.COMPLETE:
             _complete_capture_snapshot(archived, marker, raw, options, for_inspection=True)
         else:
-            _inspect_partial(archived, marker, raw, options)
+            copper_witness = _inspect_partial(archived, marker, raw, options)
         raw_sha256 = copper.raw_sha256(raw)
     except (_Failure, ValueError, OSError, RuntimeError, OverflowError):
         _fail(3, Stage.STORAGE, "INVALID_CAPTURE_ARCHIVE", "",
@@ -535,10 +545,20 @@ def inspect_pads(
     if type(pcb_bytes) is not bytes or not 0 < len(pcb_bytes) <= _INSPECT_BOARD_MAX:
         _fail(2, Stage.CAPTURE, "INVALID_PCB_INPUT_SIZE", "",
               "Expected nonempty original PCB bytes of at most 16 MiB on stdin")
-    pcb_sha256 = marker["before"]["board_sha256"]
+    pcb_uuid, pcb_sha256 = marker["board_uuid"], marker["before"]["board_sha256"]
     if sha256(pcb_bytes).hexdigest() != pcb_sha256:
         _fail(2, Stage.CAPTURE, "PCB_BINDING_MISMATCH", "",
               "Original PCB bytes do not match the locked capture")
+    pins = {"pcb_uuid": pcb_uuid, "pcb_sha256": pcb_sha256, "raw_sha256": raw_sha256}
+    if copper_witness is not None:
+        # D01 re-extracts and binds the complete native cache payload, comparing
+        # the K02 int/float encoding and ordered geometry. Its native float64
+        # comparison establishes neither arbitrary decimal exactness nor coverage.
+        try:
+            verify_copper_source(pcb_bytes, raw, **pins, expected=copper_witness)
+        except ContractError:
+            _fail(2, Stage.CAPTURE, "INVALID_COPPER_SOURCE", "",
+                  "Native copper witness does not match the locked PCB")
 
     expected_witness = None
     if expected is not None:
@@ -553,10 +573,8 @@ def inspect_pads(
             _fail(2, Stage.STRUCTURE, "INVALID_EXPECTED_WITNESS", "",
                   "Expected a local pad-center witness JSON file of at most 64 KiB")
     try:
-        witness = verify_pad_center_source(
-            pcb_bytes, raw, pcb_uuid=marker["board_uuid"], pcb_sha256=pcb_sha256,
-            raw_sha256=raw_sha256, expected=expected_witness,
-        )
+        witness = verify_pad_center_source(pcb_bytes, raw, **pins, expected=expected_witness)
+        pad_centers.validate_binding(witness, raw, pcb_uuid=pcb_uuid, pcb_sha256=pcb_sha256)
         return (pad_centers.dumps(witness) + "\n").encode("utf-8")
     except ContractError:
         _fail(2, Stage.CAPTURE, "INVALID_PAD_CENTER_SOURCE", "",

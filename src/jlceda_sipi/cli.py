@@ -88,6 +88,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     inspect = commands.add_parser(
         "inspect-pads", help="Verify saved PCB pad-center candidates offline",
         description="Emit only the independent pad-center witness on stdout (UTF-8 JSON). "
+                    "Rechecks any native copper attachment without certifying effective copper. "
                     "Does not modify the capture, read an editor session or qualify a board.",
         epilog="Obtain the manifest SHA-256 independently from the trusted capture producer or "
                "archive record; hashing the same untrusted directory does not authenticate it. "
