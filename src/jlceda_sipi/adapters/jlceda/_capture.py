@@ -10,9 +10,11 @@ from jlceda_sipi.contracts import (
     ContractError, Diagnostic, Diagnostics, RawBoard, Selection, Stage, from_document, to_document,
 )
 from jlceda_sipi.contracts.copper import CopperWitness, raw_sha256
+from jlceda_sipi.contracts.pad_centers import PadCenterWitness
 
 from ._copper import verify_copper_source
 from ._geometry import project_geometry
+from ._pad_source import verify_pad_center_source
 from ._project import Board, decode, digest, discover, reject, saved_bytes
 from ._source import verify_sources
 
@@ -224,3 +226,20 @@ def capture_with_copper(session: Session, selection: Selection) -> tuple[RawBoar
     witness = verify_copper_source(content, raw, pcb_uuid=board.document.uuid,
                                    pcb_sha256=board.file_sha256, raw_sha256=raw_sha256(raw))
     return raw, witness
+
+
+def capture_with_pad_centers(session: Session, selection: Selection) -> tuple[RawBoard, PadCenterWitness]:
+    """Perform one ordinary capture and opt in to candidate-only pad centers."""
+    raw = _capture_for_witness(session, selection)
+    board = session.board  # The same discovery token already checked during capture.
+    try:
+        content = saved_bytes(board)
+    except OSError:
+        pass
+    else:
+        witness = verify_pad_center_source(
+            content, raw, pcb_uuid=board.document.uuid,
+            pcb_sha256=board.file_sha256, raw_sha256=raw_sha256(raw),
+        )
+        return raw, witness
+    reject("PROJECT_IO", "Cannot reread the selected PCB for pad center evidence")
