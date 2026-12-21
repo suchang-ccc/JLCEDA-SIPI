@@ -210,7 +210,7 @@ K05 可能已为比较角色预计算对齐键。每条分支使用独立采集�
 本轮仅为开发对照，不改变上面的离线回放、G05 对照、验收表或 1 µm 预检门槛。
 `$jointPython` 指向已安装锁定依赖及 `geometry` 的 Python 3.13；需含 K02 `182282b`（#61）、
 D01 `84be10f`（#62）和 K04 `6821287` 的版本。`$bDir` 显式指向固定 B02 评审归档
-`a85b579b977714789d15180972cf2ff1c580f675` 的
+`09976ad3a8eacce9ac98efb40d1ac6c327ff8bd4`（树 `6921dc1dd7653563b1887a26b17783b1f2770aa7`）的
 `examples/boards/B`，使用归档原始字节（包括 LF 换行）。不要求安装 pytest 或 Git，也不查找其他工作树。
 
 ```powershell
@@ -222,7 +222,7 @@ D01 `84be10f`（#62）和 K04 `6821287` 的版本。`$bDir` 显式指向固定 B
 
 | 文件 | SHA-256 |
 |---|---|
-| `check_capture_history.py` | `19e386bc038780ce0210e8f5653328ba3bff4a5f625e72bcd225831d0287800e` |
+| `check_capture_history.py` | `08ae30438df81df757ba4299ccb426a8afd9d1367200283cffcbb564ff2f3d8c` |
 | `check_observations.py` | `d6f8fa9b7d38512940d548238a8a06b301509ab2b372880530c8b604683eb7d5` |
 | `design.v1.json` | `fddd1aeb8a33001f6e8d60f748479397fab101c9290585fc047ed398a863e56c` |
 | `manual-observation.v1.csv` | `f21d6df5d501e6797c7437ccb86e9e5e27be3e89816a6701878d6e92e9530a89` |
@@ -245,18 +245,31 @@ K04 用真实离线归一化核对每版回流检查矩形和三个区段均因 
 
 默认、带绑定但未请求显示、换版原件、原件库字节变化、格内改写候选、改表、错误清单 pin 或缺少一版附证时，
 检查 B02 不输出任何差值。格内反例先通过 K02 关联检查，不能以格式错误代替 D01 原件重算的拒绝。
+初版九个对照不变，另在同一轮用 K03 为以下拒绝变体生成新清单并重放真实 K04：
+
+| 新对照 | 必须保留的阻断；stdout 均为空 |
+|---|---|
+| `incomplete-route-resealed` | B1 少 `P_s3`，两腿 `s2` 实际 4 mil、表仍为 5 mil。K04 报未连接、悬空、断连和未配对；单独原件重验可绑定，但 B02 报 `CAPTURE_ROUTE_SHAPE_MISMATCH`，不得输出三版差值 |
+| `six-line-wrong-width` | B1 保留六线，只把两腿 `s2` 改为 4 mil；必须分别报 `P_s2_width` 与 `N_s2_width` 的 `CAPTURE_WIDTH_MISMATCH`、`s2_gap` 的 `CAPTURE_GAP_MISMATCH` |
+| `off-grid-missing-witness` | B1 用事先定义的非 0.1 mil 投影、独立矩形及精确对应的表，未知铜仍阻断；不创建 B1 附证。来源模式报 `PAD_SOURCE_WITNESS_FILE_INVALID`，不得给出 `RAW_CORRESPONDENCE_ONLY` 提示 |
+| `off-grid-legacy-notice` | 同一份非网格 B1 档走原入口；保留 B1 的 `RAW_CORRESPONDENCE_ONLY` 旧提示，但仍因未知铜及人工覆铜缺证退出 2 |
+
+非网格对照不是该编辑器版本能产生此读数的声明，不从走线或设计标称反填。另用未改动的
+旧 B02 `a85b579` 固定归档验证新判据能检出两处回归：旧头在五线档仍输出 12 行；缺 B1 附证时
+虽然没有差值，却仍给出仅原始对应的提示。显式入口只接受上面的新 pin。
+
 验证脚本成功只返回一行带 `TEST_DOUBLE` 标记的 JSON，记录各次子进程的退出码、差值行数及
 12 行核对结果的 SHA-256；不回显路径、文件身份、原始坐标或本地诊断内容。
 脚本自身退出 0 仅表示开发对照通过；任何断言不符或 pin 检查失败均退出 1。
 
-Windows / Python 3.13.15 下，上述独立归档连跑两次，摘要一致。每次 9 个 B02 子进程均退出 2；
-仅 `explicit-deltas` 的 stdout 有 12 行（72 个值），其余八次为空。全绑定仍报告 12 条 API 中心超差、
+Windows / Python 3.13.15 下，上述独立归档连跑两次，摘要一致。每次 13 个 B02 子进程均退出 2；
+仅 `explicit-deltas` 的 stdout 有 12 行（72 个值），其余十二次为空。全绑定仍报告 12 条 API 中心超差、
 10 条候选超差（三版分别 3、3、4），并保留每版的 `UNKNOWN_PLANE` 与人工覆铜缺证。格内改写命中
 `PAD_SOURCE_INSPECTION_FAILED` / `INVALID_PAD_CENTER_SOURCE`，换版与库字节改动命中
 `PAD_SOURCE_PCB_BYTES_MISMATCH`；表和清单分别命中各自的 pin 拒绝码。
 规范 LF 的 12 行 SHA-256 为 `c62faffa8e9156f2628d1ca5cf117a21c591f476006185c3eaf04af9490bbb35`。
-单行摘要（带 LF）为 `75e83b0612d7d8121f39eaf849bacc8ee25fd613dd24a4b502d4be8fed3ebf50`；
+单行摘要（带 LF）为 `82bfb2e2cb355eab32f2cb936f87e97db6c701d7d5c900a57b88757377cffe53`；
 两次均为 `inputs_unchanged: true`，临时测试目录均已清理。
 默认 pytest 的新增判据不用 B02 或联合包，能检出每个值的错号、错序/单位、丢精度、输出泄漏、
-保存候选诊断缺报/多报/重复，以及只改字节或只改修改时间。上文专项命令 66 项通过
-（55 项板例判据、11 项解析和穷举）；两个设计基线命令正常退出。
+保存候选诊断缺报/多报/重复、只改字节或只改修改时间，以及旧头的两种部分披露。
+上文专项命令 69 项通过（58 项板例判据、11 项解析和穷举）；两个设计基线命令正常退出。

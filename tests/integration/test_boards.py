@@ -1,6 +1,7 @@
 """Default V03 tests exercise the verifier, not an unmerged product CLI."""
 
 from dataclasses import replace
+from fractions import Fraction
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 from itertools import product
@@ -146,6 +147,34 @@ def test_pad_history_inventory_detects_metadata_only_and_byte_only_writes(tmp_pa
     state = pad_history._inventory(tmp_path)
     assert state[entry.name][0] == original[entry.name][0]
     assert state[entry.name][1] != original[entry.name][1]
+
+
+def test_pad_history_off_grid_fixture_has_matching_manual_and_rectangle_without_nominal_centers():
+    for center, extent, manual in pad_history._OFF_GRID_PADS:
+        x, y = map(lambda value: Fraction(str(value)), center)
+        x0, y0, x1, y1 = map(lambda value: Fraction(str(value)), extent)
+        assert (x, y) == ((x0 + x1) / 2, (y0 + y1) / 2)
+        assert (x1 - x0, y1 - y0) == (Fraction("19.68"), Fraction("5.9"))
+        assert tuple(v * 25400 for v in (x, y)) == tuple(Fraction(v) * 1_000_000 for v in manual.split(";"))
+        assert x * 10 % 1 and y * 10 % 1
+        assert all(v not in {5_000_000, 65_000_000, 5_127_000, 4_873_000} for v in (x * 25400, y * 25400))
+
+
+@pytest.mark.parametrize("leak", ("incomplete-route", "off-grid-raw-only"))
+def test_pad_history_checker_detects_old_B02_partial_disclosure(leak, golden_pad_delta_test_double):
+    required = (("B1 - CAPTURE_ROUTE_SHAPE_MISMATCH",) if leak == "incomplete-route" else
+                ("B1 - PAD_SOURCE_WITNESS_FILE_INVALID", "B1 - UNKNOWN_PLANE"))
+    clean = "\n".join((*required, pad_history._BLOCKED, ""))
+    pad_history._check_output(CompletedProcess([], 2, "", clean), "fixture-test-double", "", required)
+    if leak == "incomplete-route":
+        invalid = CompletedProcess([], 2, golden_pad_delta_test_double, clean)
+        reason = "output when redacted"
+    else:
+        invalid = CompletedProcess([], 2, "", clean.replace(pad_history._BLOCKED,
+                                                            pad_history._B1_RAW_ONLY + "\n" + pad_history._BLOCKED))
+        reason = "unexpected or unredacted"
+    with pytest.raises(pad_history.PadHistoryError, match=reason):
+        pad_history._check_output(invalid, "fixture-test-double", "", required)
 
 
 def test_preflight_never_reserves_existing_or_input_directories(tmp_path):

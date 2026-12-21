@@ -17,9 +17,9 @@ from typing import NamedTuple
 
 
 TEST_DOUBLE = "V03-B02-PAD-HISTORY-TEST_DOUBLE"
-# B02 a85b579b977714789d15180972cf2ff1c580f675: pin every executed/read input.
+# B02 09976ad3a8eacce9ac98efb40d1ac6c327ff8bd4: pin every executed/read input.
 _PINS = {
-    "check_capture_history.py": "19e386bc038780ce0210e8f5653328ba3bff4a5f625e72bcd225831d0287800e",
+    "check_capture_history.py": "08ae30438df81df757ba4299ccb426a8afd9d1367200283cffcbb564ff2f3d8c",
     "check_observations.py": "d6f8fa9b7d38512940d548238a8a06b301509ab2b372880530c8b604683eb7d5",
     "design.v1.json": "fddd1aeb8a33001f6e8d60f748479397fab101c9290585fc047ed398a863e56c",
     "manual-observation.v1.csv": "f21d6df5d501e6797c7437ccb86e9e5e27be3e89816a6701878d6e92e9530a89",
@@ -47,8 +47,17 @@ _MANUAL_OFFSETS_NM = {
     "Bwrong": ((320, 500), (-220, -500), (-950, 900), (-800, -950)),
     "B1": ((800, -865), (330, 635), (750, -546), (Decimal("0.00001"), -254)),
 }
+# Legacy rejection fixture: observed center (mil), independently authored
+# rectangle bounds (mil), and corresponding manual XY (mm); not trace endpoints.
+_OFF_GRID_PADS = (
+    ((196.851, 201.851), (187.011, 198.901, 206.691, 204.801), "5.0000154;5.1270154"),
+    ((2559.055, 201.852), (2549.215, 198.902, 2568.895, 204.802), "64.999997;5.1270408"),
+    ((196.852, 191.852), (187.012, 188.902, 206.692, 194.802), "5.0000408;4.8730408"),
+    ((2559.054, 191.853), (2549.214, 188.903, 2568.894, 194.803), "64.9999716;4.8730662"),
+)
 _FILL = "L2_real_fill_ids_and_check_rectangle_coverage"
 _BLOCKED = "CAPTURE_HISTORY_BLOCKED: no approval for analysis, comparison, or acceptance."
+_B1_RAW_ONLY = "B1 - RAW_CORRESPONDENCE_ONLY: no analysis authorization."
 
 
 class PadHistoryError(ValueError):
@@ -141,7 +150,7 @@ def _expected_output(design):
     return "".join(output)
 
 
-def _test_journal(case):
+def _test_journal(case, tag=None):
     """Small D01 parser byte stream, lacking an index, a board outline and all routing/copper records."""
     records = []
 
@@ -176,7 +185,7 @@ def _test_journal(case):
     }), "META")
     head("PCB", _PCB)
     top_canvas()
-    add("META", dict(title=TEST_DOUBLE), "META")
+    add("META", dict(title=f"{TEST_DOUBLE}:{tag}" if tag else TEST_DOUBLE), "META")
     for net in ("TX_P", "TX_N"):
         add("NET", {}, _json(["NET", net]))
     for i, (owner, (x, y)) in enumerate(zip(_PART_IDS, _PLACEMENT_MIL[case], strict=True), 1):
@@ -272,21 +281,57 @@ def _write_form(path, template, values):
             writer.writerow((item, *state, TEST_DOUBLE))
 
 
-def _archive(root, design, template, case):
+def _off_grid_b1(raw, values):
+    """Model a legacy raw-only archive; do not invent a source for its centers."""
+    from jlceda_sipi.contracts import Polygon
+
+    pads = []
+    for port, pad, (center, (x0, y0, x1, y1), manual) in zip(
+        _PORTS, reversed(raw.pads), _OFF_GRID_PADS, strict=True,
+    ):
+        outline = Polygon(((x0, y0), (x1, y0), (x1, y1), (x0, y1)))
+        pads.append(replace(pad, center=center, copper=(outline,)))
+        values[f"{port}_pad_center"] = manual, "mm"
+    values["pad_size_xy"] = "0.499872;0.14986", "mm"
+    return replace(raw, pads=tuple(reversed(pads)))
+
+
+def _archive(root, design, template, case, *, variant=None):
     from jlceda_sipi.adapters.jlceda._project import documents
     from jlceda_sipi.contracts import Diagnostics, RawBoard, Run, RunStatus, loads, pad_centers
-    from jlceda_sipi.pipeline.analysis import replay_normalization
+    from jlceda_sipi.pipeline.analysis import inspect_pads, replay_normalization
     from jlceda_sipi.storage import RunWriter, load_run
 
-    directory = root / case
+    route_faults = ("incomplete-route", "wrong-width")
+    if variant is not None and (case != "B1" or variant not in (*route_faults, "off-grid")):
+        raise PadHistoryError("unexpected archived rejection variant")
+    archive_name = f"{case}-{variant}" if variant else case
+    directory = root / archive_name
     directory.mkdir()
     journal = directory / "journal-TEST_DOUBLE.bin"
-    source = _test_journal(case)
+    source = _test_journal(case, variant)
     pcb_sha = _sha(source)
     document, = documents(BytesIO(source), TEST_DOUBLE)
     if document.uuid != _PCB:
         raise PadHistoryError("fixture journal did not resolve to one fixed document")
     raw, values = _raw_and_form(design, case, document.state_sha256, pcb_sha)
+    expected_blockers = (("UNKNOWN_PLANE", "/pours/0/fill_status"),) * 4
+    if variant in route_faults:
+        width = _mil(design["revisions"]["Bwrong"]["s2_width_nm"])
+        raw = replace(raw, lines=tuple(
+            replace(line, width=width) if line.id in ("fixture-B1-P_s2", "fixture-B1-N_s2") else line
+            for line in raw.lines if variant != "incomplete-route" or line.id != "fixture-B1-P_s3"
+        ))
+        if variant == "incomplete-route":
+            expected_blockers = (
+                ("PAD_NOT_CONNECTED", "/pads/2/copper"), ("DANGLING", "/lines/3"),
+                ("DISCONNECTED", "/selection/pair/p"),
+                ("UNPAIRED", "/lines/2"), ("UNPAIRED", "/lines/1"), ("UNPAIRED", "/lines/0"),
+            )
+    elif variant == "off-grid":
+        raw = _off_grid_b1(raw, values)
+    if variant:
+        raw = replace(raw, input_sha256=_fixture_sha(f"projection-{archive_name}"))
     source_path = directory / "manual-TEST_DOUBLE.csv"
     _write_form(source_path, template, values)
     hashes = dict(index_sha256=_fixture_sha("index"), board_sha256=pcb_sha)
@@ -297,31 +342,43 @@ def _archive(root, design, template, case):
                            return_band_m=[.004, .004, .066, .006],
                            coat=dict(source=TEST_DOUBLE, thickness_m=.00002032))).encode()
     issues = replay_normalization(raw, overrides)
-    if not isinstance(issues, Diagnostics) or [
+    if not isinstance(issues, Diagnostics) or tuple(
         (item.code, item.path) for item in issues.items if item.blocking
-    ] != [("UNKNOWN_PLANE", "/pours/0/fill_status")] * 4:
-        raise PadHistoryError("K04 must retain the rectangle and three segment unknown-plane blockers")
+    ) != expected_blockers:
+        raise PadHistoryError("K04 did not replay the expected normalization blockers")
     run = directory / "capture-TEST_DOUBLE"
     writer = RunWriter(run)
     for name, content in (("capture.json", marker), ("inputs/raw.json", raw), ("raw.json", raw),
                           ("inputs/selection.json", raw.selection)):
         writer.write_json(name, content)
     writer.write_bytes("inputs/overrides.json", overrides)
-    writer.finish(Run(f"fixture-run-{case}", RunStatus.PARTIAL, "selected-path", "0.1.0", (),
+    writer.finish(Run(f"fixture-run-{archive_name}", RunStatus.PARTIAL, "selected-path", "0.1.0", (),
                       adapter_version="d01-read-v1", selection=raw.selection,
                       diagnostics=Diagnostics(tuple(dict.fromkeys((*raw.diagnostics.items, *issues.items))))))
     loaded = load_run(run, allow_incomplete=True)
     if loaded.run.status != RunStatus.PARTIAL or any(a.path == "snapshot.json" for a in loaded.run.artifacts):
         raise PadHistoryError("K03 did not retain a partial test archive without a snapshot")
     journal.write_bytes(source)
-    candidates = {_PART_IDS[i % 2] + _LAND_IDS[i // 2]: tuple(map(Fraction, _saved_mil(case, i)))
-                  for i in range(len(_PORTS))}
-    # The wire round-trip can normalize numeric types (e.g. 4 -> 4.0).
-    # Claim against the exact domain view that B02 independently decodes.
-    archived_raw = loads(RawBoard, loaded.read_bytes("raw.json"))
-    witness = pad_centers.build(archived_raw, pcb_uuid=_PCB, pcb_sha256=pcb_sha, candidates_mil=candidates)
     witness_path = directory / "witness-TEST_DOUBLE.json"
-    witness_path.write_bytes(pad_centers.dumps(witness).encode("utf-8"))
+    if variant != "off-grid":
+        candidates = {_PART_IDS[i % 2] + _LAND_IDS[i // 2]: tuple(map(Fraction, _saved_mil(case, i)))
+                      for i in range(len(_PORTS))}
+        # The wire round-trip can normalize numeric types (e.g. 4 -> 4.0).
+        # Claim against the exact domain view that B02 independently decodes.
+        archived_raw = loads(RawBoard, loaded.read_bytes("raw.json"))
+        witness = pad_centers.build(archived_raw, pcb_uuid=_PCB, pcb_sha256=pcb_sha, candidates_mil=candidates)
+        witness_path.write_bytes(pad_centers.dumps(witness).encode("utf-8"))
+        if variant in route_faults:
+            # Make sure B02's route gate is what prevents disclosure, not a bad
+            # manifest or source which would have blocked even the older checker.
+            try:
+                with BytesIO(source) as stream:
+                    verified = inspect_pads(capture=run, manifest_sha256=loaded.manifest_sha256,
+                                            pcb_input=stream, expected=witness_path)
+            except Exception:
+                raise PadHistoryError("route rejection variant failed real K04/D01 source verification") from None
+            if pad_centers.loads(verified) != witness:
+                raise PadHistoryError("route rejection variant has an unrelated pad binding failure")
     return _Archive(source_path, run, journal, witness_path, _sha(source_path.read_bytes()),
                     loaded.manifest_sha256, pcb_sha, raw.revision)
 
@@ -397,16 +454,17 @@ def _exercise(root, inputs):
     def field_diag(case, field, code):
         return f"{case}:{fields[field]} {field} {code}"
 
+    def partial_blockers(case, *, plane=True):
+        return (
+            f"{case} - CAPTURE_PARTIAL", *((f"{case} - UNKNOWN_PLANE",) if plane else ()),
+            field_diag(case, _FILL, "MANUAL_PLANE_OBSERVATION_MISSING"),
+        )
+
     def ordinary_blockers(cases):
         return tuple(
             field_diag(case, f"{port}_pad_center", "CAPTURE_PAD_CENTER_MISMATCH")
             for case in cases for port in _PORTS
-        ) + tuple(
-            line for case in cases for line in (
-                f"{case} - CAPTURE_PARTIAL", f"{case} - UNKNOWN_PLANE",
-                field_diag(case, _FILL, "MANUAL_PLANE_OBSERVATION_MISSING"),
-            )
-        )
+        ) + tuple(line for case in cases for line in partial_blockers(case))
 
     blockers = ordinary_blockers(_CASES)
     # With the authored numbers, precisely these candidate rows exceed 1 µm
@@ -470,6 +528,24 @@ def _exercise(root, inputs):
     changed_witness.write_bytes(pad_centers.dumps(altered_witness).encode("utf-8"))
     run("in-cell-candidate-edit", show=True, switch=lambda a: a._replace(witness=changed_witness),
         required=(*blockers, "B1 - PAD_SOURCE_INSPECTION_FAILED", "B1 - INVALID_PAD_CENTER_SOURCE"))
+
+    earlier = ordinary_blockers(_CASES[:2])
+    incomplete = _archive(root, design, template, "B1", variant="incomplete-route")
+    run("incomplete-route-resealed", show=True, switch=lambda _: incomplete,
+        required=(*earlier, "B1 - CAPTURE_ROUTE_SHAPE_MISMATCH", *partial_blockers("B1", plane=False)))
+    wrong_width = _archive(root, design, template, "B1", variant="wrong-width")
+    run("six-line-wrong-width", show=True, switch=lambda _: wrong_width, required=(
+        *blockers, field_diag("B1", "P_s2_width", "CAPTURE_WIDTH_MISMATCH"),
+        field_diag("B1", "N_s2_width", "CAPTURE_WIDTH_MISMATCH"), field_diag("B1", "s2_gap", "CAPTURE_GAP_MISMATCH"),
+    ))
+
+    off_grid = _archive(root, design, template, "B1", variant="off-grid")
+    raw_only_blockers = (*earlier, *partial_blockers("B1"))
+    run("off-grid-missing-witness", show=True, switch=lambda _: off_grid,
+        required=(*raw_only_blockers, "B1 - PAD_SOURCE_WITNESS_FILE_INVALID"))
+    run("off-grid-legacy-notice", binding=False, switch=lambda _: off_grid,
+        required=(*raw_only_blockers, _B1_RAW_ONLY))
+
     return dict(mode=TEST_DOUBLE, checks=checks, inputs_unchanged=True,
                 verified_delta_stdout_sha256=_sha(visible.encode("ascii")))
 
