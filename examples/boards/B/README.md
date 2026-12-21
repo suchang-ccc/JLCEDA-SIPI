@@ -83,6 +83,25 @@ python -I -B -X utf8 examples/boards/B/test_observations.py -v
 
 上述原命令不读 PCB 原件，也不能从可重算的本地摘要证明三次现场独立读取。K02 的填充多边形不带每个实铺区域 ID，不能从 `raw` 或附证自动确认人工表里的完整填充 ID；也不能用源记录中的覆盖结果代签。模板没有逐段层、有效铜和完整工况的独立结构化证据；还须人工复核层、材料、实铺、版间电气条件及源文件真实性，不能据此签 G01 或 G05。
 
+### 显式核对 G01 的逐腿长度、逐段线宽和边距
+
+[G01 对照入口](check_g01_history.py)单独检查三版的独立人工表副本与 K04 原始采集，不调用焊盘附证、不输出焊盘差值。使用已安装 K04 公共离线重放入口及 `geometry` 扩展的 Python 3.13；不打开编辑器、不读 PCB 原件、不改写任何输入：
+
+```powershell
+& $k04Python -I -B -X utf8 examples/boards/B/check_g01_history.py --digest-scope pcb-bytes `
+  --b0 "<B0.csv>" "<B0_FORM_SHA256>" "<B0-capture>" "<B0_MANIFEST_SHA256>" `
+  --wrong "<Bwrong.csv>" "<Bwrong_FORM_SHA256>" "<Bwrong-capture>" "<Bwrong_MANIFEST_SHA256>" `
+  --b1 "<B1.csv>" "<B1_FORM_SHA256>" "<B1-capture>" "<B1_MANIFEST_SHA256>"
+```
+
+每项只传一次。两个小写 SHA-256 分别来自独立封存的整份 **CSV 原字节**和 **K04 `manifest.json` 原字节**，不是现场表的 PCB 摘要，也不能用待检目录现场重算的值充当独立 pin。CSV 内两项源摘要仍按上文 `pcb-bytes` 口径，必须对应该版采集前后相同的 PCB 字节摘要。源文件、原始人工读数和出处分别留存；不能拿标称、线端、自动读取或候选回填人工字段。
+
+默认 stdout 为空。仅在确需本地定位时加一次 `--show-g01-deltas-nm`：三版的 pins、人工必需读数、原始选择、层、逐腿图元和原始文件重放均可核对时，stdout 才一次性给出 33 行。先 B0、Bwrong、B1；每版先 P、N 的总长，再按 s1/s2/s3 各列 P 宽、N 宽、边距。每腿从原 `raw` 三条水平 LINE 的跨度精确求和；边距用原始法向中心距减两腿半宽。`mm`/`mil` 的原十进制值作精确有理数换算，`raw_minus_manual` 为原采集减人工的带符号 nm（含 `+0`）。逐腿闭区间限值是 100,000 nm，线宽/边距是 10,000 nm。例如 `G01_DELTA_NM B1 P_s2_width raw_minus_manual=+10000 limit_nm=10000 WITHIN_LIMIT`。`WITHIN_LIMIT` 仅表示该字段差值在 G01 限内；超限还在 stderr 对应字段报 `G01_DELTA_OVER_LIMIT`。两者均不替代逐轴 1 µm 预检或原始线宽/边距必须对应冻结修订的精确检查；人工宽距偏离冻结设计的原 `FROZEN_VALUE_CONFLICT` 仍阻断。
+
+不可信或缺失的归档（例如 `G01_FORM_PIN_MISMATCH`、`G01_MANIFEST_PIN_MISMATCH`）、错版、错误段数、缺图元或精度丢失，都会以固定字段和原因码定位，并报 `G01_DELTAS_UNAVAILABLE`，不输出部分数值。归档程序版本必须与已安装的 K04 一致；完整 K04 `COMPLETE` 需要按原 raw/覆盖选项复算并匹配 v1 快照。仅含 `UNKNOWN_PLANE` 阻断、诊断与 K04 复算一致的 `PARTIAL`，在三版路径充分时仍可诊断差值，却仍退出 2。`PARTIAL` 要求可核对的 L1/D1/L2 材料及冻结回流检查带；顶面涂层可以是有来源的等效选项，或在三层上方独立采集的一行冻结介质，两者不能同时使用。不接受在无快照时无法独立确认的层补参、覆铜确认或随档覆铜附件。独立覆铜确实标记 `missing`，或采集焊盘中心数值超差，也不因显示差值而放行。stderr 末行 `G01_HISTORY_BLOCKED`（2）或至多 `REVIEW_REQUIRED`（0），均不授权分析、实际比较或签核，不会回显路径、身份、摘要或来源文字。
+
+`.\.venv\Scripts\python.exe -I -B -X utf8 examples/boards/B/test_g01_history.py -v` 运行临时合成档矩阵；`& $k04Python -I -B -X utf8 examples/boards/B/test_g01_history.py --k04 -v` 用相同夹具走真实 K04 离线代码，未安装重放入口会明确失败。都没有真实 B 板、现场读数或 G01 结论。
+
 ### 显式核查三版焊盘中心来源
 
 仅在获准取得三版的**同次保存 PCB 原件**后运行。需要装有 K04 离线 `inspect_pads`、D01 保存来源验证及 K02 `pad-center-witness/1` 的环境；旧安装不会用附证代替原件核验。此模式只在原命令上增加每版一次 `--*-pad-source`，三版均须提供且不能重复：
