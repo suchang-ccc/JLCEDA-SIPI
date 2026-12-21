@@ -98,7 +98,9 @@ python -I -B -X utf8 examples/boards/B/test_observations.py -v
 
 默认 stdout 为空。仅在确需本地定位时加一次 `--show-g01-deltas-nm`：三版的 pins、人工必需读数、原始选择、层、逐腿图元和原始文件重放均可核对时，stdout 才一次性给出 33 行。先 B0、Bwrong、B1；每版先 P、N 的总长，再按 s1/s2/s3 各列 P 宽、N 宽、边距。每腿从原 `raw` 三条水平 LINE 的跨度精确求和；边距用原始法向中心距减两腿半宽。`mm`/`mil` 的原十进制值作精确有理数换算，`raw_minus_manual` 为原采集减人工的带符号 nm（含 `+0`）。逐腿闭区间限值是 100,000 nm，线宽/边距是 10,000 nm。例如 `G01_DELTA_NM B1 P_s2_width raw_minus_manual=+10000 limit_nm=10000 WITHIN_LIMIT`。`WITHIN_LIMIT` 仅表示该字段差值在 G01 限内；超限还在 stderr 对应字段报 `G01_DELTA_OVER_LIMIT`。两者均不替代逐轴 1 µm 预检或原始线宽/边距必须对应冻结修订的精确检查；人工宽距偏离冻结设计的原 `FROZEN_VALUE_CONFLICT` 仍阻断。
 
-不可信或缺失的归档（例如 `G01_FORM_PIN_MISMATCH`、`G01_MANIFEST_PIN_MISMATCH`）、错版、错误段数、缺图元或精度丢失，都会以固定字段和原因码定位，并报 `G01_DELTAS_UNAVAILABLE`，不输出部分数值。归档程序版本必须与已安装的 K04 一致；完整 K04 `COMPLETE` 需要按原 raw/覆盖选项复算并匹配 v1 快照。仅含 `UNKNOWN_PLANE` 阻断、诊断与 K04 复算一致的 `PARTIAL`，在三版路径充分时仍可诊断差值，却仍退出 2。`PARTIAL` 要求可核对的 L1/D1/L2 材料及冻结回流检查带；顶面涂层可以是有来源的等效选项，或在三层上方独立采集的一行冻结介质，两者不能同时使用。不接受在无快照时无法独立确认的层补参、覆铜确认或随档覆铜附件。独立覆铜确实标记 `missing`，或采集焊盘中心数值超差，也不因显示差值而放行。stderr 末行 `G01_HISTORY_BLOCKED`（2）或至多 `REVIEW_REQUIRED`（0），均不授权分析、实际比较或签核，不会回显路径、身份、摘要或来源文字。
+不可信或缺失的归档（例如 `G01_FORM_PIN_MISMATCH`、`G01_MANIFEST_PIN_MISMATCH`）、错版、错误段数、缺图元或精度丢失，都会以固定字段和原因码定位，并报 `G01_DELTAS_UNAVAILABLE`，不输出部分数值。归档程序版本必须与已安装的 K04 一致。两种运行状态均要求冻结的 L1/D1/L2 层序，顶面涂层可以是有来源的等效选项，或在三层上方独立采集的一行冻结介质；两者不能同时使用。不允许额外的层，也不接受用文字确认将候选覆铜当成有效铜。原采集必须有且仅接受精确匹配人工冻结尺寸的正 L2 铜厚；v1 快照不含此厚度，不能用成功重放填补。
+
+`COMPLETE` 需要按原 raw/覆盖选项复算并匹配 v1 快照；有来源的 L1/D1 补参须由 K04 复算且有效值匹配冻结材料。仅含 `UNKNOWN_PLANE` 阻断、诊断与 K04 复算一致的 `PARTIAL`，在三版路径充分时仍可诊断差值，却仍退出 2。两种状态都须声明覆盖冻结回流检查带；`PARTIAL` 无快照来核对有效补参，不接受层补参或随档覆铜附件。独立覆铜确实标记 `missing`，或采集焊盘中心数值超差，也不因显示差值而放行。stderr 末行 `G01_HISTORY_BLOCKED`（2）或至多 `REVIEW_REQUIRED`（0），均不授权分析、实际比较或签核，不会回显路径、身份、摘要或来源文字。
 
 `.\.venv\Scripts\python.exe -I -B -X utf8 examples/boards/B/test_g01_history.py -v` 运行临时合成档矩阵；`& $k04Python -I -B -X utf8 examples/boards/B/test_g01_history.py --k04 -v` 用相同夹具走真实 K04 离线代码，未安装重放入口会明确失败。都没有真实 B 板、现场读数或 G01 结论。
 

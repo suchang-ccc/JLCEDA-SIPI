@@ -1,7 +1,7 @@
 """Compare independent B observations with three independently pinned K04 captures."""
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
 from hashlib import sha256
@@ -156,30 +156,52 @@ def _exact_number(text):
     return value
 
 
-def _check_partial_options(form, raw, options, design):
-    """A blocked replay has no Snapshot with which to check the effective stack."""
+def _check_frozen_stack(form, raw, options, design):
+    """Verify evidence not fully represented in the K04 Snapshot."""
     bare = ("copper", "dielectric", "copper")
     coated = ("dielectric", *bare)
     shape = tuple(layer.kind for layer in raw.layers)
-    if (shape not in (bare, coated) or any(not layer.thickness for layer in raw.layers)
-            or raw.layers[-2].er is None or raw.layers[-2].er < 1
-            or options.get("layer_overrides") or options.get("confirmed_planes")):
-        form.issue("CAPTURE_PARTIAL_STACK_UNVERIFIED")
-    ref_item = "L2_reference_net_and_ground_pad"
-    ref = form.field(ref_item, "ttcc")[0]
-    if options.get("reference_net") != ref:
-        form.issue("CAPTURE_EFFECTIVE_STACK_MISMATCH", ref_item)
+    if options.get("confirmed_planes"):
+        # This tool has no independent evidence for textual confirmation.
+        form.issue("CAPTURE_PLANE_CONFIRMATION_UNVERIFIED", "inputs/overrides.json:confirmed_planes")
+    if shape not in (bare, coated):
+        form.issue("CAPTURE_LAYER_ORDER_MISMATCH", "L1_layer_identity")
+        return
+
+    # _route has already matched all three layer IDs to the manual table.
+    # D04's effective stack omits L2 copper thickness and cannot supply it.
+    scale = forms.UNIT_NM[raw.stack_unit]
+    ref_thickness_item = "L2_layer_identity_and_copper_thickness"
+    ref_thickness = raw.layers[-1].thickness
+    expected_ref = form.field(ref_thickness_item, "ttq")[-1]
+    if ref_thickness is None or ref_thickness <= 0:
+        form.issue("CAPTURE_REFERENCE_THICKNESS_REQUIRED", ref_thickness_item)
+    elif Fraction(str(ref_thickness)) * scale != expected_ref:
+        form.issue("CAPTURE_THICKNESS_MISMATCH", ref_thickness_item)
+
     expected_coat = design["profile"]["coat_nm"]
     if shape == coated:
         layer = raw.layers[0]
         coat_ok = ("coat" not in options and layer.thickness is not None and layer.er is not None
-                   and Fraction(str(layer.thickness)) * forms.UNIT_NM[raw.stack_unit] == expected_coat
+                   and Fraction(str(layer.thickness)) * scale == expected_coat
                    and Fraction(str(layer.er)) == Fraction(str(design["profile"]["er"])))
     else:
         coat = options.get("coat")
         coat_ok = isinstance(coat, dict) and coat.get("thickness_m") == Fraction(expected_coat, NM_PER_M)
     if not coat_ok:
         form.issue("CAPTURE_EFFECTIVE_STACK_MISMATCH", "L1_coat_thickness_and_source")
+
+
+def _check_partial_options(form, raw, options, design):
+    """A blocked replay has no Snapshot with which to check effective supplements."""
+    if (any(not layer.thickness for layer in raw.layers[:-1])
+            or len(raw.layers) < 2 or raw.layers[-2].er is None or raw.layers[-2].er < 1
+            or options.get("layer_overrides")):
+        form.issue("CAPTURE_PARTIAL_STACK_UNVERIFIED")
+    ref_item = "L2_reference_net_and_ground_pad"
+    ref = form.field(ref_item, "ttcc")[0]
+    if options.get("reference_net") != ref:
+        form.issue("CAPTURE_EFFECTIVE_STACK_MISMATCH", ref_item)
     band = options.get("return_band_m")
     field = "inputs/overrides.json:return_band_m"
     if not isinstance(band, list) or len(band) != 4 or any(type(value) is not Decimal for value in band):
@@ -210,6 +232,7 @@ def _verify_replay(form, capture, design):
         json.loads(capture.loaded.read_bytes(field), parse_float=_exact_number, parse_int=_exact_number)
         field = "inputs/overrides.json"
         options = json.loads(capture.overrides, parse_float=_exact_number, parse_int=_exact_number)
+        _check_frozen_stack(form, capture.raw, options, design)
         if partial:
             _check_partial_options(form, capture.raw, options, design)
         with warnings.catch_warnings():
@@ -236,7 +259,7 @@ def _verify_replay(form, capture, design):
                     != json.loads(capture.loaded.read_bytes(item), parse_float=Decimal)):
                 form.issue("CAPTURE_NORMALIZATION_MISMATCH", item)
             else:
-                history._check_frozen_model(form, capture, design)
+                history._check_frozen_model(form, replace(capture, snapshot=result), design)
     except _PrecisionLoss:
         form.issue("CAPTURE_REPLAY_INPUT_PRECISION_LOSS", field)
     except (TypeError, ValueError, LookupError, RuntimeError, ArithmeticError, RuntimeWarning, OSError,

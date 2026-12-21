@@ -29,11 +29,13 @@ SLOT_TEST_DOUBLE = Diagnostic(Stage.NORMALIZE, "PLANE_GAP", "/pours/0/fills", "p
 
 
 def g01_replay_test_double(raw, overrides):
-    if any(pour.fill_status == "unknown" for pour in raw.pours):
+    options = json.loads(overrides)
+    if any(pour.fill_status == "unknown" for pour in raw.pours) and not options.get("confirmed_planes"):
         return Diagnostics((FIXTURE.BLOCKED,))
     if any(polygon.holes for pour in raw.pours for polygon in pour.fills):
         return Diagnostics((SLOT_TEST_DOUBLE,))
-    return FIXTURE.normalization_test_double(raw, overrides)
+    case = next(case for case in CASES if raw.input_sha256 == FIXTURE.digest(f"projection-{case}"))
+    return FIXTURE.snapshot_test_double(case, raw)
 
 
 def pin(path):
@@ -52,6 +54,12 @@ class G01HistoryTests(FIXTURE._HistoryFixture):
         result = self.replay(raw, FIXTURE.OVERRIDES)
         self.assertIsInstance(result, MODULE.history.Snapshot, case)
         return result
+
+    def complete(self, case, raw, options):
+        overrides = json.dumps(options).encode()
+        result = self.replay(raw, overrides)
+        self.assertIsInstance(result, MODULE.history.Snapshot, case)
+        self.capture(case, raw=raw, snapshot=result, files={"inputs/overrides.json": overrides})
 
     def partial(self, case, raw=None, *, diagnostics=None, files=None, overrides=FIXTURE.OVERRIDES):
         raw = raw or FIXTURE.raw_capture_test_double(case, partial=True)
@@ -226,6 +234,64 @@ class G01HistoryTests(FIXTURE._HistoryFixture):
         self.incomparable("L1_coat_thickness_and_source CAPTURE_EFFECTIVE_STACK_MISMATCH")
         self.partial("B1", raw)
         self.incomparable("L1_coat_thickness_and_source CAPTURE_EFFECTIVE_STACK_MISMATCH")
+
+    def test_reference_copper_requires_raw_thickness_even_when_replay_accepts_the_archive(self):
+        for partial in (False, True):
+            for value in (None, 0, 1.5):
+                with self.subTest(partial=partial, thickness=value):
+                    raw = FIXTURE.raw_capture_test_double("B1", partial=partial)
+                    ref = replace(raw.layers[-1], thickness=value)
+                    raw = replace(raw, layers=(*raw.layers[:-1], ref))
+                    if partial:
+                        self.partial("B1", raw)
+                    else:
+                        self.capture("B1", raw=raw)
+                    reason = ("CAPTURE_REFERENCE_THICKNESS_REQUIRED" if not value
+                              else "CAPTURE_THICKNESS_MISMATCH")
+                    self.incomparable(f"L2_layer_identity_and_copper_thickness {reason}")
+
+    def test_matching_extra_stack_rows_still_conflict_with_the_frozen_stack(self):
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                for case in CASES:
+                    raw = FIXTURE.raw_capture_test_double(case, partial=partial)
+                    raw = replace(raw, layers=(*raw.layers, RawLayer("6", "dielectric", .8, er=3.4)))
+                    if partial:
+                        self.partial(case, raw)
+                    else:
+                        self.capture(case, raw=raw)
+                self.incomparable("L1_layer_identity CAPTURE_LAYER_ORDER_MISMATCH")
+
+    def test_complete_accepts_the_frozen_physical_coat_and_sourced_signal_and_dielectric(self):
+        options = json.loads(FIXTURE.OVERRIDES)
+        del options["coat"]
+        options["layer_overrides"] = {
+            "1": {"source": "private-synthetic-copper-source", "thickness_m": .00003556},
+            "361": {"source": "private-synthetic-ceramic-source", "thickness_m": .0001016, "er": 3.4},
+        }
+        for case in CASES:
+            raw = FIXTURE.raw_capture_test_double(case)
+            signal, dielectric, ref = raw.layers
+            raw = replace(raw, layers=(RawLayer("5", "dielectric", .8, er=3.4),
+                                       replace(signal, thickness=None),
+                                       replace(dielectric, thickness=None, er=None), ref))
+            self.complete(case, raw, options)
+        code, out, err = self.check()
+        self.assertEqual((code, err), (0, MODULE.REVIEW + "\n"))
+        self.deltas(out)
+
+    def test_review_does_not_credit_textual_confirmation_of_candidate_copper(self):
+        raw = FIXTURE.raw_capture_test_double("B1")
+        pour, = raw.pours
+        raw = replace(raw, pours=(replace(pour, fill_status="unknown"),))
+        options = json.loads(FIXTURE.OVERRIDES)
+        options["confirmed_planes"] = {"2": {
+            "source": "private-unverified-copper-confirmation", "net": "GND",
+            "board_id": raw.board_id, "revision": raw.revision, "input_sha256": raw.input_sha256,
+            "raw_sha256": sha256(dumps(raw, indent=None).encode()).hexdigest(), "parent_ids": [pour.parent_id],
+        }}
+        self.complete("B1", raw, options)
+        self.incomparable("inputs/overrides.json:confirmed_planes CAPTURE_PLANE_CONFIRMATION_UNVERIFIED")
 
     def test_replayed_plane_gap_is_not_a_diagnosable_unknown_plane(self):
         raw = FIXTURE.raw_capture_test_double("B1")
