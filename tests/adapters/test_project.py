@@ -1,10 +1,75 @@
 from hashlib import sha256
+from io import BytesIO
+from math import copysign
 from shutil import copytree
 
 import pytest
 
 from jlceda_sipi.adapters.jlceda import discover
+from jlceda_sipi.adapters.jlceda._project import documents
 from jlceda_sipi.contracts import ContractError
+
+
+_SYNTHETIC_BAD_VALUES = [
+    b"1e-9999", b"-2.0E-9999", b"1e9999", b"Infinity", b"-Infinity", b"NaN",
+    str(10**400).encode("ascii"), rb'"\ud800"', rb'{ "\udfff": true }',
+    rb'{"\u79c1":1,"\u79c1":2}', b"invalid", b'"\xff"',
+]
+
+
+@pytest.mark.parametrize("value", _SYNTHETIC_BAD_VALUES)
+def test_bad_index_never_exposes_json_or_parser_error(project, value):
+    project.write_bytes(b'{"synthetic-sealed-field":' + value + b'}')
+    with pytest.raises(ContractError) as caught:
+        discover(project)
+    diagnostic, = caught.value.diagnostics.items
+    assert (diagnostic.code, diagnostic.message) == ("BAD_INDEX", "Invalid .eprj3 index")
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize("value", _SYNTHETIC_BAD_VALUES)
+def test_bad_record_never_becomes_a_logical_revision(project, value):
+    path = project.parent / "pcb/a.epcb2"
+    path.write_bytes(path.read_bytes() + b'\n{"type":"LINE","id":"P1"}||'
+                     b'{"synthetic-sealed-field":' + value + b'}')
+    with pytest.raises(ContractError) as caught:
+        discover(project)
+    diagnostic, = caught.value.diagnostics.items
+    assert (diagnostic.code, diagnostic.message) == ("BAD_RECORD", "pcb/a.epcb2:10: malformed record")
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize(("old", "new", "line"), [
+    (b'"doc-a"', rb'"\ud800"', 4),
+    (b'"type":"DOCHEAD"', rb'"type":"DOCHEAD","\udfff":"synthetic-sealed-value"', 1),
+])
+def test_bad_record_identity_and_header_members_are_rejected(project, old, new, line):
+    path = project.parent / "pcb/a.epcb2"
+    path.write_bytes(path.read_bytes().replace(old, new, 1))
+    with pytest.raises(ContractError, match=rf"BAD_RECORD.*pcb/a.epcb2:{line}") as caught:
+        discover(project)
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+
+
+def test_synthetic_valid_record_values_are_not_reencoded_or_narrowed():
+    large = 10**300 + 1
+    prefix = (
+        b'{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"synthetic-doc"}|\n'
+        b'{"type":"META","id":"META"}||{"title":"synthetic board"}|\n'
+        b'{"type":"LINE","id":"synthetic-line"}||'
+    )
+    escaped = (
+        rb'{"\u7ebf":["\ud83d\ude00",5e-324,-0.0e-9999,' + str(large).encode("ascii") + b']}'
+    )
+    literal = ('{"线":["😀",5e-324,-0.0,' + str(large) + ']}').encode("utf-8")
+    states = {}
+    first, = documents(BytesIO(prefix + escaped), "synthetic source", state_records=states)
+    second, = documents(BytesIO(prefix + literal), "synthetic source")
+    assert first.state_sha256 == second.state_sha256
+    text, subnormal, zero, integer = states["synthetic-doc"]["LINE", "synthetic-line"]["线"]
+    assert text == "😀" and subnormal == float.fromhex("0x0.0000000000001p-1022")
+    assert type(zero) is float and zero == 0 and copysign(1, zero) == -1
+    assert type(integer) is int and integer == large
 
 
 def test_folder_scope_and_last_live_record(project):

@@ -13,7 +13,8 @@ node --test tests/adapters/read.test.mjs
 
 1. `from jlceda_sipi.adapters.jlceda import Session, capture, discover`。`discover(index)` 接收显式 `.eprj3` 路径或其单索引父目录，返回 `tuple[Board, ...]`。本地界面展示每项 `relative_path`、`document.uuid`、`document.title` 供用户明确选择，不能默认取第一项。不要序列化整个 `Board`，它持有本机索引路径。`index_sha256`、`file_sha256` 分别是索引及对应板文件的字节摘要，可前后重读另存；不覆盖其他源文件。
 2. 用户已打开并保存选定 PCB、明确允许现场读取后，传 `capture(Session(session_id, chosen_board), selection)`；会话 ID 用字符串。`selection` 沿用 K02 的 `Selection`。只调用 `session list` 与 `invoke --session … --code-file … --args … --timeout …`，不自行创建会话、重试或持久化。错误抛出带 `.diagnostics` 的 `ContractError`。超时并不代表编辑器中脚本已停止。
-3. `board_id` 为工程 UUID、板相对路径和文档 UUID 的复合摘要；`revision` 是最后有效 PCB 状态（按类型和 ID 排序，不含头部账户/时间）的摘要。`input_sha256` 是原始投影（不含此字段本身）的规范 JSON 摘要；数组先按图元 ID 排序，层序和 P/N 方向不重排。它们都不能替代源文件字节哈希。
+3. `board_id` 只由会话读出的工程 UUID、板相对路径和文档 UUID 决定；标签页、索引字节刷新和同一板的合法修订不改变该身份。`revision` 是最后有效 PCB 状态（按类型和 ID 排序，不含头部账户/时间）的摘要。`input_sha256` 是原始投影（不含此字段本身）的规范 JSON 摘要；数组先按图元 ID 排序，层序和 P/N 方向不重排。它们都不能替代源文件字节哈希。
+4. 索引、PCB 记录（保存及活动源）、CLI JSON 及适配器解析的复合键拒收重复成员、非有限数、不能表示为有限 float64 的整数、非零字面值下溢为零，以及孤立 Unicode 代理字符。合法 Unicode、成对转义、有限次正规数和范围内整数保留；整数不转成浮点。解码失败沿用所在入口的错误码，例如 `BAD_INDEX`、`BAD_RECORD` 或 `INVALID_RESPONSE`，不附原始 JSON、传输内容或解析异常链。
 
 ## 4.1.128 读法与限制
 
@@ -35,6 +36,43 @@ node --test tests/adapters/read.test.mjs
 `test_copper_source.py` 用合成多文档 PCB 日志复查不同父/图元 ID、已覆盖和已删除记录、弧/多子路径/描边、严格数字和受篡改附证；`test_capture.py` 用 `FakeCLI` 测单次调用、旧接口不变、采集后换文件的拒绝及原件/传输错误脱敏。两者均不需要 B01/D02 工程、编辑器或硬件。
 
 另用归档原字节做过**离线**烟测：从 `571cc3f` 取 A 的 `.epcb2`，从 `8193831` 取 `examples/captures/A/{capture.json,raw.json,poured-source.json}`。先用 `capture.json` 核验 `raw.json` 文件摘要，从已验证 RawBoard 算规范摘要 `00f9b93b717e3fa74cf5551f4afb5719d2e453a6dddca0eb731391584d5a0017`；UUID 和 PCB 摘要来自同一 `capture.json`，不取自附证。1 条 POURED 的 5 个区域、6 条原生子路径和归档 `native_atoms` 对应原文严格匹配；`coverage=UNKNOWN`。取 Git 内容须保留原字节（例如 Python `subprocess.check_output(["git", "show", "<提交>:<路径>"])`），不能用会重编码或换行的输出重定向。这不是新一次现场采集。
+
+## 可选焊盘中心附证（D01 → D02/B02）
+
+已有归档时，从原件离线生成或重验 `pad-center-witness/1`：
+
+```python
+from jlceda_sipi.adapters.jlceda import verify_pad_center_source
+from jlceda_sipi.contracts import pad_centers
+
+pins = dict(pcb_uuid=trusted_uuid, pcb_sha256=trusted_pcb_byte_sha256,
+            raw_sha256=trusted_canonical_raw_sha256)
+witness = verify_pad_center_source(pcb_bytes, raw, **pins)
+sidecar_text = pad_centers.dumps(witness)
+reverified = verify_pad_center_source(
+    pcb_bytes, raw, **pins, expected=pad_centers.loads(sidecar_text),
+)
+```
+
+- `verify_pad_center_source` 不读取工程/归档文件、不调用 CLI。`expected` 必须是已加载的冻结对象，不接受 JSON 或字典；省略时重建，不表示通过对已有附证的复核。三个独立固定值须在读取附证**之前**从同一个可信采集/归档锁定。重验仍先从完整原件重算，再逐字段严格比较；格内改数、截位或 API 回填即便通过 K02 的绑定校验，仍报 `PAD_CENTER_WITNESS_MISMATCH`。错误仅保留固定诊断文本和字段范围（解码错误可有原件行号），不携带原件、图元 ID、传输文本或原异常链；成功结果仍需审核后分享。
+- 已有明确现场读取授权时，可调用 `capture_with_pad_centers(session, selection) -> (raw, witness)`。只做一次原有只读采集（`session list`、单次 `invoke`、`session list`），然后用同一个发现 `Board` 令牌及完整文件摘要重读 PCB；原件变化、解码失败或不支持的姿态都会失败，不返回部分附证。普通 `capture`、JS、`capture_with_copper` 和原始 v1 输入/输出不迁移。没有调用此入口的下游行为不变。
+- 两种显式入口均只返回 `CANDIDATE_ONLY`。附证并列保留已采集的 API 坐标和保存件候选，不替换 `RawBoard` 坐标/焊盘轮廓、`fills` 或 `UNKNOWN_PLANE`。D02 和 B02 可以明确引用来源，不能据此放宽门槛、判定接触或实铜覆盖、替代现场量测或推进正式验收。
+
+只需精确分数而不生成附证时，原离线查询不变：
+
+```python
+from jlceda_sipi.adapters.jlceda import saved_pad_center_candidates_mil
+
+centers = saved_pad_center_candidates_mil(
+    pcb_bytes, raw, pcb_uuid=trusted_uuid,
+    pcb_sha256=trusted_pcb_byte_sha256, raw_sha256=trusted_canonical_raw_sha256,
+)
+```
+
+- 调用者须从同一可信归档或采集独立锁定 PCB 文档 UUID、含内嵌库的文件**原字节** SHA-256、RawBoard v1 的**规范内容** SHA-256（与 `copper.raw_sha256` 同配方）。还核对 PCB 的逻辑修订；仅更换封装不一定改变它，因此不能只凭修订锁定焊盘。不能拿自报值回传作为独立证据。此查询不读工程文件、不启动编辑器、不改 `raw`、不持久化。
+- 只支持归档已见的 `4.1.128` 投影、原生文档 `version: "1"`、有效 `jlceda-cli` RawBoard v1、mil/right/up、零画布原点，以及两个顶层零角度、无分组/镜像/覆盖字段的实例共用一个内嵌两焊盘封装。该原生子集的 `CANVAS.unit="mm"` 是显示设置，不是实例和封装坐标的单位。两个局部焊盘都须是无孔、无偏置、无旋转的顶层矩形 `TEST` 焊盘。元件 `DeviceName`/`ATTR Device`、器件的 `Footprint`/元件 `ATTR Footprint`、封装局部 PAD、`PAD_NET` 和 `ATTR Designator` 分别核对；文本属性的 `mirror`/`angle` 不决定实例姿态。
+- 返回四个**实例焊盘 ID**到 `(x, y)` 的映射，单位 mil，数值为 `Fraction`（保存的十进制实例坐标和局部坐标的精确和，坐标/尺寸接受不细于 32 位小数的非零原生尺度）。不使用走线端点、设计标称或 API 坐标求候选。观测中心必须命中候选唯一的最近 0.1 mil 网格点，矩形尺寸也要与这一版本构造的投影一致；半格不猜。错绑、未知姿态/格式或不匹配均抛脱敏阻断 `ContractError`，不返回部分结果。
+- `test_pad_source.py` 用合成日志、已命名的传输替身和真实 Python 采集链验证正常与拒绝用例；默认测试独立于 Git、真实编辑器或未合入板例。公开固定烟测另取 A 原件 `571cc3f` 与已归档 `6b50853:examples/captures/A/{raw.json,capture.json}`。验证 `raw.json` 字节摘要后，再使用规范 RawBoard 摘要；PCB UUID 与完整文件摘要均取自 `capture.json`。J1/J2 的 X 分别为 `196.8503937` / `2559.0551181` mil，P/N 的 Y 分别为 `201.8503937` / `191.8503937` mil，对应 API 投影逐轴差约 1.140–1.260 µm。默认 `pad_centers.dumps` 的 UTF-8 输出（无附加换行）SHA-256 为 `c29f74ac015eb280107330edabdb955049524fa3fc9fc549edba616026acbb11`，重验输出相同；三种改数均被拒绝。此结果不是新的现场采集、人工量测或 B/C 实测。
 
 ## 公开 A 板冒烟证据
 

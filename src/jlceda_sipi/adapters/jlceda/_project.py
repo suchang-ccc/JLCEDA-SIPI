@@ -2,14 +2,19 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from io import BytesIO
 import json
 import math
 from pathlib import Path
+import re
 from typing import NoReturn
 
 from jlceda_sipi.contracts import ContractError, Diagnostic, Diagnostics, Stage
+
+
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
 def reject(code: str, message: str, path: str = "", ids: tuple[str, ...] = ()) -> NoReturn:
@@ -30,19 +35,54 @@ def _number(text):
     value = float(text)
     if not math.isfinite(value):
         raise ValueError("non-finite value")
-    return value
-
-
-def _strict_number(text):
-    value = _number(text)
     if value == 0.0 and any(digit in "123456789" for digit in text.lower().partition("e")[0]):
         raise ValueError("nonzero value underflows to zero")
     return value
 
 
-def decode(text, *, strict_numbers=False):
-    parse_float = _strict_number if strict_numbers else _number
-    return json.loads(text, object_pairs_hook=_object, parse_float=parse_float, parse_constant=_number)
+def _integer(text):
+    value = int(text)
+    try:
+        if math.isfinite(value):
+            return value  # Range check only; do not replace an exact integer with a float.
+    except OverflowError:
+        pass
+    raise ValueError("integer outside finite float64 range")
+
+
+def _check_strings(value):
+    kind = type(value)
+    if kind is str:
+        # json.loads already joins well-formed escaped pairs. Check the decoded
+        # string without re-encoding large sources held in CLI string fields.
+        if not value.isascii() and _SURROGATE.search(value):
+            raise ValueError("unpaired surrogate")
+    elif kind is list:
+        for item in value:
+            _check_strings(item)
+    elif kind is dict:
+        for name, item in value.items():
+            _check_strings(name)
+            _check_strings(item)
+
+
+def _decimal(text):
+    _number(text)  # Keep the same lexical and float64 range checks.
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        pass
+    else:
+        if value.is_finite():
+            return value
+    raise ValueError("decimal outside the supported range")
+
+
+def decode(text, *, exact_decimals=False):
+    value = json.loads(text, object_pairs_hook=_object, parse_int=_integer,
+                       parse_float=_decimal if exact_decimals else _number, parse_constant=_number)
+    _check_strings(value)
+    return value
 
 
 def digest(value) -> str:
@@ -77,7 +117,7 @@ def _required(obj, key):
 
 
 def documents(records: Iterable[bytes], label: str, *, state_records=None,
-              allow_missing_meta=False, single_document=False, strict_numbers=False) -> tuple[Document, ...]:
+              allow_missing_meta=False, single_document=False, observe=None) -> tuple[Document, ...]:
     # Logical state is keyed by (type, id), not by ticket or file position.
     # Only retain a digest per live atom, including objects unknown to v1.
     found = []
@@ -110,12 +150,12 @@ def documents(records: Iterable[bytes], label: str, *, state_records=None,
             header, separator, payload = text.partition("||")
             if not separator:
                 raise ValueError("missing separator")
-            header = decode(header, strict_numbers=strict_numbers)
+            header = decode(header)
             if not isinstance(header, dict):
                 raise ValueError("invalid envelope")
             kind = _required(header, "type")
             payload = payload.removesuffix("|")
-            data = decode(payload, strict_numbers=strict_numbers) if payload else None
+            data = decode(payload) if payload else None
             if kind == "DOCHEAD":
                 if not isinstance(data, dict):
                     raise ValueError("invalid DOCHEAD")
@@ -149,7 +189,15 @@ def documents(records: Iterable[bytes], label: str, *, state_records=None,
         except ContractError:
             raise
         except (ValueError, RecursionError):
-            reject("BAD_RECORD", f"{label}:{number}: malformed record")
+            pass
+        else:
+            if observe is not None:
+                # Optional observer for embedded documents. It sees validated
+                # record boundaries without participating in PCB identity.
+                observe(kind, header, data, payload)
+            continue
+        # JSONDecodeError and Unicode errors can hold the original input.
+        reject("BAD_RECORD", f"{label}:{number}: malformed record")
     finish()
     if not found:
         reject("NO_PCB", f"{label}: no PCB document")
@@ -217,6 +265,7 @@ def discover(project: Path) -> tuple[Board, ...]:
     except ContractError:
         raise
     except (ValueError, RecursionError):
-        reject("BAD_INDEX", "Invalid .eprj3 index")
+        code, message = "BAD_INDEX", "Invalid .eprj3 index"
     except OSError:
-        reject("PROJECT_IO", "Cannot read selected project")
+        code, message = "PROJECT_IO", "Cannot read selected project"
+    reject(code, message)

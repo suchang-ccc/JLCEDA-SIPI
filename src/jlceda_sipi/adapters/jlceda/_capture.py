@@ -10,9 +10,11 @@ from jlceda_sipi.contracts import (
     ContractError, Diagnostic, Diagnostics, RawBoard, Selection, Stage, from_document, to_document,
 )
 from jlceda_sipi.contracts.copper import CopperWitness, raw_sha256
+from jlceda_sipi.contracts.pad_centers import PadCenterWitness
 
 from ._copper import verify_copper_source
 from ._geometry import project_geometry
+from ._pad_source import verify_pad_center_source
 from ._project import Board, decode, digest, discover, reject, saved_bytes
 from ._source import verify_sources
 
@@ -25,6 +27,7 @@ class Session:
 
 
 def _run(session, *args):
+    failure = None
     try:
         result = subprocess.run(
             ["lceda-pro", *args], capture_output=True, timeout=session.timeout_ms / 1000 + 2,
@@ -32,11 +35,13 @@ def _run(session, *args):
         )
         envelope = decode(result.stdout.decode("utf-8-sig"))
     except subprocess.TimeoutExpired:
-        reject("TIMEOUT", "JLCEDA did not respond within the capture budget")
+        failure = ("TIMEOUT", "JLCEDA did not respond within the capture budget")
     except OSError:
-        reject("CLI_UNAVAILABLE", "Cannot start lceda-pro")
+        failure = ("CLI_UNAVAILABLE", "Cannot start lceda-pro")
     except (ValueError, RecursionError):
-        reject("INVALID_RESPONSE", "Expected a JSON response from lceda-pro")
+        failure = ("INVALID_RESPONSE", "Expected a JSON response from lceda-pro")
+    if failure is not None:
+        reject(*failure)
     if not isinstance(envelope, dict):
         reject("INVALID_RESPONSE", "Expected a CLI envelope")
     if result.returncode or envelope.get("ok") is not True:
@@ -145,8 +150,9 @@ def _capture_once(session: Session, selection: Selection, *, portable_errors=Fal
         return from_document(RawBoard, raw)
     except ContractError:
         raise
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError, ArithmeticError, OSError):
-        reject("INVALID_RESPONSE", "Incomplete or malformed JLCEDA result")
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, ArithmeticError, OSError, RecursionError):
+        pass
+    reject("INVALID_RESPONSE", "Incomplete or malformed JLCEDA result")
 
 
 def capture(session: Session, selection: Selection) -> RawBoard:
@@ -220,3 +226,20 @@ def capture_with_copper(session: Session, selection: Selection) -> tuple[RawBoar
     witness = verify_copper_source(content, raw, pcb_uuid=board.document.uuid,
                                    pcb_sha256=board.file_sha256, raw_sha256=raw_sha256(raw))
     return raw, witness
+
+
+def capture_with_pad_centers(session: Session, selection: Selection) -> tuple[RawBoard, PadCenterWitness]:
+    """Perform one ordinary capture and opt in to candidate-only pad centers."""
+    raw = _capture_for_witness(session, selection)
+    board = session.board  # The same discovery token already checked during capture.
+    try:
+        content = saved_bytes(board)
+    except OSError:
+        pass
+    else:
+        witness = verify_pad_center_source(
+            content, raw, pcb_uuid=board.document.uuid,
+            pcb_sha256=board.file_sha256, raw_sha256=raw_sha256(raw),
+        )
+        return raw, witness
+    reject("PROJECT_IO", "Cannot reread the selected PCB for pad center evidence")

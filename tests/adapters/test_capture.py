@@ -1,8 +1,10 @@
 """Synthetic CLI envelopes; the jlceda-cli branch below is not field evidence."""
 
 from dataclasses import replace
+from hashlib import sha256
 import json
 from pathlib import Path
+from shutil import copytree
 import subprocess
 
 import pytest
@@ -15,9 +17,9 @@ from jlceda_sipi.contracts._validation import validate_normalization_dk
 
 
 class FakeCLI:
-    def __init__(self, index, selection):
-        self.path = index.parent / "pcb/a.epcb2"
-        self.session = {"id": "2", "projectPath": str(index)}
+    def __init__(self, board, selection, *, project_uuid="project-1"):
+        self.path = board.index.parent / board.relative_path
+        self.session = {"id": "2", "projectPath": str(board.index)}
         self.calls = []
         sample = Path("examples/contracts/raw-board.v1.json")
         raw = json.loads(sample.read_bytes())
@@ -32,8 +34,8 @@ class FakeCLI:
         for line in raw["lines"]:
             line["layer"] = 1
         self.value = {
-            "before": ["project-1", "doc-a", "tab"],
-            "after": ["project-1", "doc-a", "tab"],
+            "before": [project_uuid, board.document.uuid, "tab"],
+            "after": [project_uuid, board.document.uuid, "tab"],
             "source": '{"type":"DOCHEAD"}||{"docType":"PCB"' + self.path.read_text(
                 encoding="utf-8").split('{"type":"DOCHEAD"}||{"docType":"PCB"', 1)[1],
             "pair": to_document(selection)["pair"], "version": "4.1.test",
@@ -65,9 +67,103 @@ class FakeCLI:
 @pytest.fixture
 def sample(project, monkeypatch):
     selection = loads(Selection, Path("examples/contracts/selection.v1.json").read_bytes())
-    cli = FakeCLI(project, selection)
+    session = Session("2", discover(project)[0])
+    cli = FakeCLI(session.board, selection)
     monkeypatch.setattr(subprocess, "run", cli)
-    return Session("2", discover(project)[0]), selection, cli
+    return session, selection, cli
+
+
+def _board_id_from_identity(project_uuid, path, pcb_uuid):
+    return sha256(json.dumps([project_uuid, path, pcb_uuid], separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def test_capture_board_identity_is_stable_across_tab_index_and_revision(sample):
+    session, selection, cli = sample
+    baseline = capture(session, selection)
+    assert baseline.board_id == _board_id_from_identity("project-1", "pcb/a.epcb2", "doc-a")
+    cli.value.update(before=["project-1", "doc-a", "new-tab"], after=["project-1", "doc-a", "new-tab"])
+    assert capture(session, selection) == baseline
+
+    index = session.board.index
+    index.write_text('{"boards":[],"pcb_count":0,"synthetic-refresh":"新"}', encoding="utf-8")
+    refreshed = discover(index)[0]
+    assert refreshed.index_sha256 != session.board.index_sha256
+    assert capture(replace(session, board=refreshed), selection) == baseline
+
+    # Update the same saved and live route, not the project, path or document identity.
+    cli.path.write_bytes(cli.path.read_bytes().replace(b'"width":5', b'"width":6'))
+    cli.value["source"] = cli.value["source"].replace('"width":5', '"width":6')
+    for line in cli.value["lines"]:
+        line["width"] = 6
+    updated = capture(replace(session, board=discover(index)[0]), selection)
+    assert updated.board_id == baseline.board_id
+    assert updated.revision != baseline.revision and updated.input_sha256 != baseline.input_sha256
+
+
+def test_capture_board_identity_separates_selection_and_same_named_projects(sample, tmp_path, monkeypatch):
+    session, selection, _ = sample
+    first = capture(session, selection)
+    other_board = discover(session.board.index)[1]
+    monkeypatch.setattr(subprocess, "run", FakeCLI(other_board, selection))
+    second = capture(replace(session, board=other_board), selection)
+    assert second.board_id == _board_id_from_identity("project-1", "pcb/b.epcb2", "doc-b")
+
+    copy = copytree(session.board.index.parent, tmp_path / "synthetic-other-project")
+    same_named_board = discover(copy)[0]
+    assert (same_named_board.relative_path, same_named_board.document) == (
+        session.board.relative_path, session.board.document,
+    )
+    monkeypatch.setattr(subprocess, "run", FakeCLI(same_named_board, selection, project_uuid="project-2"))
+    other = capture(replace(session, board=same_named_board), selection)
+    assert other.board_id == _board_id_from_identity("project-2", "pcb/a.epcb2", "doc-a")
+    assert len({first.board_id, second.board_id, other.board_id}) == 3
+
+
+@pytest.mark.parametrize(("command", "value"), [
+    ("session", b"1e-9999"), ("invoke", str(-(10**400)).encode("ascii")),
+    ("invoke", rb'["\udfff"]'), ("session", rb'{"\ud800":0}'),
+])
+def test_bad_cli_response_values_are_not_ignored(sample, monkeypatch, command, value):
+    session, selection, cli = sample
+
+    def synthetic_invalid_cli(argv, **kwargs):
+        result = cli(argv, **kwargs)
+        if argv[1] == command:
+            result.stdout = b'{"synthetic-sealed-field":' + value + b',' + result.stdout[1:]
+        return result
+
+    monkeypatch.setattr(subprocess, "run", synthetic_invalid_cli)
+    with pytest.raises(ContractError) as caught:
+        capture(session, selection)
+    diagnostic, = caught.value.diagnostics.items
+    assert (diagnostic.code, diagnostic.message) == (
+        "INVALID_RESPONSE", "Expected a JSON response from lceda-pro",
+    )
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+
+
+def test_bad_active_source_head_never_becomes_an_ignored_dynamic_field(sample):
+    session, selection, cli = sample
+    cli.value["source"] = cli.value["source"].replace('"uuid":"doc-a"', '"uuid":"doc-a","updateTime":1e-9999')
+    with pytest.raises(ContractError) as caught:
+        capture(session, selection)
+    diagnostic, = caught.value.diagnostics.items
+    assert (diagnostic.code, diagnostic.message) == (
+        "INVALID_RESPONSE", "Incomplete or malformed JLCEDA result",
+    )
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+
+
+def test_bad_active_source_value_never_replaces_a_saved_zero(sample):
+    session, selection, cli = sample
+    cli.path.write_bytes(cli.path.read_bytes().replace(b'"startX":0', b'"startX":0.0'))
+    session = replace(session, board=discover(session.board.index)[0])
+    cli.value["source"] = cli.value["source"].replace('"startX":0', '"startX":1e-9999')
+    with pytest.raises(ContractError) as caught:
+        capture(session, selection)
+    diagnostic, = caught.value.diagnostics.items
+    assert (diagnostic.code, diagnostic.message) == ("BAD_RECORD", "session:5: malformed record")
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
 
 
 def test_read_only_reproducible_and_typed(sample):
@@ -270,6 +366,21 @@ def test_native_serialization_preserves_routes_and_coating(native_sample):
     assert any(x.code == "UNVERIFIED_FILL_GEOMETRY" for x in raw.diagnostics.items)
     assert raw.revision == session.board.document.state_sha256
     assert raw == capture(session, selection)
+
+
+def test_bad_native_compound_key_cannot_claim_layer_fill_evidence(sample):
+    session, selection, cli = sample
+    extra = "|\n" + records(record("LAYER_FILL", '["LAYER_FILL",1e-9999]', fill=[]))
+    cli.path.write_bytes(cli.path.read_bytes() + extra.encode("ascii"))
+    session = replace(session, board=discover(session.board.index)[0])
+    cli.value["source"] += extra
+    with pytest.raises(ContractError) as caught:
+        capture(session, selection)
+    diagnostic, = caught.value.diagnostics.items
+    assert (diagnostic.code, diagnostic.message) == (
+        "INVALID_RESPONSE", "Incomplete or malformed JLCEDA result",
+    )
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
 
 
 def test_opt_in_reuses_one_capture_and_preserves_distinct_api_id(native_sample):
