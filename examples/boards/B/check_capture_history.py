@@ -53,12 +53,12 @@ _SOURCE_WITNESS_MAX = 64 * 1024
 _SOURCE_PCB_MAX = 16 * 1024**2
 _ARCHIVE_FILES = _CAPTURE_FILES | {"snapshot.json", "copper-witness.json", "run.json", "manifest.json"}
 _ARCHIVE_METADATA = {"manifest.json", "capture.json", "inputs/selection.json", "inputs/overrides.json"}
-# Geometry problems may be diagnosed after identity is known. In particular,
-# wrong revision width/lock, layer, primitive and port identity are not exempt.
+# Only measured differences may be diagnosed after the route checks have
+# completed. Unverified geometry and revision width/lock, layer, primitive
+# or port identity conflicts are not exempt.
 _SOURCE_GEOMETRY_CODES = {
-    "CAPTURE_PAD_CENTER_MISMATCH", "CAPTURE_PAD_RECTANGLE_UNVERIFIED", "CAPTURE_PAD_SIZE_MISMATCH",
-    "CAPTURE_ENDPOINTS_MISMATCH", "CAPTURE_NONHORIZONTAL_LINE", "CAPTURE_GEOMETRY_UNREADABLE",
-    "CAPTURE_ROUTE_SHAPE_MISMATCH", "CAPTURE_GAP_MISMATCH", "CAPTURE_LENGTH_OR_COUNT_MISMATCH",
+    "CAPTURE_PAD_CENTER_MISMATCH", "CAPTURE_PAD_SIZE_MISMATCH", "CAPTURE_ENDPOINTS_MISMATCH",
+    "CAPTURE_GAP_MISMATCH", "CAPTURE_LENGTH_OR_COUNT_MISMATCH",
     "CAPTURE_THICKNESS_MISMATCH", "CAPTURE_DK_MISMATCH",
 }
 # K04's messages, paths and arbitrary codes are not safe to forward.
@@ -574,17 +574,18 @@ def _pad_rectangle_nm(pad, scale):
     return ((x0 + x1) / 2, (y0 + y1) / 2), (x1 - x0, y1 - y0)
 
 
-def _route(form, raw, design):
+def _route(form, raw, design) -> bool:
+    """Report legacy route problems; return whether all identity checks ran."""
     get = form.field
     report = form.issue
     signal = _layer_checks(form, raw)
     if (raw.x_positive, raw.y_positive) != ("right", "up"):
         report("CAPTURE_AXES_MISMATCH", "board_outline_and_axes")
-        return
+        return False
     shape = design["segments"]
     if len(raw.pads) != 4 or len(raw.lines) != len(shape) * 2 or raw.arcs or raw.vias:
         report("CAPTURE_ROUTE_SHAPE_MISMATCH")
-        return
+        return False
     centerlines = design["centerlines"]
     x = centerlines["x_breakpoints_nm"]
     mapping, lengths_nm = _lines(form, raw, shape, centerlines, signal)
@@ -627,17 +628,17 @@ def _route(form, raw, design):
                             or not forms.near(copper_size, design["pad_size_xy_nm"])):
                         report("CAPTURE_PAD_SIZE_MISMATCH", item)
     if not ports_match:
-        return
+        return False
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
             paired = pair_routes(raw)
     except (ValueError, RuntimeError, ArithmeticError, RuntimeWarning, ShapelyError):
         report("CAPTURE_GEOMETRY_UNREADABLE")
-        return
+        return False
     if not paired.full_geometry_supported or len(paired.runs[0]) != len(shape):
         report("CAPTURE_ROUTE_SHAPE_MISMATCH")
-        return
+        return False
     for segment, section in zip(shape, paired.runs[0], strict=True):
         slot = segment["id"]
         gap_item = f"{slot}_gap"
@@ -647,14 +648,18 @@ def _route(form, raw, design):
         for side in ("P", "N"):
             if getattr(section, side.lower()).ids != (mapping[side, slot],):
                 report("CAPTURE_PRIMITIVE_MISMATCH", f"{side}_{slot}_primitive_id_and_endpoints")
+    counts_match = True
     for side, leg in (("P", paired.p), ("N", paired.n)):
         item = f"{side}_length_and_segment_count"
         length, count = get(item, "ln")
         # Use exact original horizontal spans, not D03's float64 SI sum:
         # exactly +/-0.10 mm must land on the accepted side of the boundary.
-        if (leg.path_lengths.line_count != count
+        count_matches = leg.path_lengths.line_count == count
+        counts_match = counts_match and count_matches
+        if (not count_matches
                 or (side in lengths_nm and abs(lengths_nm[side] - length) > forms.LENGTH_TOL_NM)):
             report("CAPTURE_LENGTH_OR_COUNT_MISMATCH", item)
+    return counts_match
 
 
 def _parse_pad_sources(args, parser):
@@ -769,8 +774,8 @@ def main(argv=None):
             if capture.raw.editor_version != observed["editor"]:
                 form.issue("CAPTURE_EDITOR_VERSION_MISMATCH", "editor_version")
             route_start = len(problems)
-            _route(form, capture.raw, design)
-            if (source is not None and route_start == prior_problem_count
+            route_checked = _route(form, capture.raw, design)
+            if (source is not None and route_checked and route_start == prior_problem_count
                     and all(problem.rsplit(" ", 1)[-1] in _SOURCE_GEOMETRY_CODES
                             for problem in problems[route_start:])):
                 pad_jobs.append((form, capture, source))
@@ -787,7 +792,7 @@ def main(argv=None):
                     form.issue(reason, "snapshot.json")
                 if raw_corresponds and not replay_problems:
                     _check_frozen_model(form, capture, design)
-            if raw_only:
+            if raw_only and source is None:
                 notices.append(f"{form.label} - RAW_CORRESPONDENCE_ONLY: no analysis authorization.")
             if observed["fill"] is None:
                 form.issue("MANUAL_PLANE_OBSERVATION_MISSING", forms.FILL)

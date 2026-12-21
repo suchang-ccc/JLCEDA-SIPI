@@ -253,6 +253,32 @@ class PadSourceTests(history._HistoryFixture):
         self.assertIn("CAPTURE_PORTS_CONFLICT", err)
         self.assertEqual(self.inspected, [])
 
+    def test_incomplete_route_cannot_hide_wrong_revision_width_and_emit_deltas(self):
+        raw = grid_raw_test_double("B1", partial=True)
+        lines = tuple(replace(line, width=4) if line.id.endswith("-s2") else line for line in raw.lines
+                      if line.id != history.identity("B1", "trace-P-s3"))
+        self.assertEqual(len(lines), 5)
+        self.capture("B1", raw=replace(raw, lines=lines), partial=True)
+        out, err = self.execute(self.sources())
+        self.assertEqual(out, "")
+        self.assertIn("B1 - CAPTURE_ROUTE_SHAPE_MISMATCH", err)
+        self.assertIn("B1 - UNKNOWN_PLANE", err)
+        self.assertEqual(self.inspected, [])
+
+    def test_route_identity_cannot_be_assumed_when_geometry_reconstruction_fails(self):
+        pair_routes = history.MAIN.__globals__["pair_routes"]
+
+        def failed_b1_pairing_test_double(raw):
+            if raw.revision == history.digest("logic-B1"):
+                raise ValueError(FIXTURE_TAG)
+            return pair_routes(raw)
+
+        with patch.dict(history.MAIN.__globals__, pair_routes=failed_b1_pairing_test_double):
+            out, err = self.execute(self.sources())
+        self.assertEqual(out, "")
+        self.assertIn("B1 - CAPTURE_GEOMETRY_UNREADABLE", err)
+        self.assertEqual(self.inspected, [])
+
     def test_missing_workflow_or_missing_sources_do_not_backfill(self):
         out, err = self.execute(self.sources(), available=False)
         self.assertEqual(out, "")
@@ -268,6 +294,20 @@ class PadSourceTests(history._HistoryFixture):
         self.assertEqual(out, "")
         self.reason(err, "B1", "P_from_pad_center", "REQUIRED_OBSERVATION_MISSING")
         self.assertEqual(self.inspected, [])
+
+    def test_missing_witness_has_no_raw_only_notice_in_source_mode_but_legacy_keeps_it(self):
+        self.capture("B1", raw=history.raw_capture_test_double("B1", partial=True), partial=True)
+        self.witnesses["B1"].unlink()
+        out, err = self.execute(self.sources())
+        self.assertEqual(out, "")
+        self.assertIn("B1 - PAD_SOURCE_WITNESS_FILE_INVALID", err)
+        self.assertIn("B1 - UNKNOWN_PLANE", err)
+        self.assertNotIn("RAW_CORRESPONDENCE_ONLY", out + err)
+
+        out, err = self.execute([], show=False)
+        self.assertEqual(out, "")
+        self.assertIn("B1 - RAW_CORRESPONDENCE_ONLY", err)
+        self.assertIn("B1 - UNKNOWN_PLANE", err)
 
     def test_k04_is_mandatory_and_replay_exceptions_are_redacted(self):
         self.k04_fails_test_double = True
@@ -319,6 +359,7 @@ class PadSourceTests(history._HistoryFixture):
         args = self.sources()
         for supplied in ([], args[:-5], args[:-1], args + args[-5:],
                          args + ["--b1-form", str(self.tables["B1"])],
+                         args + ["--b1-capture", str(self.captures["B1"])],
                          [args[0], FIXTURE_TAG, *args[2:]]):
             with self.subTest(argument_count=len(supplied)):
                 out, err = self.execute(supplied)

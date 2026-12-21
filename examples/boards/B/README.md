@@ -101,6 +101,6 @@ python -I -B -X utf8 examples/boards/B/test_observations.py -v
 
 默认不输出任何差值。确需在本地排查时，可以加 `--show-pad-deltas-nm`：只有三版原件、清单、表和有向端口身份全部绑定，才一次性在 stdout 输出 12 行 `PAD_DELTA_NM`。先按 B0、Bwrong、B1 排列，每版依次 `P_from`、`P_to`、`N_from`、`N_to`。每行 `api_minus_manual=(X,Y) saved_minus_manual=(X,Y) saved_minus_api=(X,Y)`，均为带符号的精确十进制 nm（包括 `+0`），不输出原值、ID、路径或摘要。算术按 `1 mil = 25 400 nm` 且不舍入；既有逐轴 1 µm 上限含等号。API 和保存候选分别直接对照人工及冻结位置，候选还与 API 互比；候选超差报 `CAPTURE_SAVED_PAD_CENTER_MISMATCH`，原有 `CAPTURE_PAD_CENTER_MISMATCH` 不消除。
 
-几何中心超差、实铺缺失或合法的 `UNKNOWN_PLANE` `PARTIAL` 档仍可在来源完整时显示诊断差值，但依旧退出 2。没有整组可信来源时不输出任何差值行。保存候选不能替代 API、人工读数或焊盘铜轮廓；4.1.128 的支持子集使用 0.1 mil API 网格，现有冻结 B 四端位置单靠该网格不能通过 1 µm 门槛。保留不确定性，不放宽冻结值或判据，也不把此模式当作现场重读、铜信任或验收。可用 `.\.venv\Scripts\python.exe -I -B -X utf8 examples/boards/B/test_pad_sources.py -q` 运行明确具名的合成接线测试；它不运行编辑器、不解析真实 PCB，也不替代 K04 联合复核。
+几何中心超差、实铺缺失或合法的 `UNKNOWN_PLANE` `PARTIAL` 档仍可在所选路径的图元、各版线宽及来源都核对完成后显示诊断差值，但依旧退出 2。缺图元、无法重建路径或没有整组可信来源时不输出任何差值行；`RAW_CORRESPONDENCE_ONLY` 只用于不传来源的旧命令。保存候选不能替代 API、人工读数或焊盘铜轮廓；4.1.128 的支持子集使用 0.1 mil API 网格，现有冻结 B 四端位置单靠该网格不能通过 1 µm 门槛。保留不确定性，不放宽冻结值或判据，也不把此模式当作现场重读、铜信任或验收。可用 `.\.venv\Scripts\python.exe -I -B -X utf8 examples/boards/B/test_pad_sources.py -q` 运行明确具名的合成接线测试；它不运行编辑器、不解析真实 PCB，也不替代 K04 联合复核。
 
 来源与权限：本例几何、尺寸限制、预期和模板由本项目原创，仅继承 B01 A 已公开开发的名义尺度与端点约定，可随本项目公开开发资料分发。不含 A 原生工程内容、第三方库/模型、商业工具产物、私有数据或硬件结果；未来采集、分发原生工程或填写后的实测记录需另经维护者授权并脱敏。
