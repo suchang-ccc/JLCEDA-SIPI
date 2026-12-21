@@ -839,14 +839,19 @@ def test_cli_inspect_pads_with_real_source_verification_stays_candidate_only(
         "--with-copper-witness", "--out", capture,
     )
     assert (code, summary["status"]) == (2, "PARTIAL")
+    pin = summary["manifest_sha256"]
     assert [call[0] for call in transport.calls] == ["session", "invoke", "session"]
     assert _file_tree(tmp_path) == source_before
     archive = load_run(capture, allow_incomplete=True)
+    assert pin == archive.manifest_sha256 == file_sha256(capture / "manifest.json")
     assert archive.run.status is RunStatus.PARTIAL
     assert "copper-witness.json" in _paths(archive)
     assert not {"snapshot.json", "response.json", "pad-center-witness.json"} & _paths(archive)
-    assert any(item.code == "UNKNOWN_PLANE" for item in archive.run.diagnostics.items)
-    pin = file_sha256(capture / "manifest.json")
+    # UNKNOWN_PLANE is only a capture notice here. The invented routes
+    # intentionally miss the pads, so topology blocks an analysis parent.
+    plane, = (item for item in archive.run.diagnostics.items if item.code == "UNKNOWN_PLANE")
+    assert plane.stage is Stage.CAPTURE and not plane.blocking
+    assert _codes(archive) == {"PAD_NOT_CONNECTED", "DANGLING", "DISCONNECTED"}
 
     # No editor or solver may be invoked by a later offline command.
     monkeypatch.setattr(subprocess, "run", _unexpected)
@@ -857,7 +862,9 @@ def test_cli_inspect_pads_with_real_source_verification_stays_candidate_only(
     before = _file_tree(output)
     code, streams = _inspect(monkeypatch, capsysbinary, archive, pcb, pin=pin)
     assert code == 0 and not streams.err
-    witness = pad_centers.loads(streams.out)
+    original = streams.out
+    assert original.endswith(b"}\n")  # A single final LF, not CRLF or a blank line.
+    witness = pad_centers.loads(original)
     assert (witness.format, witness.status) == ("pad-center-witness/1", "CANDIDATE_ONLY")
     assert [(pad.role, pad.endpoint, pad.net, pad.api_center_mil, pad.saved_center_mil)
             for pad in witness.pads] == [
@@ -867,6 +874,16 @@ def test_cli_inspect_pads_with_real_source_verification_stays_candidate_only(
         ("n.to_pad", "RA.2", "N", ("45", "-12.4"), ("44.96119999", "-12.3656789")),
     ]
     assert _file_tree(output) == before
+
+    # Use distinct wire formatting so returning the external input verbatim
+    # cannot pass in place of the independently recomputed witness.
+    match_bytes = pad_centers.dumps(witness, indent=None).encode("utf-8")
+    matching = _input_file(output / "external-matching.json", match_bytes)
+    assert match_bytes != original and pad_centers.loads(matching.read_bytes()) == witness
+    before = _file_tree(output)
+    code, streams = _inspect(monkeypatch, capsysbinary, archive, pcb, "--expected", matching, pin=pin)
+    assert code == 0 and streams.out == original and not streams.err
+    assert _file_tree(output) == before and _file_tree(tmp_path) == source_before
 
     # Change only the high-precision claim within the original grid cell.
     first, *other_pads = witness.pads
