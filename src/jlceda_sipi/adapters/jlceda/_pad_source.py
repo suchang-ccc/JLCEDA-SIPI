@@ -8,8 +8,9 @@ from io import BytesIO
 from math import isfinite
 from typing import NoReturn
 
-from jlceda_sipi.contracts import ContractError, RawBoard, validate_business
+from jlceda_sipi.contracts import ContractError, RawBoard, pad_centers, validate_business
 from jlceda_sipi.contracts.copper import raw_sha256 as canonical_raw_sha256
+from jlceda_sipi.contracts.pad_centers import PadCenterWitness
 
 from ._project import decode, documents, reject
 from ._source import NATIVE_SERIALIZER
@@ -412,3 +413,41 @@ def saved_pad_center_candidates_mil(
     if candidates.keys() != {pad.id for pad in raw.pads}:
         _binding("Saved pad candidates do not cover exactly the four selected instance pads")
     return candidates
+
+
+def _checked_witness(operation, path, *args, **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except ContractError as exc:
+        code = exc.diagnostics.items[0].code
+    # Never forward contract text, primitive IDs or a user-controlled pointer,
+    # even through the original exception's implicit context.
+    reject(code, "Invalid pad center witness or binding", path)
+
+
+def verify_pad_center_source(
+    pcb_bytes: bytes, raw: RawBoard, *, pcb_uuid: str, pcb_sha256: str, raw_sha256: str,
+    expected: PadCenterWitness | None = None,
+) -> PadCenterWitness:
+    """Recompute candidate-only evidence or verify a previously loaded witness.
+
+    The selected PCB UUID, complete PCB byte digest, and canonical RawBoard v1
+    digest must be pinned independently as one association. Do not take them
+    from ``expected``. This entry point neither opens project or archive files
+    nor contacts an editor session.
+    """
+    candidates = saved_pad_center_candidates_mil(
+        pcb_bytes, raw, pcb_uuid=pcb_uuid, pcb_sha256=pcb_sha256, raw_sha256=raw_sha256,
+    )
+    pcb_pins = dict(pcb_uuid=pcb_uuid, pcb_sha256=pcb_sha256)
+    witness = _checked_witness(pad_centers.build, "/pads", raw, **pcb_pins, candidates_mil=candidates)
+    _checked_witness(pad_centers.validate_binding, "", witness if expected is None else expected, raw, **pcb_pins)
+    if expected is not None:
+        # Matching the RawBoard, PCB pins and API grid is necessary, but does
+        # not detect an in-cell edit, precision loss, or copying the API value.
+        # Compare every serialized field, including the exact decimal strings.
+        claimed = _checked_witness(pad_centers.dumps, "", expected, indent=None)
+        rebuilt = _checked_witness(pad_centers.dumps, "/pads", witness, indent=None)
+        if claimed != rebuilt:
+            reject("PAD_CENTER_WITNESS_MISMATCH", "Witness differs from the independently rebuilt evidence", "/pads")
+    return witness

@@ -6,19 +6,32 @@ from fractions import Fraction
 from hashlib import sha256
 from io import BytesIO
 import json
+from pathlib import Path
+import subprocess
 from sys import float_info
 
 import pytest
 
-from jlceda_sipi.adapters.jlceda import saved_pad_center_candidates_mil
+from jlceda_sipi.adapters.jlceda import (
+    Session, _capture, capture, capture_with_pad_centers, discover,
+    saved_pad_center_candidates_mil, verify_pad_center_source,
+)
 from jlceda_sipi.adapters.jlceda._project import documents
-from jlceda_sipi.contracts import ContractError, RawBoard, dumps, from_document
+from jlceda_sipi.contracts import ContractError, RawBoard, Selection, dumps, from_document, pad_centers
 
 
 _PCB, _DEVICE, _FOOTPRINT = "invented-pcb", "invented-device", "invented-footprint"
 _TX, _RX = "part-tx", "part-rx"
 _PLUS, _MINUS = "local-plus", "local-minus"
 _NAME = "Invented test device"
+_PAIR = {"p": dict(net="P", from_pad="TA.1", to_pad="RA.1"),
+         "n": dict(net="N", from_pad="TA.2", to_pad="RA.2")}
+_OBSERVED_PADS = (
+    (_TX, _PLUS, "TA.1", "P", (13.2, -6.7)),
+    (_RX, _MINUS, "RA.2", "N", (45.0, -12.4)),
+    (_TX, _MINUS, "TA.2", "N", (13.2, -12.4)),
+    (_RX, _PLUS, "RA.1", "P", (45.0, -6.7)),
+)
 
 
 def _json(value):
@@ -98,12 +111,8 @@ def _cli_projection_test_double(source):
         version="1.0", kind="jlceda-cli", board_id="invented-board-hash", revision=_raw_revision(source),
         editor_version="4.1.128", input_sha256="1" * 64, coordinates_unit="mil", stack_unit="mil",
         x_positive="right", y_positive="up", layers=[dict(id="1", kind="copper", thickness=1.4)],
-        selection=dict(version="1.0", pair=dict(p=dict(net="P", from_pad="TA.1", to_pad="RA.1"),
-                                                 n=dict(net="N", from_pad="TA.2", to_pad="RA.2"))),
-        pads=[_projected_pad(_TX, _PLUS, "TA.1", "P", (13.2, -6.7)),
-              _projected_pad(_RX, _MINUS, "RA.2", "N", (45.0, -12.4)),
-              _projected_pad(_TX, _MINUS, "TA.2", "N", (13.2, -12.4)),
-              _projected_pad(_RX, _PLUS, "RA.1", "P", (45.0, -6.7))],
+        selection=dict(version="1.0", pair=_PAIR),
+        pads=[_projected_pad(*pad) for pad in _OBSERVED_PADS],
         lines=[dict(id="unrelated-route", layer="1", net="P", start=[-101, 99], end=[-102, 99],
                     width=9, locked=False)],
         arcs=[], vias=[], pours=[],
@@ -441,3 +450,265 @@ def test_each_referenced_document_must_use_the_observed_native_version(uuid):
     source = _source(bundle)
     with pytest.raises(ContractError, match="UNSUPPORTED_PAD_SOURCE"):
         _query(source, _cli_projection_test_double(source))
+
+
+def _assert_portable(error, *private):
+    issue, = error.diagnostics.items
+    assert issue.blocking and not issue.primitive_ids
+    rendered = str(error) + dumps(error.diagnostics)
+    assert all(marker not in rendered for marker in private)
+    assert error.__context__ is None and error.__cause__ is None
+
+
+def test_witness_keeps_exact_source_and_api_values_in_directed_pair_order(pair):
+    source, raw = pair
+    before = dumps(raw)
+    pins = _pins(source, raw)
+    witness = verify_pad_center_source(source, raw, **pins)
+    assert (witness.format, witness.kind, witness.status) == (
+        "pad-center-witness/1", "jlceda-cli", "CANDIDATE_ONLY",
+    )
+    assert [(row.role, row.endpoint, row.net, row.api_center_mil, row.saved_center_mil)
+            for row in witness.pads] == [
+        ("p.from_pad", "TA.1", "P", ("13.2", "-6.7"), ("13.2357967", "-6.69544")),
+        ("p.to_pad", "RA.1", "P", ("45", "-6.7"), ("44.98354", "-6.69544")),
+        ("n.from_pad", "TA.2", "N", ("13.2", "-12.4"), ("13.21345669", "-12.3656789")),
+        ("n.to_pad", "RA.2", "N", ("45", "-12.4"), ("44.96119999", "-12.3656789")),
+    ]
+    wire = pad_centers.dumps(witness)
+    loaded = pad_centers.loads(wire.encode("utf-8"))
+    pad_centers.validate_binding(loaded, raw, pcb_uuid=pins["pcb_uuid"], pcb_sha256=pins["pcb_sha256"])
+    assert pad_centers.dumps(verify_pad_center_source(source, raw, **pins, expected=loaded)) == wire
+    assert dumps(raw) == before
+
+
+@pytest.mark.parametrize(("i", "changed_x"), [
+    (0, "13.2258"),  # Rewrite within the same grid cell.
+    (0, "13.235"),  # Truncate effective precision.
+    (0, "13.2"),    # Copy the rounded API observation.
+    (3, "45"),      # Changing even the last of the four records is caught.
+])
+def test_recomputation_rejects_in_cell_substitutions_that_pass_k02(pair, i, changed_x):
+    source, raw = pair
+    pins = _pins(source, raw)
+    witness = verify_pad_center_source(source, raw, **pins)
+    pads = list(witness.pads)
+    pads[i] = replace(pads[i], saved_center_mil=(changed_x, pads[i].saved_center_mil[1]))
+    claimed = pad_centers.loads(pad_centers.dumps(replace(witness, pads=tuple(pads))))
+    pad_centers.validate_binding(claimed, raw, pcb_uuid=pins["pcb_uuid"], pcb_sha256=pins["pcb_sha256"])
+    with pytest.raises(ContractError, match="PAD_CENTER_WITNESS_MISMATCH") as fault:
+        verify_pad_center_source(source, raw, **pins, expected=claimed)
+    _assert_portable(fault.value, changed_x)
+
+
+@pytest.mark.parametrize(("overrides", "code"), [
+    (dict(pcb_uuid="invented-private-pcb-uuid"), "PCB_BINDING_MISMATCH"),
+    (dict(pcb_sha256="0" * 64), "PCB_BINDING_MISMATCH"),
+    (dict(raw_sha256="0" * 64), "RAW_BINDING_MISMATCH"),
+])
+def test_expected_witness_does_not_supply_or_override_independent_pins(pair, overrides, code):
+    source, raw = pair
+    pins = _pins(source, raw)
+    expected = verify_pad_center_source(source, raw, **pins)
+    with pytest.raises(ContractError, match=code) as fault:
+        verify_pad_center_source(source, raw, **(pins | overrides), expected=expected)
+    _assert_portable(fault.value, "invented-private-pcb-uuid", "0" * 64)
+
+
+def test_pinned_source_rejects_library_only_replacement_at_unchanged_revision(pair):
+    source, raw = pair
+    pins = _pins(source, raw)
+    expected = verify_pad_center_source(source, raw, **pins)
+    changed = source.replace(b'"centerX":0.01234', b'"centerX":0.00234')
+
+    assert changed != source and _raw_revision(changed) == raw.revision
+    with pytest.raises(ContractError, match="PCB_BINDING_MISMATCH"):
+        verify_pad_center_source(changed, raw, **pins, expected=expected)
+    with pytest.raises(ContractError, match="PCB_BINDING_MISMATCH"):
+        verify_pad_center_source(changed, raw, **_pins(changed, raw), expected=expected)
+
+
+def test_expected_must_be_a_frozen_record_and_contract_diagnostics_are_redacted(pair):
+    source, raw = pair
+    pins = _pins(source, raw)
+    witness = verify_pad_center_source(source, raw, **pins)
+    wire = pad_centers.dumps(witness)
+    with pytest.raises(ContractError, match="INVALID_WITNESS") as fault:
+        verify_pad_center_source(source, raw, **pins, expected=wire)
+    _assert_portable(fault.value)
+
+    private = "C:/invented-private-digest"
+    wrong = replace(witness, raw_sha256=private)
+    with pytest.raises(ContractError, match="INVALID_FIELD") as local:
+        pad_centers.dumps(wrong)
+    assert private in str(local.value)
+    with pytest.raises(ContractError, match="INVALID_FIELD") as fault:
+        verify_pad_center_source(source, raw, **pins, expected=wrong)
+    _assert_portable(fault.value, private)
+
+
+class PadCenterCLITestDouble:
+    """Test transport only; discovery, source validation and projection stay real."""
+
+    def __init__(self, index, path, value):
+        self.index = index
+        self.path = path
+        self.value = value
+        self.calls = []
+        self.invalid_output = None
+
+    def __call__(self, argv, **options):
+        assert argv[0] == "lceda-pro" and not options.get("shell")
+        self.calls.append(argv[1:])
+        if argv[1:] == ["session", "list"]:
+            value = [{"sessionId": "synthetic-session", "projectPath": str(self.index)}]
+        else:
+            assert argv[1:5] == ["invoke", "--session", "synthetic-session", "--code-file"]
+            assert Path(argv[5]).is_file() and Path(argv[5]).name == "read.js"
+            assert argv[6] == "--args" and json.loads(argv[7]) == dict(pair=_PAIR, uuid=_PCB)
+            assert argv[8:] == ["--timeout", "60000"]
+            if self.invalid_output is not None:
+                return subprocess.CompletedProcess(argv, 0, self.invalid_output)
+            value = self.value
+        return subprocess.CompletedProcess(argv, 0, _json(dict(ok=True, value=value)).encode("utf-8"))
+
+
+@pytest.fixture
+def pad_capture(tmp_path, monkeypatch, request):
+    bundle = _bundle()
+    pcb = bundle[_PCB][2]
+    pcb["COMPONENT", _TX]["angle"] = getattr(request, "param", 0)
+    pcb["LINE", "unrelated-route"].update(width=9, locked=False)
+    pcb["LINE", "return-route"] = dict(
+        netName="N", startX=-51, startY=51, endX=-52, endY=51, layerId=1, width=8, locked=False,
+    )
+    stack = [
+        dict(layerId=1, kind="copper", layerType="TOP", thickness=1.4, zIndex=0),
+        dict(layerId=2, kind="copper", layerType="BOTTOM", thickness=1.4, zIndex=1),
+    ]
+    pcb["LAYER", '["LAYER",2]'] = dict(layerId=2, layerType="BOTTOM", use=True)
+    for row in stack:
+        layer = row["layerId"]
+        pcb["LAYER_PHYS", _json(["LAYER_PHYS", layer])] = {
+            key: val for key, val in row.items() if key not in {"layerId", "layerType", "kind"}
+        }
+    pcb["POUR", "cached-parent"] = dict(netName="GND", layerId=2)
+    path = [0, 0, "L", 40, 0, 40, 40, 0, 40, 0, 0]
+    pcb["POURED", '["POURED","cached-parent"]'] = dict(
+        pourFill=[dict(id="cached-part", path=[path], fill=True, strokeWidth=0)],
+    )
+    active = _source({_PCB: bundle[_PCB]}).decode("utf-8")  # Active export lacks embedded library documents.
+    board_dir = tmp_path / "pcb"
+    board_dir.mkdir()
+    file = board_dir / "invented-private-board.epcb2"
+    file.write_bytes(_source(bundle))
+    index = tmp_path / "invented-private-project.eprj3"
+    index.write_bytes(b"{}")
+    board, = discover(index)
+    identity = ["invented-project-uuid", _PCB, "invented-tab"]
+    result = dict(
+        before=identity, after=identity, source=active, source_after=active, pair=_PAIR,
+        version="4.1.128", coordinates_unit="mil", x_positive="right", y_positive="up",
+        stack=dict(unit="mil", layers=stack), errors=[], vias=[], arcs=[],
+        lines=[dict(id=id_, net=row["netName"], layer=1, width=row["width"], locked=False,
+                    start=[row["startX"], row["startY"]], end=[row["endX"], row["endY"]])
+               for (kind, id_), row in pcb.items() if kind == "LINE"],
+        pads=[dict(id=part + local, endpoint=endpoint, net=net, center=center, layer=1,
+                   rotation=0, shape=["RECT", 12.7, 4.3, 0], special=[], hole=None)
+              for part, local, endpoint, net, center in _OBSERVED_PADS],
+        pours=[dict(id="cached-api-id", parent_id="cached-parent", layer=2, net="GND",
+                    fills=[dict(id="cached-part", paths=[path], solid=True, width=0)])],
+    )
+    cli = PadCenterCLITestDouble(index, file, result)
+    monkeypatch.setattr(subprocess, "run", cli)
+    return Session("synthetic-session", board), from_document(Selection, dict(version="1.0", pair=_PAIR)), cli
+
+
+def test_opt_in_uses_real_capture_once_and_leaves_raw_and_copper_unchanged(pad_capture, monkeypatch):
+    session, selection, cli = pad_capture
+    source = cli.path.read_bytes()
+    ordinary = capture(session, selection)
+    cli.calls.clear()
+    read = _capture.saved_bytes
+    tokens = []
+
+    def observe_reread(board):
+        tokens.append(board)
+        return read(board)
+
+    monkeypatch.setattr(_capture, "saved_bytes", observe_reread)
+    raw, witness = capture_with_pad_centers(session, selection)
+
+    assert [call[0] for call in cli.calls] == ["session", "invoke", "session"]
+    assert len(tokens) == 1 and tokens[0] is session.board
+    assert cli.path.read_bytes() == source
+    assert dumps(raw) == dumps(ordinary)
+    assert any(issue.code == "UNKNOWN_PLANE" for issue in raw.diagnostics.items)
+    assert len(raw.pours) == 1 and raw.pours[0].fill_status == "unknown" and not raw.pours[0].fills
+    assert witness.status == "CANDIDATE_ONLY"
+    assert witness.pads[0].api_center_mil == ("13.2", "-6.7")
+    assert witness.pads[0].saved_center_mil == ("13.2357967", "-6.69544")
+    assert witness == verify_pad_center_source(source, raw, **_pins(source, ordinary))
+
+
+@pytest.mark.parametrize(("pad_capture", "editor_version", "code"), [
+    (90, "4.1.128", "UNSUPPORTED_PAD_SOURCE"),
+    (0, "4.1.129", "UNSUPPORTED_SERIALIZER"),
+], indirect=["pad_capture"])
+def test_unsupported_placement_or_version_is_opt_in_only(pad_capture, editor_version, code):
+    session, selection, cli = pad_capture
+    cli.value["version"] = editor_version
+    assert capture(session, selection).editor_version == editor_version
+    cli.calls.clear()
+    with pytest.raises(ContractError, match=code) as fault:
+        capture_with_pad_centers(session, selection)
+    assert [call[0] for call in cli.calls] == ["session", "invoke", "session"]
+    _assert_portable(fault.value, str(cli.path))
+
+
+def test_opt_in_rejects_post_capture_library_drift_under_same_revision(pad_capture, monkeypatch):
+    session, selection, cli = pad_capture
+    read = _capture.saved_bytes
+
+    def change_before_reread(board):
+        assert board is session.board
+        source = cli.path.read_bytes()
+        modified = source.replace(b'"centerX":0.01234', b'"centerX":0.00234')
+        assert modified != source and _raw_revision(modified) == board.document.state_sha256
+        cli.path.write_bytes(modified)
+        return read(board)
+
+    monkeypatch.setattr(_capture, "saved_bytes", change_before_reread)
+    with pytest.raises(ContractError, match="SOURCE_CHANGED") as fault:
+        capture_with_pad_centers(session, selection)
+    assert [call[0] for call in cli.calls] == ["session", "invoke", "session"]
+    _assert_portable(fault.value, str(cli.path), "0.00234")
+
+
+@pytest.mark.parametrize(("mode", "code"), [("disk", "BAD_RECORD"), ("cli", "INVALID_RESPONSE")])
+def test_opt_in_rejects_strict_decode_failures_without_source_data(pad_capture, mode, code):
+    session, selection, cli = pad_capture
+    if mode == "disk":
+        cli.path.write_bytes(cli.path.read_bytes() + b"\ninvented-private-disk-record \xff")
+    else:
+        cli.invalid_output = rb'{"ok":true,"value":"invented-private-cli-record\udfff"}'
+
+    with pytest.raises(ContractError, match=code) as fault:
+        capture_with_pad_centers(session, selection)
+    assert [call[0] for call in cli.calls] == ([] if mode == "disk" else ["session", "invoke"])
+    _assert_portable(fault.value, str(cli.path), "invented-private-disk", "invented-private-cli")
+
+
+def test_opt_in_redacts_post_capture_reread_failure(pad_capture, monkeypatch):
+    session, selection, cli = pad_capture
+    private = "invented-private-reread-error"
+
+    def failed_reread(board):
+        assert board is session.board
+        raise OSError(private)
+
+    monkeypatch.setattr(_capture, "saved_bytes", failed_reread)
+    with pytest.raises(ContractError, match="PROJECT_IO") as fault:
+        capture_with_pad_centers(session, selection)
+    assert [call[0] for call in cli.calls] == ["session", "invoke", "session"]
+    _assert_portable(fault.value, private)
