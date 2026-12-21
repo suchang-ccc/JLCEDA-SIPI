@@ -30,7 +30,7 @@ else:
 
 ## 文件、端口与单位
 
-- 此处注册的 v1 文档均为 `version: "1.0"`；未知版本、未知字段、NaN 和 Infinity 不接受。新类型可省略有 Python 默认值的字段，通过 `to_document` 输出时这些字段会展开（如缺省 `null`、`[]`）。现有 [Snapshot v1 Schema](../schemas/snapshot-v1.schema.json) 原样保留，快照可选字段缺失时仍省略，不改成 `null`。其余注册类型用 [v1 Schema](../schemas/contracts-v1.schema.json) 或 `schema_for`；外部校验器可用总 Schema 或 `#/$defs/RawBoard` 等单一入口。下文的 `copper-witness/1` 是独立格式。Schema 不能代替业务校验。
+- 此处注册的 v1 文档均为 `version: "1.0"`；未知版本、未知字段、NaN 和 Infinity 不接受。新类型可省略有 Python 默认值的字段，通过 `to_document` 输出时这些字段会展开（如缺省 `null`、`[]`）。现有 [Snapshot v1 Schema](../schemas/snapshot-v1.schema.json) 原样保留，快照可选字段缺失时仍省略，不改成 `null`。其余注册类型用 [v1 Schema](../schemas/contracts-v1.schema.json) 或 `schema_for`；外部校验器可用总 Schema 或 `#/$defs/RawBoard` 等单一入口。下文的 `copper-witness/1` 与 `pad-center-witness/1` 是独立格式。Schema 不能代替业务校验。
 - `p` 后 `n` 是导体顺序；每腿 `from_pad → to_pad` 是 TX 到 RX，使用稳定焊盘名（位号及引脚号），不替换为图元 ID。两网和四端点必须各自不同。`segments` 按 TX→RX，`ids` 的顺序不变；同一腿图元可映射到多个区段，不能跨 P/N 复用。同一 `segments[]` 的 `id` 不可重复。
 - `RawBoard` 是未经归一化的证据。板坐标、线宽、钻孔、铺铜使用 `coordinates_unit`；层厚使用 `stack_unit`。二者可分别为 `mm`、`mil`，坐标正方向显式给出。保留图元 ID、稳定端点、层序、父覆铜与包含洞的实铺轮廓。多边形环至少三个点、末点不必重复首点；外轮廓与洞分开。`fill_status: unknown`、缺材料值或零厚介质是原始证据，不是有效参考面或已补齐叠层。实采需要编辑器版本和采集内容摘要。
 - `RawLayer.er` 保留原始有限非负数，也可为 `null` 或缺省。D01 不把铜层 `0` 占位值改成 `null`，也不把铜层的值当作介质 Dk。D04 对本次取用原始 Dk 的层调用 `validate_normalization_dk`：铜层跳过；介质层缺省、`null` 或 `0` 报 `MISSING_DK`，`0 < er < 1` 报 `INVALID_DK`，均定位至 `/layers/<索引>/er`。未使用的介质层不阻止局部归一化。没有带来源的有效补参时不得生成该截面的快照；`Snapshot.stack.er` 和 `Section.er` 仍要求有限且 ≥1。字段名、类型及版本不变。
@@ -80,11 +80,32 @@ else:
 
 D01 可显式交付附证；D02 的 A 专用脱敏见证不是此格式，也不自动迁移。D04 仍需独立可信的有效填充、极性、新鲜度、比例和坐标方向等证据；此附证不能补 `RawPour.fills`、消除 `UNKNOWN_PLANE`、替代人工确认或推进验收。D04、K04/K05 不读附证时保持现有行为。任何将此格式提升到可信实铜或支持内电层的提案，须另列兼容版本、证据与回归，不放宽首版。
 
+## 独立的焊盘中心附证：`pad-center-witness/1`
+
+使用[独立 Schema](../schemas/pad-center-witness-v1.schema.json)及 `from jlceda_sipi.contracts import pad_centers`。附证并列保存 API 观测和保存文件解析出的候选坐标；`status` 固定为 `CANDIDATE_ONLY`。所有字段必填，不改写 `RawBoard` v1、`Snapshot` v1 或 `copper-witness/1`，也不注册到 v1 读写器、不自动迁移旧文件。
+
+| 接口 | 保证 |
+|---|---|
+| `pad_centers.build(raw, *, pcb_uuid, pcb_sha256, candidates_mil) -> PadCenterWitness` | 从同一 `RawBoard` 及 D01 给出的实例 `id` 到 `(Fraction, Fraction)` 映射生成冻结记录。要求恰好四个 ID，不接受浮点候选、丢位或自动补值。 |
+| `pad_centers.loads(text: str \| bytes)` / `pad_centers.from_document(document)` | 读取为冻结记录和元组，核对内部一致性；文本入口拒绝非法 UTF-8 和重复成员。 |
+| `pad_centers.dumps(witness, *, indent=2) -> str` | 检查并写出可用 UTF-8 编码的 JSON；保留十进制值与端口顺序。 |
+| `pad_centers.validate_binding(witness, raw, *, pcb_uuid, pcb_sha256) -> None` | 核对同一 `RawBoard`、所选焊盘以及调用者独立提供的 PCB UUID 与完整字节摘要。失败抛 `ContractError`；`/raw/...` 指 v1 输入，其余路径指附证。 |
+
+`kind`、`board_id`、`revision`、`editor_version`、`input_sha256` 必须与同次 `RawBoard` 相等，`raw_sha256` 复用上文 `copper.raw_sha256(raw)` 的固定配方。`pcb_uuid` 与 `pcb_sha256` 分别是所选 `DOCHEAD` 文档 UUID 和含嵌入库在内的完整 PCB 原件字节摘要，不是 v1 修订或采集投影摘要。`kind: "synthetic"` 必须保持合成身份；来源类型和外部摘要都不能由附证自身证明。
+
+首版只表达 `editor_version: "4.1.128"`、`units: "mil"`、`x_positive: "right"`、`y_positive: "up"`、`layer: "1"`（TOP）的窄子集。`pads` 恰有四行，依次是 `p.from_pad`、`p.to_pad`、`n.from_pad`、`n.to_pad`，即 P、N 两腿各按 TX→RX；每行记录实例 `id`、稳定 `endpoint` 和 `net`。实例和端点不得复用，两腿不共网。`api_center_mil` 和 `saved_center_mil` 都是 `[x,y]` 的规范十进制**字符串**：用 ASCII 数字，无指数、加号、前导零、无意义的小数末尾零或负零；整数部分最多 309 位，保存候选最多 32 位小数。API 值使用已解码观测的十进制表示，必须在 `0.1 mil` 网格上；保存候选用精确有理数检验是否落入此次观测的最近网格，恰在半格边界直接拒绝。这是关联检查，不是物理尺寸容差。
+
+**通过绑定仍不证明原件来源。** 格内改写或丢掉有效小数位仍可能通过 K02 检查。D01 必须从独立锁定的同次 `RawBoard`、完整 PCB 字节、所选 UUID 和摘要重新提取候选，检查保存文件的实例、封装、引脚/网络绑定、层及投影，再用 `build` 重建并逐字段比较冻结记录。不从走线端点、设计标称或任意格内数值回填。缺独立原件、未知变换或不支持的编辑器/文件结构时保留原有阻断；不能把两份不同时的状态混拼。
+
+影响 D01 的显式生成/重验接口，以及 D02、B02 对来源的核对；D03/D04、K04/K05、V03 及旧调用者无需迁移。此格式不会替换 v1 API 观测、焊盘铜轮廓、参考面或诊断，不影响 `UNKNOWN_PLANE` 或 B02 的 1 µm 预检门槛，不承担实板验收。
+
 ## 样本及复跑
 
 [examples/contracts](../examples/contracts/) 是合成的接口夹具，数值及哈希占位符不是物理解、硬件数据或独立参考。`snapshot.missing-dk.invalid.v1.json` 是**应当拒绝**的输入；`section-result.not-converged`、`decision.insufficient`、`diff.incomparable` 和 `run.failed` 是**可读取的失败记录**。原[缩颈样本](../examples/design/neck.snapshot.json) 保持不变。
 
 [合成覆铜附证](../examples/contracts/synthetic-copper-witness.v1.json) 配套[合成 RawBoard](../examples/contracts/synthetic-copper-witness.raw-board.v1.json)，测试 UUID 是 `synthetic-pcb-doc`，PCB 摘要取字节串 `b"synthetic PCB fixture bytes\n"`，不是原生文件或实板证据。[附证回归测试](../tests/contracts/test_copper.py) 另构造错板、路径损坏、重复 ID、区域或告警缺失、自报覆盖升级等应当拒绝的反例。
+
+[合成焊盘中心附证](../examples/contracts/synthetic-pad-center-witness.v1.json) 配套[合成 RawBoard](../examples/contracts/synthetic-pad-center-witness.raw-board.v1.json)，沿用 D01 发明的 `TA`/`RA` 夹具数值；测试 UUID 为 `synthetic-pad-center-pcb`，PCB 摘要取字节串 `b"synthetic pad center PCB bytes\n"`，不是 PCB 归档。[焊盘中心回归](../tests/contracts/test_pad_centers.py) 验证旧版读取、精确十进制、半格拒绝、错绑、合成身份及 K02 无法识别的格内改写。
 
 K01 已安装时：
 

@@ -1,0 +1,53 @@
+{
+  "format": "pad-center-witness/1",
+  "kind": "synthetic",
+  "board_id": "synthetic-witness-焊盘",
+  "revision": "synthetic-pad-center-01",
+  "editor_version": "4.1.128",
+  "input_sha256": "71332e8a5fdbe932c3baea0c27b32246598412e649eec8239503ce6a0c0156e4",
+  "raw_sha256": "397e2f7ca9daba9876baf5c5588a65629465dc1ef7d05cec3373223bba4a6073",
+  "pcb_uuid": "synthetic-pad-center-pcb",
+  "pcb_sha256": "66b459d08844b28a271a548f89fd31a78123a9efe239aa57c3ed13a3138f90b4",
+  "status": "CANDIDATE_ONLY",
+  "units": "mil",
+  "x_positive": "right",
+  "y_positive": "up",
+  "pads": [
+    {
+      "role": "p.from_pad",
+      "id": "part-txlocal-plus",
+      "endpoint": "TA.1",
+      "net": "P",
+      "layer": "1",
+      "api_center_mil": ["13.2", "-6.7"],
+      "saved_center_mil": ["13.2357967", "-6.69544"]
+    },
+    {
+      "role": "p.to_pad",
+      "id": "part-rxlocal-plus",
+      "endpoint": "RA.1",
+      "net": "P",
+      "layer": "1",
+      "api_center_mil": ["45", "-6.7"],
+      "saved_center_mil": ["44.98354", "-6.69544"]
+    },
+    {
+      "role": "n.from_pad",
+      "id": "part-txlocal-minus",
+      "endpoint": "TA.2",
+      "net": "N",
+      "layer": "1",
+      "api_center_mil": ["13.2", "-12.4"],
+      "saved_center_mil": ["13.21345669", "-12.3656789"]
+    },
+    {
+      "role": "n.to_pad",
+      "id": "part-rxlocal-minus",
+      "endpoint": "RA.2",
+      "net": "N",
+      "layer": "1",
+      "api_center_mil": ["45", "-12.4"],
+      "saved_center_mil": ["44.96119999", "-12.3656789"]
+    }
+  ]
+}
