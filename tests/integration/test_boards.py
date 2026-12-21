@@ -5,7 +5,10 @@ from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 from itertools import product
 import json
+from os import utime
 from pathlib import Path
+import re
+from subprocess import CompletedProcess
 
 import pytest
 
@@ -28,6 +31,121 @@ _spec.loader.exec_module(replay)
 _g05_spec = spec_from_file_location("v03_g05_compare", _path.with_name("g05_compare.py"))
 g05 = module_from_spec(_g05_spec)
 _g05_spec.loader.exec_module(g05)
+_pad_history_spec = spec_from_file_location("v03_pad_history", _path.with_name("pad_history.py"))
+pad_history = module_from_spec(_pad_history_spec)
+_pad_history_spec.loader.exec_module(pad_history)
+
+
+@pytest.mark.parametrize("changed", tuple(pad_history._PINS))
+def test_pad_history_byte_checks_all_inputs_before_executing_any(tmp_path, capsys, monkeypatch, changed):
+    inputs = {name: f"unpinned-script-or-data-TEST_DOUBLE:{name}\n".encode() for name in pad_history._PINS}
+    pins = {name: sha256(data).hexdigest() for name, data in inputs.items()}
+    monkeypatch.setattr(pad_history, "_PINS", pins)
+    monkeypatch.setattr(pad_history, "_exercise", lambda *_: pytest.fail("unverified B02 directory reached execution"))
+    for name, data in inputs.items():
+        (tmp_path / name).write_bytes(data if name != changed else data.replace(b"\n", b"\r\n"))
+    assert pad_history.main(["--b-dir", str(tmp_path)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"{pad_history.TEST_DOUBLE}: {changed}: unexpected B02 input SHA-256\n"
+
+
+@pytest.fixture
+def golden_pad_delta_test_double():
+    # Decimal pencil checks of the authored synthetic placements and the
+    # independently specified manual offsets. No B02 executable or product result.
+    return (
+        "PAD_DELTA_NM B0 P_from api_minus_manual=(+1260,+1260) saved_minus_manual=(+117,+117) saved_minus_api=(-1143,-1143)\n"
+        "PAD_DELTA_NM B0 P_to api_minus_manual=(+1143,+950) saved_minus_manual=(+0,+315) saved_minus_api=(-1143,-635)\n"
+        "PAD_DELTA_NM B0 N_from api_minus_manual=(+635,+1510) saved_minus_manual=(-254,+367) saved_minus_api=(-889,-1143)\n"
+        "PAD_DELTA_NM B0 N_to api_minus_manual=(+763,+635) saved_minus_manual=(-126,+0) saved_minus_api=(-889,-635)\n"
+        "PAD_DELTA_NM Bwrong P_from api_minus_manual=(+940,+760) saved_minus_manual=(+305.0254,+252) saved_minus_api=(-634.9746,-508)\n"
+        "PAD_DELTA_NM Bwrong P_to api_minus_manual=(+1360,+1760) saved_minus_manual=(+1487,+2014) saved_minus_api=(+127,+254)\n"
+        "PAD_DELTA_NM Bwrong N_from api_minus_manual=(+2210,+360) saved_minus_manual=(+1829.0254,-148) saved_minus_api=(-380.9746,-508)\n"
+        "PAD_DELTA_NM Bwrong N_to api_minus_manual=(+1940,+2210) saved_minus_manual=(+2321,+2464) saved_minus_api=(+381,+254)\n"
+        "PAD_DELTA_NM B1 P_from api_minus_manual=(+460,+2125) saved_minus_manual=(+587,+2125) saved_minus_api=(+127,+0)\n"
+        "PAD_DELTA_NM B1 P_to api_minus_manual=(+810,+625) saved_minus_manual=(-206,+371) saved_minus_api=(-1016,-254)\n"
+        "PAD_DELTA_NM B1 N_from api_minus_manual=(+510,+1806) saved_minus_manual=(+891,+1806) saved_minus_api=(+381,+0)\n"
+        "PAD_DELTA_NM B1 N_to api_minus_manual=(+1139.99999,+1514) saved_minus_manual=(+377.99999,+1260) saved_minus_api=(-762,-254)\n"
+    )
+
+
+def test_pad_history_expected_decimal_rows_match_independent_pencil_checks(golden_pad_delta_test_double):
+    design_centers_test_double = {"centerlines": {
+        "x_breakpoints_nm": [5_000_000, 25_000_000, 35_000_000, 65_000_000],
+        "p": {"y_nm": 5_127_000}, "n": {"y_nm": 4_873_000},
+    }}
+    assert pad_history._expected_output(design_centers_test_double) == golden_pad_delta_test_double
+
+
+def test_pad_history_checker_rejects_every_swapped_sign_and_invalid_row(golden_pad_delta_test_double):
+    expected = golden_pad_delta_test_double
+    result = CompletedProcess([], 2, expected, pad_history._BLOCKED + "\n")
+    pad_history._check_output(result, "fixture-test-double", expected, ())
+    fields = list(re.finditer(r"[+-][0-9]+(?:\.[0-9]+)?", expected))
+    assert len(fields) == 72
+    for item in fields:
+        i = item.start()
+        altered = expected[:i] + ("+" if expected[i] == "-" else "-") + expected[i + 1:]
+        with pytest.raises(pad_history.PadHistoryError, match="incorrect directed nm rows"):
+            pad_history._check_output(CompletedProcess([], 2, altered, result.stderr), "fixture-test-double", expected, ())
+    rows = expected.splitlines(keepends=True)
+    mutants = (
+        "".join(rows[:-1]), "".join((rows[1], rows[0], *rows[2:])), "".join((rows[0], *rows)),
+        expected.replace("Bwrong", "B0", 1), expected.replace("P_from", "P_to", 1),
+        expected.replace("PAD_DELTA_NM", "PAD_DELTA_UM", 1),
+        expected.replace("+305.0254", "+305", 1), expected.replace("+0,+315", "+0.0,+315", 1),
+    )
+    for altered in mutants:
+        with pytest.raises(pad_history.PadHistoryError, match="incorrect directed nm rows"):
+            pad_history._check_output(CompletedProcess([], 2, altered, result.stderr), "fixture-test-double", expected, ())
+
+
+def test_pad_history_checker_rejects_redaction_or_blocker_regressions(golden_pad_delta_test_double):
+    final = pad_history._BLOCKED + "\n"
+    one_line = golden_pad_delta_test_double.splitlines(keepends=True)[0]
+    need_plane = ("B1 - UNKNOWN_PLANE",)
+    pad_history._check_output(CompletedProcess([], 2, "", "B1 - UNKNOWN_PLANE\n" + final), "fixture", "", need_plane)
+    for result, message in (
+        (CompletedProcess([], 0, "", final), "expected a blocked B02 invocation"),
+        (CompletedProcess([], 2, "", final), "expected B02 blocker missing"),
+        (CompletedProcess([], 2, one_line, "B1 - UNKNOWN_PLANE\n" + final), "output when redacted"),
+        (CompletedProcess([], 2, "", "B1 - UNKNOWN_PLANE\n" + one_line + final), "unredacted"),
+        (CompletedProcess([], 2, "", "B1 - UNKNOWN_PLANE\nB1 C:/invented-private-source LEAKED\n" + final), "unredacted"),
+    ):
+        with pytest.raises(pad_history.PadHistoryError, match=message):
+            pad_history._check_output(result, "fixture", "", need_plane)
+
+
+def test_pad_history_checker_rejects_missing_extra_or_duplicate_candidate_blockers():
+    first = "B0:12 P_from_pad_center CAPTURE_SAVED_PAD_CENTER_MISMATCH"
+    second = "B1:19 N_to_pad_center CAPTURE_SAVED_PAD_CENTER_MISMATCH"
+    unrelated = "B0:19 N_to_pad_center CAPTURE_SAVED_PAD_CENTER_MISMATCH"
+
+    def check(lines):
+        result = CompletedProcess([], 2, "", "\n".join((*lines, pad_history._BLOCKED, "")))
+        pad_history._check_output(result, "fixture", "", (first, second))
+
+    check((first, second))
+    with pytest.raises(pad_history.PadHistoryError, match="expected B02 blocker missing"):
+        check((first,))
+    for extra in (unrelated, second):
+        with pytest.raises(pad_history.PadHistoryError, match="unexpected or unredacted"):
+            check((first, second, extra))
+
+
+def test_pad_history_inventory_detects_metadata_only_and_byte_only_writes(tmp_path):
+    entry = tmp_path / "input-TEST_DOUBLE.bin"
+    entry.write_bytes(b"fixture only")
+    original = pad_history._inventory(tmp_path)
+    info = entry.stat()
+    utime(entry, ns=(info.st_atime_ns, info.st_mtime_ns - 2_000_000_000))
+    assert pad_history._inventory(tmp_path) != original
+    entry.write_bytes(b"edited fixture")
+    utime(entry, ns=(info.st_atime_ns, info.st_mtime_ns))
+    state = pad_history._inventory(tmp_path)
+    assert state[entry.name][0] == original[entry.name][0]
+    assert state[entry.name][1] != original[entry.name][1]
 
 
 def test_preflight_never_reserves_existing_or_input_directories(tmp_path):
