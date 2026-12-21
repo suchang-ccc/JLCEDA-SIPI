@@ -2,12 +2,14 @@
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 import json
 from math import isfinite
 from ntpath import isreserved
 from pathlib import Path
 import re
-from typing import NoReturn
+from typing import BinaryIO, NoReturn
 from uuid import uuid4
 
 from .. import __version__, channel
@@ -17,10 +19,8 @@ from ..adapters.jlceda import (
 from ..contracts import (
     ContractError, Diagnostic, Diagnostics, MeshPolicy, RawBoard, Response, Run, RunRef, RunStatus,
     Section, SectionResult, SectionStatus, Selection, Setup, Snapshot, SnapshotSource, Stage,
-    WorstPoint, copper, dumps, loads, to_document, validate_business,
+    WorstPoint, copper, dumps, from_document, loads, to_document, validate_business,
 )
-from ..field import solve
-from ..field.cache import SectionCache
 from ..geometry import normalize
 from ..storage import LoadedRun, RunWriter, StorageError, comparison_key, load_run
 
@@ -34,10 +34,25 @@ _DEFAULT_MESH = MeshPolicy(
 )
 _ADAPTER_VERSION = "d01-read-v1"
 # Exact allowlist for successful capture parents; a native witness never qualifies.
-_CAPTURE_FILES = frozenset({
-    "capture.json", "raw.json", "snapshot.json", "diagnostics.json",
+_CAPTURE_RAW_FILES = frozenset({
+    "capture.json", "raw.json", "diagnostics.json",
     "inputs/raw.json", "inputs/selection.json", "inputs/overrides.json",
 })
+_CAPTURE_FILES = _CAPTURE_RAW_FILES | {"snapshot.json"}
+_COPPER_WITNESS = "copper-witness.json"
+_UNVERIFIED_COPPER = Diagnostic(
+    Stage.NORMALIZE, "COPPER_COVERAGE_UNVERIFIED", "/pours",
+    "Native copper evidence does not certify reference-plane coverage; no snapshot was saved",
+)
+_INSPECT_BOARD_MAX = 16 * 1024**2
+_INSPECT_EXPECTED_MAX = 64 * 1024
+_INSPECT_EVIDENCE_MAX = 16 * 1024**2
+_INSPECT_METADATA_MAX = 256 * 1024
+_INSPECT_METADATA = {"manifest.json", "capture.json", "inputs/selection.json", "inputs/overrides.json"}
+_INSPECT_FILES = _CAPTURE_FILES | {_COPPER_WITNESS, "manifest.json", "run.json"}
+_INSPECT_REPLAY_REJECT = {
+    "INVALID_PLANE_CONFIRMATION", "INVALID_RETURN_BAND", "MISSING_GEOMETRY_EXTRA", "OVERRIDE_CONFLICT",
+}
 _CAPTURE_IO_CODES = frozenset({
     "PROJECT_IO", "CLI_UNAVAILABLE", "CLI_FAILED", "TIMEOUT", "INVALID_RESPONSE", "EMPTY_RESULT",
 })
@@ -131,7 +146,9 @@ def _input(state: _State, name: str, path: Path) -> bytes:
     return data
 
 
-def _object(data: bytes, pointer: str, *, code: int = 2) -> dict:
+def _object(
+    data: bytes, pointer: str, *, code: int = 2, exact_numbers: bool = False, native_integers: bool = False,
+) -> dict:
     def pairs(items):
         result = {}
         for key, value in items:
@@ -144,13 +161,18 @@ def _object(data: bytes, pointer: str, *, code: int = 2) -> dict:
         value = float(text)
         if not isfinite(value) or (
             value == 0.0 and any(c in "123456789" for c in text.lower().partition("e")[0])
+        ) or (
+            exact_numbers and Decimal(text) != Decimal(str(value))
         ):
             raise ValueError("nonrepresentable number")
         return value
 
     def integer(text):
         value = int(text)
-        if not isfinite(value):
+        if not isfinite(value) or (
+            exact_numbers and not native_integers
+            and (value != float(value) or Decimal(value) != Decimal(str(float(value))))
+        ):
             raise ValueError("nonrepresentable number")
         return value
 
@@ -162,7 +184,7 @@ def _object(data: bytes, pointer: str, *, code: int = 2) -> dict:
         # json.loads accepts lone surrogates in escaped strings; they are not
         # safe in evidence (including keys that would enter a JSON Pointer).
         json.dumps(doc, ensure_ascii=False).encode("utf-8")
-    except (ValueError, OverflowError, RecursionError):
+    except (ValueError, OverflowError, InvalidOperation, RecursionError):
         _fail(code, Stage.STRUCTURE, "INVALID_JSON_OBJECT", pointer,
               "Expected a UTF-8 JSON object without repeated members or nonrepresentable numbers")
     return doc
@@ -300,14 +322,13 @@ def capture_run(
         state.writer.write_bytes("raw.json", data)
         state.writer.write_json("capture.json", marker)
         if witness_bytes is not None:
-            state.writer.write_bytes("copper-witness.json", witness_bytes)
+            state.writer.write_bytes(_COPPER_WITNESS, witness_bytes)
         state.partial = True
         state.adapter_version = _ADAPTER_VERSION
         state.diagnostics.extend(raw.diagnostics.items)
         result = normalize(raw, options)
         if with_copper_witness and not isinstance(result, Diagnostics):
-            _fail(2, Stage.NORMALIZE, "COPPER_COVERAGE_UNVERIFIED", "/pours",
-                  "Native copper evidence does not certify reference-plane coverage; no snapshot was saved")
+            raise _Failure(2, Diagnostics((_UNVERIFIED_COPPER,)))
         snapshot = _normalized(result)
         snapshot_document = to_document(snapshot)
         state.writer.write_json("snapshot.json", snapshot_document)
@@ -320,36 +341,42 @@ def _hash_string(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def _capture_parent(state: _State, path: Path) -> Snapshot:
-    def reject() -> NoReturn:
-        _fail(3, Stage.STORAGE, "INVALID_CAPTURE_PARENT", "",
-              "Expected a verified, complete K04 live capture with matching original inputs and snapshot")
+def _reject_capture_parent() -> NoReturn:
+    _fail(3, Stage.STORAGE, "INVALID_CAPTURE_PARENT", "",
+          "Expected a verified, complete K04 live capture with matching original inputs and snapshot")
 
+
+def _capture_inputs(parent: LoadedRun, *, for_inspection: bool = False) -> tuple[dict, RawBoard, bytes]:
+    record = parent.run
+    paths = {a.path for a in record.artifacts}
+    if (record.parents or record.adapter_version != _ADAPTER_VERSION or record.scope != "selected-path"
+            or record.worst_point is not None or record.decision is not None
+            or for_inspection and record.program_version != __version__):
+        _reject_capture_parent()
+    if record.status == RunStatus.COMPLETE:
+        if paths != _CAPTURE_FILES:
+            _reject_capture_parent()
+    elif (not for_inspection or record.status != RunStatus.PARTIAL or record.comparison_key is not None
+          or paths not in (_CAPTURE_RAW_FILES, _CAPTURE_RAW_FILES | {_COPPER_WITNESS})):
+        _reject_capture_parent()
     try:
-        parent = load_run(path)
-        if (parent.run.parents or parent.run.adapter_version != _ADAPTER_VERSION
-                or parent.run.scope != "selected-path" or parent.run.worst_point is not None
-                or parent.run.decision is not None
-                or {a.path for a in parent.run.artifacts} != _CAPTURE_FILES):
-            reject()
         marker = _object(parent.read_bytes("capture.json"), "/capture", code=3)
         raw_bytes = parent.read_bytes("inputs/raw.json")
         if raw_bytes != parent.read_bytes("raw.json"):
-            reject()
-        raw = loads(RawBoard, raw_bytes)
+            _reject_capture_parent()
+        # A v1 float must preserve the archive's observed decimal value, not
+        # silently turn a more precise off-grid coordinate into one on the grid.
+        raw = (from_document(RawBoard, _object(raw_bytes, "/raw", exact_numbers=True))
+               if for_inspection else loads(RawBoard, raw_bytes))
         selected = loads(Selection, parent.read_bytes("inputs/selection.json"))
         override_bytes = parent.read_bytes("inputs/overrides.json")
-        snapshot_bytes = parent.read_bytes("snapshot.json")
-        snapshot = loads(Snapshot, snapshot_bytes)
+        if for_inspection:
+            _object(override_bytes, "/overrides", exact_numbers=True)
     except (StorageError, OSError, ContractError, RecursionError):
-        reject()
+        _reject_capture_parent()
     hashes = marker.get("before")
-    if (raw.kind != "jlceda-cli" or selected != raw.selection or selected != parent.run.selection
-            or parent.run.diagnostics.items != tuple(dict.fromkeys(raw.diagnostics.items))
+    if (raw.kind != "jlceda-cli" or selected != raw.selection or selected != record.selection
             or not all(_hash_string(value) for value in (raw.board_id, raw.revision, raw.input_sha256))
-            or selected.pair != snapshot.pair
-            or snapshot.source != SnapshotSource(raw.kind, raw.board_id, raw.revision, raw.coordinates_unit,
-                                                 raw.editor_version, raw.input_sha256)
             or set(marker) != {"version", "mode", "board_uuid", "board_file", "board_id", "revision",
                                "editor_version", "input_sha256", "before", "after"}
             or marker["version"] != "1.0" or marker["mode"] != "live"
@@ -358,15 +385,44 @@ def _capture_parent(state: _State, path: Path) -> Snapshot:
             or (marker["board_id"], marker["revision"], marker["editor_version"], marker["input_sha256"])
             != (raw.board_id, raw.revision, raw.editor_version, raw.input_sha256)
             or not isinstance(hashes, dict) or set(hashes) != {"index_sha256", "board_sha256"}
-            or not all(_hash_string(value) for value in hashes.values()) or marker["after"] != hashes
-            or parent.run.comparison_key != _capture_key(marker, _object(snapshot_bytes, "/snapshot", code=3))):
-        reject()
+            or not all(_hash_string(value) for value in hashes.values()) or marker["after"] != hashes):
+        _reject_capture_parent()
+    return marker, raw, override_bytes
+
+
+def _complete_capture_snapshot(
+    parent: LoadedRun, marker: dict, raw: RawBoard, override_bytes: bytes, *, for_inspection: bool = False,
+) -> tuple[Snapshot, bytes]:
+    try:
+        snapshot_bytes = parent.read_bytes("snapshot.json")
+        snapshot = loads(Snapshot, snapshot_bytes)
+    except (StorageError, OSError, ContractError, RecursionError):
+        _reject_capture_parent()
+    if (parent.run.diagnostics.items != tuple(dict.fromkeys(raw.diagnostics.items))
+            or raw.selection.pair != snapshot.pair
+            or snapshot.source != SnapshotSource(raw.kind, raw.board_id, raw.revision, raw.coordinates_unit,
+                                                 raw.editor_version, raw.input_sha256)):
+        _reject_capture_parent()
+    document = _object(snapshot_bytes, "/snapshot", code=3, exact_numbers=for_inspection)
+    if parent.run.comparison_key != _capture_key(marker, document):
+        _reject_capture_parent()
     # K03 hashes establish file integrity, not that a snapshot was derived
-    # from those raw inputs. Recheck D04 offline and compare after the same
-    # v1 SI/mm round trip. This never touches the project or calls the editor.
+    # from those raw inputs. Recheck D04 offline; analysis compares after the
+    # v1 SI/mm round trip, and inspection also disallows changes hidden by it.
+    # This never touches the project or calls the editor.
     reconstructed = _normalized(replay_normalization(raw, override_bytes), rejected_code=3)
-    if loads(Snapshot, dumps(reconstructed)) != snapshot:
-        reject()
+    if (loads(Snapshot, dumps(reconstructed)) != snapshot
+            or for_inspection and to_document(reconstructed) != document):
+        _reject_capture_parent()
+    return snapshot, snapshot_bytes
+
+
+def _capture_parent(state: _State, path: Path) -> Snapshot:
+    try:
+        parent = load_run(path)
+    except (StorageError, OSError, ContractError, RecursionError):
+        _reject_capture_parent()
+    snapshot, snapshot_bytes = _complete_capture_snapshot(parent, *_capture_inputs(parent))
     state.parents = (parent.ref,)
     state.adapter_version = parent.run.adapter_version
     state.diagnostics.extend(parent.run.diagnostics.items)
@@ -374,7 +430,167 @@ def _capture_parent(state: _State, path: Path) -> Snapshot:
     return snapshot
 
 
+def _inspect_local(path: Path) -> None:
+    if path.drive.startswith("\\\\") or path.is_symlink() or path.is_junction():
+        raise ValueError("Expected local, unlinked evidence")
+
+
+def _inspect_file(path: Path, limit: int) -> None:
+    _inspect_local(path)
+    if not path.is_file():
+        raise ValueError("Expected a regular evidence file")
+    info = path.stat()
+    if info.st_nlink != 1 or not 0 < info.st_size <= limit:
+        raise ValueError("Unexpected evidence link or size")
+
+
+def _inspect_layout(directory: Path) -> Path:
+    # Constrain reads before calling K03; it does the actual integrity checks.
+    # Empty or unexpected directories also do not belong in this K04 role.
+    _inspect_local(directory)
+    directory = directory.resolve(strict=True)
+    _inspect_local(directory)
+    inputs = directory / "inputs"
+    _inspect_local(inputs)
+    for folder in (directory, inputs):
+        for path in folder.iterdir():
+            if path == inputs:
+                continue
+            name = path.relative_to(directory).as_posix()
+            if name not in _INSPECT_FILES:
+                raise ValueError("Unexpected capture entry")
+            _inspect_file(path, _INSPECT_METADATA_MAX if name in _INSPECT_METADATA else _INSPECT_EVIDENCE_MAX)
+    return directory
+
+
+def _inspect_partial(
+    capture: LoadedRun, marker: dict, raw: RawBoard, override_bytes: bytes,
+) -> copper.CopperWitness | None:
+    witness = None
+    if any(a.path == _COPPER_WITNESS for a in capture.run.artifacts):
+        # This K02 format retains integers instead of binding them to float
+        # as RawBoard does. Reject hidden rounding of edited decimal tokens
+        # in the attachment, not equivalent spelling (e.g. 1.50 for 1.5).
+        document = _object(capture.read_bytes(_COPPER_WITNESS), "/copper-witness",
+                           exact_numbers=True, native_integers=True)
+        witness = copper.from_document(document)
+        copper.validate_binding(
+            witness, raw, pcb_uuid=marker["board_uuid"], pcb_sha256=marker["before"]["board_sha256"],
+        )
+    recomputed = replay_normalization(raw, override_bytes)
+    if isinstance(recomputed, Diagnostics):
+        if not recomputed.blocking or any(
+            item.path == "/overrides" or item.path.startswith("/overrides/") or item.code in _INSPECT_REPLAY_REJECT
+            for item in recomputed.items
+        ):
+            _reject_capture_parent()
+        issues = recomputed.items
+    elif witness is not None and isinstance(recomputed, Snapshot):
+        # Same no-snapshot guard used at capture; it does not certify coverage.
+        issues = (_UNVERIFIED_COPPER,)
+    else:
+        _reject_capture_parent()
+    if capture.run.diagnostics.items != tuple(dict.fromkeys((*raw.diagnostics.items, *issues))):
+        _reject_capture_parent()
+    return witness
+
+
+def inspect_pads(
+    *, capture: Path, manifest_sha256: str, pcb_input: BinaryIO | None, expected: Path | None = None,
+) -> bytes:
+    """Return only candidate JSON from one independently pinned offline capture."""
+    if not _hash_string(manifest_sha256):
+        _fail(2, Stage.STRUCTURE, "INVALID_MANIFEST_PIN", "",
+              "Supply a lowercase manifest SHA-256 obtained independently")
+    try:
+        from ..adapters.jlceda import verify_copper_source, verify_pad_center_source
+        from ..contracts import pad_centers
+    except ImportError:
+        _fail(3, Stage.CAPTURE, "PAD_INSPECTION_UNAVAILABLE", "",
+              "Offline pad inspection requires the installed D01 verifier and K02 pad-center contract")
+
+    try:
+        capture = _inspect_layout(capture)
+        with (capture / "manifest.json").open("rb") as stream:
+            manifest = stream.read(_INSPECT_METADATA_MAX + 1)
+        pin_matches = (len(manifest) <= _INSPECT_METADATA_MAX
+                       and sha256(manifest).hexdigest() == manifest_sha256)
+    except (OSError, ValueError, RuntimeError):
+        _fail(3, Stage.STORAGE, "INVALID_CAPTURE_ARCHIVE", "",
+              "Capture archive must be a published local K04 run of supported layout and size")
+    if not pin_matches:
+        _fail(2, Stage.STORAGE, "MANIFEST_PIN_MISMATCH", "",
+              "Capture manifest does not match the independently obtained SHA-256")
+    try:
+        archived = load_run(capture, allow_incomplete=True)
+        if archived.manifest_sha256 != manifest_sha256:
+            _reject_capture_parent()
+        marker, raw, options = _capture_inputs(archived, for_inspection=True)
+        copper_witness = None
+        if archived.run.status == RunStatus.COMPLETE:
+            _complete_capture_snapshot(archived, marker, raw, options, for_inspection=True)
+        else:
+            copper_witness = _inspect_partial(archived, marker, raw, options)
+        raw_sha256 = copper.raw_sha256(raw)
+    except (_Failure, ValueError, OSError, RuntimeError, OverflowError):
+        _fail(3, Stage.STORAGE, "INVALID_CAPTURE_ARCHIVE", "",
+              "Capture archive failed K03 integrity or K04 provenance and replay checks")
+
+    if pcb_input is None or pcb_input.isatty():
+        _fail(2, Stage.CAPTURE, "BINARY_PCB_REQUIRED", "", "Pipe original PCB bytes to binary stdin")
+    try:
+        pcb_bytes = pcb_input.read(_INSPECT_BOARD_MAX + 1)
+    except (OSError, ValueError):
+        _fail(3, Stage.CAPTURE, "PCB_INPUT_IO", "", "Cannot read original PCB bytes from stdin")
+    if type(pcb_bytes) is not bytes or not 0 < len(pcb_bytes) <= _INSPECT_BOARD_MAX:
+        _fail(2, Stage.CAPTURE, "INVALID_PCB_INPUT_SIZE", "",
+              "Expected nonempty original PCB bytes of at most 16 MiB on stdin")
+    pcb_uuid, pcb_sha256 = marker["board_uuid"], marker["before"]["board_sha256"]
+    if sha256(pcb_bytes).hexdigest() != pcb_sha256:
+        _fail(2, Stage.CAPTURE, "PCB_BINDING_MISMATCH", "",
+              "Original PCB bytes do not match the locked capture")
+    pins = {"pcb_uuid": pcb_uuid, "pcb_sha256": pcb_sha256, "raw_sha256": raw_sha256}
+    if copper_witness is not None:
+        # D01 re-extracts and binds the complete native cache payload, comparing
+        # the K02 int/float encoding and ordered geometry. Its native float64
+        # comparison establishes neither arbitrary decimal exactness nor coverage.
+        try:
+            verify_copper_source(pcb_bytes, raw, **pins, expected=copper_witness)
+        except ContractError:
+            _fail(2, Stage.CAPTURE, "INVALID_COPPER_SOURCE", "",
+                  "Native copper witness does not match the locked PCB")
+
+    expected_witness = None
+    if expected is not None:
+        try:
+            _inspect_file(expected, _INSPECT_EXPECTED_MAX)
+            with expected.open("rb") as stream:
+                expected_bytes = stream.read(_INSPECT_EXPECTED_MAX + 1)
+            if not 0 < len(expected_bytes) <= _INSPECT_EXPECTED_MAX:
+                raise ValueError("Unexpected expected witness size")
+            expected_witness = pad_centers.loads(expected_bytes)
+        except (OSError, ValueError, RuntimeError):
+            _fail(2, Stage.STRUCTURE, "INVALID_EXPECTED_WITNESS", "",
+                  "Expected a local pad-center witness JSON file of at most 64 KiB")
+    try:
+        witness = verify_pad_center_source(pcb_bytes, raw, **pins, expected=expected_witness)
+        pad_centers.validate_binding(witness, raw, pcb_uuid=pcb_uuid, pcb_sha256=pcb_sha256)
+        return (pad_centers.dumps(witness) + "\n").encode("utf-8")
+    except ContractError:
+        _fail(2, Stage.CAPTURE, "INVALID_PAD_CENTER_SOURCE", "",
+              "Independent pad-center source verification rejected the PCB or expected witness")
+
+
+def solve(section: Section, mesh: MeshPolicy, **kwargs) -> SectionResult:
+    # Keep solver imports out of capture and pad inspection.
+    from ..field import solve as solve_section
+
+    return solve_section(section, mesh, **kwargs)
+
+
 def _solve_path(state: _State, snapshot: Snapshot, mesh: MeshPolicy) -> dict[str, SectionResult]:
+    from ..field.cache import SectionCache
+
     stack = snapshot.stack
     cache = SectionCache()
     unique: dict[Section, SectionResult] = {}

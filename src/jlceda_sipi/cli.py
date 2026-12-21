@@ -9,6 +9,52 @@ import sys
 from . import __version__
 
 
+class _Parser(argparse.ArgumentParser):
+    def __init__(self, *args, redact_errors=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.redact_errors = redact_errors
+
+    def error(self, message):
+        super().error("invalid arguments; see --help" if self.redact_errors else message)
+
+
+class _Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error("duplicate option")
+        setattr(namespace, self.dest, True if self.nargs == 0 else values)
+
+
+def _inspect_pads(args: argparse.Namespace) -> int:
+    def reject(code, message):
+        print(f"jlcsipi inspect-pads: error: {message}", file=sys.stderr)
+        return code
+
+    try:
+        from .pipeline.analysis import _Failure, inspect_pads
+    except ImportError:
+        return reject(3, "Offline pad inspection is not available in this installation")
+    try:
+        payload = inspect_pads(
+            capture=args.capture, manifest_sha256=args.manifest_sha256,
+            pcb_input=getattr(sys.stdin, "buffer", None), expected=args.expected,
+        )
+    except _Failure as exc:
+        # This operation exposes only fixed messages, never the original diagnostics.
+        return reject(exc.exit_code, exc.diagnostics.items[0].message)
+    except KeyboardInterrupt:
+        return reject(130, "Interrupted")
+    except Exception:
+        # Do not print an unexpected exception or traceback containing local evidence.
+        return reject(3, "Unexpected offline pad inspection failure")
+    try:
+        sys.stdout.buffer.write(payload)
+        sys.stdout.buffer.flush()
+    except (AttributeError, OSError, ValueError):
+        return reject(3, "Cannot emit UTF-8 witness on stdout")
+    return 0
+
+
 def _outputs(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--out", type=Path, required=True, help="New run directory (never overwritten)")
     parser.add_argument("--source-root", type=Path, action="append", default=[],
@@ -16,7 +62,7 @@ def _outputs(parser: argparse.ArgumentParser) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="jlcsipi",
         description="JLCEDA-SIPI differential channel tool.",
         allow_abbrev=False,
@@ -38,6 +84,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     capture.add_argument("--with-copper-witness", action="store_true",
                          help="Save copper-witness.json as evidence only; does not certify coverage or produce a snapshot")
     _outputs(capture)
+
+    inspect = commands.add_parser(
+        "inspect-pads", help="Verify saved PCB pad-center candidates offline",
+        description="Emit only the independent pad-center witness on stdout (UTF-8 JSON). "
+                    "Rechecks any native copper attachment without certifying effective copper. "
+                    "Does not modify the capture, read an editor session or qualify a board.",
+        epilog="Obtain the manifest SHA-256 independently from the trusted capture producer or "
+               "archive record; hashing the same untrusted directory does not authenticate it. "
+               "Pipe the original, unmodified PCB bytes to stdin in binary mode.",
+        allow_abbrev=False, redact_errors=True,
+    )
+    inspect.add_argument("--capture", action=_Once, type=Path, required=True, help="Published K04 capture directory")
+    inspect.add_argument("--manifest-sha256", action=_Once, required=True, metavar="SHA",
+                         help="Independently obtained lowercase SHA-256 of the original manifest bytes")
+    inspect.add_argument("--source-pcb-stdin", action=_Once, nargs=0, required=True,
+                         help="Explicitly read original PCB bytes from binary stdin (max 16 MiB)")
+    inspect.add_argument("--expected", action=_Once, type=Path, metavar="FILE",
+                         help="Optional independent pad-center witness to check (max 64 KiB)")
+
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "inspect-pads":
+        # Parse this subcommand separately so argparse doesn't echo unknown input on error.
+        return _inspect_pads(inspect.parse_args(argv[1:]))
 
     analyze = commands.add_parser(
         "analyze", help="Solve a supported path offline and publish its evidence",
