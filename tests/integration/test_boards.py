@@ -1,5 +1,6 @@
 """Default V03 tests exercise the verifier, not an unmerged product CLI."""
 
+import builtins
 from dataclasses import replace
 from fractions import Fraction
 from hashlib import sha256
@@ -9,10 +10,11 @@ import json
 from os import utime
 from pathlib import Path
 import re
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 
 import pytest
 
+from jlceda_sipi import contracts
 from jlceda_sipi.adapters.jlceda import _project as d01_project
 from jlceda_sipi.channel.eye import evaluate_eye
 from jlceda_sipi.contracts import (
@@ -49,6 +51,198 @@ def test_pad_history_byte_checks_all_inputs_before_executing_any(tmp_path, capsy
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == f"{pad_history.TEST_DOUBLE}: {changed}: unexpected B02 input SHA-256\n"
+
+
+_REDACTED_TEST_DOUBLE = r"C:\fixture-only-private\do-not-copy.txt " + "3" * 64
+
+
+@pytest.fixture
+def pinned_pad_history_test_double(tmp_path, monkeypatch):
+    b_dir = tmp_path / "pinned-input-TEST_DOUBLE"
+    b_dir.mkdir()
+    inputs = dict.fromkeys(pad_history._PINS, b"fixed bytes TEST_DOUBLE\n")
+    inputs["design.v1.json"] = b'{"mode":"TEST_DOUBLE"}\n'
+    for name, data in inputs.items():
+        (b_dir / name).write_bytes(data)
+    monkeypatch.setattr(pad_history, "_PINS", {name: sha256(data).hexdigest() for name, data in inputs.items()})
+    return b_dir
+
+
+def check_pad_history_failure(b_dir, capsys, *messages):
+    assert pad_history.main(["--b-dir", str(b_dir)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "".join(f"{pad_history.TEST_DOUBLE}: {message}\n" for message in messages)
+
+
+@pytest.mark.parametrize(("fault", "messages", "steps"), (
+    ("create", ("temp-create/io-failed",), ["create"]),
+    ("body", ("fixture-manifest/operation-failed",), ["create", "body", "cleanup"]),
+    ("cleanup", ("temp-cleanup/io-failed",), ["create", "body", "cleanup"]),
+    ("body-and-cleanup", ("fixture-manifest/operation-failed", "temp-cleanup/io-failed"),
+     ["create", "body", "cleanup"]),
+))
+def test_pad_history_temp_lifecycle_reports_each_failure_once(
+    fault, messages, steps, pinned_pad_history_test_double, tmp_path, monkeypatch, capsys,
+):
+    observed, created = [], []
+    real_directory = pad_history.TemporaryDirectory
+
+    class UnformattableBodyFailureTestDouble(RuntimeError):
+        def __str__(self):
+            pytest.fail("read a raw exception message instead of emitting a fixed category")
+
+    class TemporaryDirectoryFailureTestDouble:
+        def __init__(self, *, prefix):
+            observed.append("create")
+            if fault == "create":
+                raise PermissionError(_REDACTED_TEST_DOUBLE)
+            self.real = real_directory(prefix=prefix, dir=tmp_path)
+            self.name = self.real.name
+            created.append(Path(self.name))
+
+        def cleanup(self):
+            observed.append("cleanup")
+            self.real.cleanup()
+            if fault in {"cleanup", "body-and-cleanup"}:
+                # Inject a failure after real cleanup so the test leaves no residue.
+                raise PermissionError(_REDACTED_TEST_DOUBLE)
+
+    def exercise_failure_test_double(root, _inputs):
+        observed.append("body")
+        (root / "fixture-only.bin").write_bytes(b"TEST_DOUBLE")
+        if fault in {"body", "body-and-cleanup"}:
+            raise UnformattableBodyFailureTestDouble(_REDACTED_TEST_DOUBLE)
+        return {"not_a_real_summary": True}
+
+    monkeypatch.setattr(pad_history, "TemporaryDirectory", TemporaryDirectoryFailureTestDouble)
+    monkeypatch.setattr(pad_history, "_exercise", exercise_failure_test_double)
+    check_pad_history_failure(pinned_pad_history_test_double, capsys, *messages)
+    assert observed == steps
+    assert all(not directory.exists() for directory in created)
+
+
+@pytest.mark.parametrize(("fault", "message"), (
+    ("dependency", "dependencies/missing-dependency"),
+    ("archive", "fixture-manifest/io-failed [B0]"),
+))
+def test_pad_history_distinguishes_missing_dependency_from_fixture_io(
+    fault, message, pinned_pad_history_test_double, monkeypatch, capsys,
+):
+    real_import = builtins.__import__
+    calls = []
+
+    def missing_dependency_test_double(name, *args, **kwargs):
+        if name == "jlceda_sipi.adapters.jlceda._project":
+            calls.append("dependency")
+            raise ModuleNotFoundError(_REDACTED_TEST_DOUBLE, name=_REDACTED_TEST_DOUBLE)
+        return real_import(name, *args, **kwargs)
+
+    def fixture_io_failure_test_double(_root, _design, _form, case, *, variant):
+        assert (case, variant) == ("B0", None)
+        calls.append("archive")
+        raise OSError(5, _REDACTED_TEST_DOUBLE, _REDACTED_TEST_DOUBLE)
+
+    if fault == "dependency":
+        monkeypatch.setattr(builtins, "__import__", missing_dependency_test_double)
+    else:
+        # The V03 checkout need not contain the later pad witness contract.
+        # The injected I/O fault must stop before this unused stand-in is called.
+        pad_centers_import_only_test_double = object()
+        monkeypatch.setattr(contracts, "pad_centers", pad_centers_import_only_test_double, raising=False)
+    monkeypatch.setattr(pad_history, "_archive", fixture_io_failure_test_double)
+    check_pad_history_failure(pinned_pad_history_test_double, capsys, message)
+    assert calls == [fault]
+
+
+@pytest.mark.parametrize(("fault", "message", "calls"), (
+    ("inventory-before", "inventory-before/io-failed [legacy-redacted]", ["inventory"]),
+    ("start", "checker/start-failed [legacy-redacted]", ["inventory", "checker"]),
+    ("timeout", "checker/timeout-45s [legacy-redacted]", ["inventory", "checker"]),
+    ("stdout-decode", "checker/decode-failed [legacy-redacted]", ["inventory", "checker"]),
+    ("stderr-decode", "checker/decode-failed [legacy-redacted]", ["inventory", "checker"]),
+    ("inventory-after", "inventory-after/io-failed [legacy-redacted]", ["inventory", "checker", "inventory"]),
+    ("inventory-changed", "inventory-after/changed [legacy-redacted]: temporary input data or modification time changed",
+     ["inventory", "checker", "inventory"]),
+    ("result", "result-check/mismatch [legacy-redacted]: incorrect directed nm rows or output when redacted",
+     ["inventory", "checker", "inventory"]),
+))
+def test_pad_history_checker_failure_is_fixed_and_never_retried(
+    fault, message, calls, pinned_pad_history_test_double, monkeypatch, capsys,
+):
+    observed, roots = [], []
+    real_inventory = pad_history._inventory
+    poison = _REDACTED_TEST_DOUBLE.encode("ascii")
+
+    def inventory_failure_test_double(root):
+        observed.append("inventory")
+        requested = "inventory-before" if observed.count("inventory") == 1 else "inventory-after"
+        if fault == requested:
+            raise OSError(5, _REDACTED_TEST_DOUBLE, _REDACTED_TEST_DOUBLE)
+        return real_inventory(root)
+
+    def checker_process_failure_test_double(command, **kwargs):
+        observed.append("checker")
+        assert kwargs["timeout"] == 45 and kwargs["capture_output"] and not kwargs["check"]
+        assert not {"encoding", "text", "universal_newlines"} & kwargs.keys()
+        if fault == "start":
+            raise FileNotFoundError(2, _REDACTED_TEST_DOUBLE, _REDACTED_TEST_DOUBLE)
+        if fault == "timeout":
+            raise TimeoutExpired(command, 45, output=poison, stderr=poison)
+        if fault == "inventory-changed":
+            (kwargs["cwd"] / "new-TEST_DOUBLE.bin").write_bytes(poison)
+        output = poison if fault == "result" else b""
+        if fault == "stdout-decode":
+            output = b"\xff" + poison
+        errors = b"\xff" + poison if fault == "stderr-decode" else (pad_history._BLOCKED + "\r\n").encode("ascii")
+        return CompletedProcess(command, 2, output, errors)
+
+    def check_once_test_double(root, _inputs):
+        roots.append(root)
+        script = root / "unexecuted-TEST_DOUBLE.py"
+        archive = pad_history._Archive(script, script, script, script, "fixture", "fixture", "fixture", "fixture")
+        return pad_history._run_check(root, "legacy-redacted", script, (archive,) * 3,
+                                      stdout="", required=(), binding=False)
+
+    monkeypatch.setattr(pad_history, "_inventory", inventory_failure_test_double)
+    monkeypatch.setattr(pad_history.subprocess, "run", checker_process_failure_test_double)
+    monkeypatch.setattr(pad_history, "_exercise", check_once_test_double)
+    check_pad_history_failure(pinned_pad_history_test_double, capsys, message)
+    assert observed == calls and len(roots) == 1 and not roots[0].exists()
+
+
+@pytest.mark.parametrize(("fault", "message"), (
+    ("read", "external-input-recheck/pin-rejected: check_capture_history.py: cannot read pinned B02 input"),
+    ("bytes", "external-input-recheck/pin-rejected: check_capture_history.py: unexpected B02 input SHA-256"),
+    ("mtime", "external-input-recheck/changed: pinned B02 input modification time changed"),
+))
+def test_pad_history_external_pin_recheck_is_distinct_from_initial_pin(
+    fault, message, pinned_pad_history_test_double, monkeypatch, capsys,
+):
+    target = pinned_pad_history_test_double / "check_capture_history.py"
+    roots, reads = [], []
+    original_open = Path.open
+
+    def source_read_failure_test_double(path, mode="r", *args, **kwargs):
+        if path == target and mode == "rb":
+            reads.append(path)
+            if roots and fault == "read":
+                raise PermissionError(13, _REDACTED_TEST_DOUBLE, _REDACTED_TEST_DOUBLE)
+        return original_open(path, mode, *args, **kwargs)
+
+    def source_change_test_double(root, _inputs):
+        roots.append(root)
+        if fault == "bytes":
+            target.write_bytes(b"changed TEST_DOUBLE")
+        if fault == "mtime":
+            info = target.stat()
+            utime(target, ns=(info.st_atime_ns, info.st_mtime_ns - 2_000_000_000))
+        return {"not_a_real_summary": True}
+
+    monkeypatch.setattr(Path, "open", source_read_failure_test_double)
+    monkeypatch.setattr(pad_history, "_exercise", source_change_test_double)
+    check_pad_history_failure(pinned_pad_history_test_double, capsys, message)
+    assert len(reads) == 2 and len(roots) == 1 and not roots[0].exists()
 
 
 @pytest.fixture

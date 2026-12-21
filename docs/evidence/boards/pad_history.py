@@ -1,6 +1,7 @@
 """Explicit V03 offline pad-history TEST_DOUBLE; no board, editor or sign-off."""
 
 import argparse
+from contextlib import contextmanager
 import csv
 from dataclasses import replace
 from decimal import Decimal
@@ -58,10 +59,54 @@ _OFF_GRID_PADS = (
 _FILL = "L2_real_fill_ids_and_check_rectangle_coverage"
 _BLOCKED = "CAPTURE_HISTORY_BLOCKED: no approval for analysis, comparison, or acceptance."
 _B1_RAW_ONLY = "B1 - RAW_CORRESPONDENCE_ONLY: no analysis authorization."
+_CHECK_TIMEOUT_S = 45
 
 
 class PadHistoryError(ValueError):
     """A fixed, portable failure explanation; never forwards a local path or value."""
+
+    def __init__(self, reason, *, located=False):
+        super().__init__(reason)
+        self.reason = reason
+        self.located = located
+
+
+def _failure(stage, category, scenario=None, detail=None):
+    # Stage, scenario and any detail are verifier-owned constants, not input.
+    scope = f"{stage}/{category}" + (f" [{scenario}]" if scenario else "")
+    return PadHistoryError(f"{scope}: {detail}" if detail else scope, located=True)
+
+
+@contextmanager
+def _phase(stage, scenario=None, *, rejection=None):
+    try:
+        yield
+    except PadHistoryError as failure:
+        if failure.located or rejection is None:
+            raise
+        raise _failure(stage, rejection, scenario, failure.reason) from None
+    except (Exception, KeyboardInterrupt) as error:
+        # Classify without accessing the underlying message or other attributes.
+        if isinstance(error, KeyboardInterrupt):
+            category = "interrupted"
+        elif isinstance(error, ImportError):
+            category = "missing-dependency"
+        elif isinstance(error, UnicodeDecodeError):
+            category = "decode-failed"
+        elif stage == "checker" and isinstance(error, subprocess.TimeoutExpired):
+            category = f"timeout-{_CHECK_TIMEOUT_S}s"
+        elif isinstance(error, OSError):
+            category = "io-failed"
+            if stage == "checker":
+                category = ("start-failed" if isinstance(error, (FileNotFoundError, PermissionError))
+                            else "start-or-io-failed")
+        else:
+            category = "operation-failed"
+        raise _failure(stage, category, scenario) from None
+
+
+def _report_failure(failure):
+    print(f"{TEST_DOUBLE}: {failure.reason}", file=sys.stderr)
 
 
 class _Archive(NamedTuple):
@@ -375,6 +420,8 @@ def _archive(root, design, template, case, *, variant=None):
                 with BytesIO(source) as stream:
                     verified = inspect_pads(capture=run, manifest_sha256=loaded.manifest_sha256,
                                             pcb_input=stream, expected=witness_path)
+            except (ImportError, OSError, UnicodeDecodeError):
+                raise
             except Exception:
                 raise PadHistoryError("route rejection variant failed real K04/D01 source verification") from None
             if pad_centers.loads(verified) != witness:
@@ -394,23 +441,34 @@ def _run(script, archives, *, show=False, binding=True, switch=None):
         if binding:
             args.extend((f"--{role}-pad-source", archive.form_sha, archive.manifest_sha,
                          str(archive.journal), str(archive.witness)))
-    return subprocess.run(
+    result = subprocess.run(
         [sys.executable, "-I", "-B", "-X", "utf8", str(script), *args],
-        cwd=script.parent, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=45, check=False,
+        cwd=script.parent, stdin=subprocess.DEVNULL, capture_output=True, timeout=_CHECK_TIMEOUT_S, check=False,
     )
+    # Keep Windows pipe readers in binary mode: decode here on the main thread
+    # so a UTF-8 failure cannot escape through a reader thread's traceback.
+    def decode(data):
+        return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+    result.stdout = decode(result.stdout)
+    result.stderr = decode(result.stderr)
+    return result
 
 
 def _check_output(result, label, stdout, required):
+    def mismatch(detail):
+        return _failure("result-check", "mismatch", label, detail)
+
     if result.returncode != 2:
-        raise PadHistoryError(f"{label}: expected a blocked B02 invocation (2)")
+        raise mismatch("expected a blocked B02 invocation (2)")
     if result.stdout != stdout:
-        raise PadHistoryError(f"{label}: incorrect directed nm rows or output when redacted")
+        raise mismatch("incorrect directed nm rows or output when redacted")
     lines = result.stderr.splitlines()
     required = {*required, _BLOCKED}
     if not lines or lines[-1] != _BLOCKED or not required <= set(lines):
-        raise PadHistoryError(f"{label}: expected B02 blocker missing")
+        raise mismatch("expected B02 blocker missing")
     if len(lines) != len(set(lines)) or set(lines) - required:
-        raise PadHistoryError(f"{label}: unexpected or unredacted B02 diagnostics")
+        raise mismatch("unexpected or unredacted B02 diagnostics")
 
 
 def _inventory(root):
@@ -430,10 +488,24 @@ def _inventory(root):
     return state
 
 
+def _run_check(root, label, script, archives, *, stdout, required, **options):
+    with _phase("inventory-before", label, rejection="invalid-entry"):
+        before = _inventory(root)
+    with _phase("checker", label):
+        result = _run(script, archives, **options)
+    with _phase("inventory-after", label, rejection="invalid-entry"):
+        if _inventory(root) != before:
+            raise _failure("inventory-after", "changed", label, "temporary input data or modification time changed")
+    with _phase("result-check", label):
+        _check_output(result, label, stdout, required)
+        return dict(exit_code=result.returncode, delta_rows=len(result.stdout.splitlines()))
+
+
 def _exercise(root, inputs):
-    from jlceda_sipi.adapters.jlceda._project import documents
-    from jlceda_sipi.contracts import RawBoard, loads, pad_centers
-    from jlceda_sipi.storage import load_run
+    with _phase("dependencies"):
+        from jlceda_sipi.adapters.jlceda._project import documents
+        from jlceda_sipi.contracts import RawBoard, loads, pad_centers
+        from jlceda_sipi.storage import load_run
 
     staged = root / "pinned-input" / "B"
     staged.mkdir(parents=True)
@@ -441,7 +513,13 @@ def _exercise(root, inputs):
         (staged / name).write_bytes(data)
     design = json.loads(inputs["design.v1.json"])
     template = inputs["manual-observation.v1.csv"]
-    archives = tuple(_archive(root, design, template, case) for case in _CASES)
+
+    def archive(case, *, variant=None):
+        label = f"{case}-{variant}" if variant else case
+        with _phase("fixture-manifest", label, rejection="check-failed"):
+            return _archive(root, design, template, case, variant=variant)
+
+    archives = tuple(archive(case) for case in _CASES)
     if any(len({getattr(archive, attr) for archive in archives}) != len(_CASES)
            for attr in ("form_sha", "manifest_sha", "pcb_sha", "revision")):
         raise PadHistoryError("B0/Bwrong/B1 test archives must have independent pins and revisions")
@@ -482,12 +560,7 @@ def _exercise(root, inputs):
     checks = {}
 
     def run(label, *, stdout="", required, **kwargs):
-        before = _inventory(root)
-        result = _run(script, archives, **kwargs)
-        if _inventory(root) != before:
-            raise PadHistoryError(f"{label}: temporary input data or modification time changed")
-        _check_output(result, label, stdout, required)
-        checks[label] = dict(exit_code=result.returncode, delta_rows=len(result.stdout.splitlines()))
+        checks[label] = _run_check(root, label, script, archives, stdout=stdout, required=required, **kwargs)
 
     run("legacy-redacted", binding=False, required=blockers)
     for label, show, stdout in (("bound-redacted", False, ""), ("explicit-deltas", True, visible)):
@@ -530,16 +603,16 @@ def _exercise(root, inputs):
         required=(*blockers, "B1 - PAD_SOURCE_INSPECTION_FAILED", "B1 - INVALID_PAD_CENTER_SOURCE"))
 
     earlier = ordinary_blockers(_CASES[:2])
-    incomplete = _archive(root, design, template, "B1", variant="incomplete-route")
+    incomplete = archive("B1", variant="incomplete-route")
     run("incomplete-route-resealed", show=True, switch=lambda _: incomplete,
         required=(*earlier, "B1 - CAPTURE_ROUTE_SHAPE_MISMATCH", *partial_blockers("B1", plane=False)))
-    wrong_width = _archive(root, design, template, "B1", variant="wrong-width")
+    wrong_width = archive("B1", variant="wrong-width")
     run("six-line-wrong-width", show=True, switch=lambda _: wrong_width, required=(
         *blockers, field_diag("B1", "P_s2_width", "CAPTURE_WIDTH_MISMATCH"),
         field_diag("B1", "N_s2_width", "CAPTURE_WIDTH_MISMATCH"), field_diag("B1", "s2_gap", "CAPTURE_GAP_MISMATCH"),
     ))
 
-    off_grid = _archive(root, design, template, "B1", variant="off-grid")
+    off_grid = archive("B1", variant="off-grid")
     raw_only_blockers = (*earlier, *partial_blockers("B1"))
     run("off-grid-missing-witness", show=True, switch=lambda _: off_grid,
         required=(*raw_only_blockers, "B1 - PAD_SOURCE_WITNESS_FILE_INVALID"))
@@ -561,16 +634,25 @@ def main(argv=None):
     parser.add_argument("--b-dir", type=Path, required=True, help="B02 fixed review archive's examples/boards/B")
     args = parser.parse_args(argv)
     try:
-        inputs, mtimes = _read_pins(args.b_dir)
-        with TemporaryDirectory(prefix=f"{TEST_DOUBLE}-") as work:
-            summary = _exercise(Path(work), inputs)
-        if _read_pins(args.b_dir) != (inputs, mtimes):
-            raise PadHistoryError("pinned B02 input modification time changed")
-    except PadHistoryError as exc:
-        print(f"{TEST_DOUBLE}: {exc}", file=sys.stderr)
-        return 1
-    except (ImportError, OSError, ValueError, TypeError, LookupError, RuntimeError, ArithmeticError, subprocess.SubprocessError):
-        print(f"{TEST_DOUBLE}: cannot run the fixed offline control; check installed K04/D01 and geometry.", file=sys.stderr)
+        with _phase("fixed-input-pin"):
+            pinned = _read_pins(args.b_dir)
+        with _phase("temp-create"):
+            temporary = TemporaryDirectory(prefix=f"{TEST_DOUBLE}-")
+        try:
+            with _phase("fixture-manifest", rejection="check-failed"):
+                summary = _exercise(Path(temporary.name), pinned[0])
+        except PadHistoryError as failure:
+            # Report the body first; cleanup must not hide this failure.
+            _report_failure(failure)
+            return 1
+        finally:
+            with _phase("temp-cleanup"):
+                temporary.cleanup()
+        with _phase("external-input-recheck", rejection="pin-rejected"):
+            if _read_pins(args.b_dir) != pinned:
+                raise _failure("external-input-recheck", "changed", detail="pinned B02 input modification time changed")
+    except PadHistoryError as failure:
+        _report_failure(failure)
         return 1
     print(json.dumps(summary, sort_keys=True, separators=(",", ":")))
     return 0
