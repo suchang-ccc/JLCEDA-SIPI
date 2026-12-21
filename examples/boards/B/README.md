@@ -81,6 +81,26 @@ python -I -B -X utf8 examples/boards/B/test_observations.py -v
 - `COMPLETE` 档须用已安装 K04 对 `raw` 和原 `inputs/overrides.json` 字节离线重放 D04；按 v1 单位往返后，必须与归档快照逐字段相等。即便重放一致，微带的有效信号层、下参考层和网络、信号铜厚、介质距离、Dk 和涂层厚仍须与人工表的冻结值一致。有明确出处且补对的值允许保留；不自动补值。K04 原选项须明确声明 `return_band_m`（板面坐标，单位 m），覆盖冻结的 X=[4, 66] mm、Y=[4, 6] mm 矩形；仅核对走线投影不够。重新封存清单、改标 `verified` 或附上其他版快照，都不能绕过。重放缺失、失败或仍判覆铜未知或开槽时均阻断；不拿替身补生产结果。
 - 最高结果是 `REVIEW_REQUIRED`（0），只表示已保存记录相互对应。`CAPTURE_HISTORY_BLOCKED`（2）不允许分析、比较或签核；`PARTIAL` 或缺 K04 重放时，只有该版的 `raw` 对应检查无冲突才可带 `RAW_CORRESPONDENCE_ONLY`，仍退出 2。缺独立实铺观测同样阻断。K04 失败档的 `copper-witness.json` 可原样保留，只按清单核对字节，不解释或授信；其他额外附件不接收。
 
-检查不读 PCB 原件，也不能从可重算的本地摘要证明三次现场独立读取。K02 的填充多边形不带每个实铺区域 ID，不能从 `raw` 或附证自动确认人工表里的完整填充 ID；也不能用源记录中的覆盖结果代签。模板没有逐段层、有效铜和完整工况的独立结构化证据；还须人工复核层、材料、实铺、版间电气条件及源文件真实性，不能据此签 G01 或 G05。
+上述原命令不读 PCB 原件，也不能从可重算的本地摘要证明三次现场独立读取。K02 的填充多边形不带每个实铺区域 ID，不能从 `raw` 或附证自动确认人工表里的完整填充 ID；也不能用源记录中的覆盖结果代签。模板没有逐段层、有效铜和完整工况的独立结构化证据；还须人工复核层、材料、实铺、版间电气条件及源文件真实性，不能据此签 G01 或 G05。
+
+### 显式核查三版焊盘中心来源
+
+仅在获准取得三版的**同次保存 PCB 原件**后运行。需要装有 K04 离线 `inspect_pads`、D01 保存来源验证及 K02 `pad-center-witness/1` 的环境；旧安装不会用附证代替原件核验。此模式只在原命令上增加每版一次 `--*-pad-source`，三版均须提供且不能重复：
+
+```powershell
+& $k04Python -I -B -X utf8 examples/boards/B/check_capture_history.py --digest-scope pcb-bytes `
+  --b0-form "<B0.csv>" --b0-capture "<B0-capture>" `
+  --wrong-form "<Bwrong.csv>" --wrong-capture "<Bwrong-capture>" `
+  --b1-form "<B1.csv>" --b1-capture "<B1-capture>" `
+  --b0-pad-source "<B0_FORM_SHA256>" "<B0_MANIFEST_SHA256>" "<B0.epcb2>" "<B0-pad-witness.json>" `
+  --wrong-pad-source "<Bwrong_FORM_SHA256>" "<Bwrong_MANIFEST_SHA256>" "<Bwrong.epcb2>" "<Bwrong-pad-witness.json>" `
+  --b1-pad-source "<B1_FORM_SHA256>" "<B1_MANIFEST_SHA256>" "<B1.epcb2>" "<B1-pad-witness.json>"
+```
+
+每组的前两个参数是独立封存记录中**表副本整个文件字节**（含 BOM 或 CRLF）与 **K04 `manifest.json` 整个文件字节**各自的小写 SHA-256，不是表内的 PCB 摘要；不从待检目录现算摘要作为自己的核查依据。封存后即使只改 CSV 编码、或重新封存了仍可被 K03 加载的采集目录，也不会通过旧 pin。后两个参数是显式的本地 PCB 原件与外置事后焊盘附证，分别不超过 16 MiB 和 64 KiB；CSV 不超过 256 KiB，不读取网络路径、链接或非普通文件。附证不放进 K04 capture 目录。只读校验后，K04 按清单 pin 重验采集档并从该版原件独立重算；B02 再以 K02 核对结果、预期附证与同一份 raw/标记。四端和三次保存修订都绑定成功，才有整组来源差异的意义。错版、跨档、缺源、未安装依赖或附证篡改均阻断，不接受仅凭散列、附件自述或设计值重建候选。
+
+默认不输出任何差值。确需在本地排查时，可以加 `--show-pad-deltas-nm`：只有三版原件、清单、表和有向端口身份全部绑定，才一次性在 stdout 输出 12 行 `PAD_DELTA_NM`。先按 B0、Bwrong、B1 排列，每版依次 `P_from`、`P_to`、`N_from`、`N_to`。每行 `api_minus_manual=(X,Y) saved_minus_manual=(X,Y) saved_minus_api=(X,Y)`，均为带符号的精确十进制 nm（包括 `+0`），不输出原值、ID、路径或摘要。算术按 `1 mil = 25 400 nm` 且不舍入；既有逐轴 1 µm 上限含等号。API 和保存候选分别直接对照人工及冻结位置，候选还与 API 互比；候选超差报 `CAPTURE_SAVED_PAD_CENTER_MISMATCH`，原有 `CAPTURE_PAD_CENTER_MISMATCH` 不消除。
+
+几何中心超差、实铺缺失或合法的 `UNKNOWN_PLANE` `PARTIAL` 档仍可在来源完整时显示诊断差值，但依旧退出 2。没有整组可信来源时不输出任何差值行。保存候选不能替代 API、人工读数或焊盘铜轮廓；4.1.128 的支持子集使用 0.1 mil API 网格，现有冻结 B 四端位置单靠该网格不能通过 1 µm 门槛。保留不确定性，不放宽冻结值或判据，也不把此模式当作现场重读、铜信任或验收。可用 `.\.venv\Scripts\python.exe -I -B -X utf8 examples/boards/B/test_pad_sources.py -q` 运行明确具名的合成接线测试；它不运行编辑器、不解析真实 PCB，也不替代 K04 联合复核。
 
 来源与权限：本例几何、尺寸限制、预期和模板由本项目原创，仅继承 B01 A 已公开开发的名义尺度与端点约定，可随本项目公开开发资料分发。不含 A 原生工程内容、第三方库/模型、商业工具产物、私有数据或硬件结果；未来采集、分发原生工程或填写后的实测记录需另经维护者授权并脱敏。

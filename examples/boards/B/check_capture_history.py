@@ -6,12 +6,15 @@ from decimal import Decimal
 from fractions import Fraction
 from hashlib import sha256
 from importlib import import_module
+from io import BytesIO
 import json
 from math import isfinite
 from ntpath import isreserved
+import os
 from pathlib import Path
 import re
 from runpy import run_path
+import stat
 import sys
 from types import SimpleNamespace
 import warnings
@@ -40,6 +43,30 @@ _PCB_PATH = re.compile(r"pcb/[^/\\:\x00-\x1f]+[.]epcb2", re.IGNORECASE)
 _SYNTHETIC = re.compile(r"(?<![a-z0-9])(?:synthetic|fixture|test[-_ ]double)(?![a-z0-9])", re.IGNORECASE)
 _NM_PER_M = 1_000_000_000
 _REPLAY_REQUIRED = "CAPTURE_NORMALIZATION_REPLAY_REQUIRED"
+_ROLES = ("b0", "wrong", "b1")
+_PAD_SLOTS = (("P", "from"), ("P", "to"), ("N", "from"), ("N", "to"))
+_PAD_CENTER_FIELDS = {f"{side}_{port}_pad_center" for side, port in _PAD_SLOTS}
+_PAD_TOUCH_FIELDS = {f"{side}_{field}" for side in ("P", "N")
+                     for field in ("s1_primitive_id_and_endpoints", "to_pad_center")}
+_SOURCE_METADATA_MAX = 256 * 1024
+_SOURCE_WITNESS_MAX = 64 * 1024
+_SOURCE_PCB_MAX = 16 * 1024**2
+_ARCHIVE_FILES = _CAPTURE_FILES | {"snapshot.json", "copper-witness.json", "run.json", "manifest.json"}
+_ARCHIVE_METADATA = {"manifest.json", "capture.json", "inputs/selection.json", "inputs/overrides.json"}
+# Geometry problems may be diagnosed after identity is known. In particular,
+# wrong revision width/lock, layer, primitive and port identity are not exempt.
+_SOURCE_GEOMETRY_CODES = {
+    "CAPTURE_PAD_CENTER_MISMATCH", "CAPTURE_PAD_RECTANGLE_UNVERIFIED", "CAPTURE_PAD_SIZE_MISMATCH",
+    "CAPTURE_ENDPOINTS_MISMATCH", "CAPTURE_NONHORIZONTAL_LINE", "CAPTURE_GEOMETRY_UNREADABLE",
+    "CAPTURE_ROUTE_SHAPE_MISMATCH", "CAPTURE_GAP_MISMATCH", "CAPTURE_LENGTH_OR_COUNT_MISMATCH",
+    "CAPTURE_THICKNESS_MISMATCH", "CAPTURE_DK_MISMATCH",
+}
+# K04's messages, paths and arbitrary codes are not safe to forward.
+_K04_INSPECTION_CODES = {
+    "INVALID_MANIFEST_PIN", "PAD_INSPECTION_UNAVAILABLE", "INVALID_CAPTURE_ARCHIVE",
+    "MANIFEST_PIN_MISMATCH", "BINARY_PCB_REQUIRED", "PCB_INPUT_IO", "INVALID_PCB_INPUT_SIZE",
+    "PCB_BINDING_MISMATCH", "INVALID_COPPER_SOURCE", "INVALID_EXPECTED_WITNESS", "INVALID_PAD_CENTER_SOURCE",
+}
 
 
 class CaptureProblem(ValueError):
@@ -58,6 +85,91 @@ class Capture:
     @property
     def pcb_sha256(self):
         return self.marker["before"]["board_sha256"]
+
+
+@dataclass(frozen=True)
+class PadSource:
+    form_pin: str
+    manifest_pin: str
+    pcb: Path
+    witness: Path
+
+
+@dataclass(frozen=True)
+class PadDelta:
+    slot: str
+    api_minus_manual: tuple[Fraction, Fraction]
+    saved_minus_manual: tuple[Fraction, Fraction]
+    saved_minus_api: tuple[Fraction, Fraction]
+    api_mismatch: bool
+    candidate_mismatch: bool
+
+
+def _check_local_info(info, file_limit):
+    regular = stat.S_ISDIR(info.st_mode) if file_limit is None else stat.S_ISREG(info.st_mode)
+    if not regular or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError
+    if file_limit is not None and (info.st_nlink != 1 or not 0 < info.st_size <= file_limit):
+        raise ValueError
+
+
+def _local_path(path, file_limit=None):
+    if path.drive and (not path.root or not re.fullmatch(r"[A-Za-z]:", path.drive)):
+        raise ValueError
+    path = path.absolute()
+    if str(path).startswith(("\\\\", "//")) or any(
+        part == ".." or isreserved(part) for part in path.parts[1:]
+    ):
+        raise ValueError
+    if os.name == "nt":
+        from ctypes import windll
+
+        # Also reject drive letters mapped to a remote share.
+        if windll.kernel32.GetDriveTypeW(path.anchor) not in (2, 3, 5, 6):
+            raise ValueError
+    for parent in reversed(path.parents):
+        _check_local_info(parent.lstat(), None)
+    info = path.lstat()
+    _check_local_info(info, file_limit)
+    return path, info
+
+
+def _read_local_file(path, limit):
+    path, info = _local_path(path, limit)
+    with path.open("rb") as stream:
+        opened = os.fstat(stream.fileno())
+        _check_local_info(opened, limit)
+        if not os.path.samestat(info, opened):
+            raise ValueError
+        data = stream.read(limit + 1)
+    if len(data) != opened.st_size or not 0 < len(data) <= limit:
+        raise ValueError
+    return path, data
+
+
+def _pinned_capture_directory(path, manifest_pin):
+    # Bound local reads before the B02/K03 loader sees this directory. K04
+    # independently checks the exact published profile and the same pin.
+    try:
+        directory, _ = _local_path(path)
+        inputs = directory / "inputs"
+        _check_local_info(inputs.lstat(), None)
+        for folder, prefix in ((directory, ""), (inputs, "inputs/")):
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if not prefix and entry.name == "inputs":
+                        continue
+                    name = prefix + entry.name
+                    if name not in _ARCHIVE_FILES:
+                        raise ValueError
+                    limit = _SOURCE_METADATA_MAX if name in _ARCHIVE_METADATA else _SOURCE_PCB_MAX
+                    _check_local_info(os.lstat(entry.path), limit)
+        _, manifest = _read_local_file(directory / "manifest.json", _SOURCE_METADATA_MAX)
+    except (OSError, ValueError, RuntimeError):
+        raise CaptureProblem("INVALID_CAPTURE_MANIFEST") from None
+    if sha256(manifest).hexdigest() != manifest_pin:
+        raise CaptureProblem("PAD_SOURCE_MANIFEST_PIN_MISMATCH")
+    return directory
 
 
 def _json_object(data):
@@ -191,6 +303,108 @@ def _load_replay():
         return None
     replay = getattr(module, "replay_normalization", None)
     return replay if callable(replay) else None
+
+
+def _load_pad_inspection():
+    """An older install keeps the original command, but cannot diagnose pad sources."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            pipeline = import_module("jlceda_sipi.pipeline.analysis")
+            contract = import_module("jlceda_sipi.contracts.pad_centers")
+            inspect = pipeline.inspect_pads
+    except Exception:
+        return None
+    return (inspect, contract) if callable(inspect) else None
+
+
+def _source_witness(form, capture, source, inspect, contract):
+    try:
+        _, pcb_bytes = _read_local_file(source.pcb, _SOURCE_PCB_MAX)
+    except (OSError, ValueError, RuntimeError):
+        form.issue("PAD_SOURCE_PCB_FILE_INVALID")
+        return None
+    if sha256(pcb_bytes).hexdigest() != capture.pcb_sha256:
+        form.issue("PAD_SOURCE_PCB_BYTES_MISMATCH", forms.DIGEST)
+        return None
+    try:
+        expected, expected_bytes = _read_local_file(source.witness, _SOURCE_WITNESS_MAX)
+    except (OSError, ValueError, RuntimeError):
+        form.issue("PAD_SOURCE_WITNESS_FILE_INVALID")
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            # Hand K04 the exact PCB bytes hashed above, not a second read.
+            with BytesIO(pcb_bytes) as stream:
+                content = inspect(capture=capture.loaded.directory, manifest_sha256=source.manifest_pin,
+                                  pcb_input=stream, expected=expected)
+            if type(content) is not bytes or not 0 < len(content) <= _SOURCE_WITNESS_MAX:
+                raise ValueError
+            witness = contract.loads(content)
+            if witness != contract.loads(expected_bytes):
+                raise ValueError
+            # K04 re-extracts source; K02 checks that its result is tied to the
+            # very same raw/marker B02 used for route and history checks.
+            contract.validate_binding(witness, capture.raw, pcb_uuid=capture.marker["board_uuid"],
+                                      pcb_sha256=capture.pcb_sha256)
+    except Exception as exc:
+        form.issue("PAD_SOURCE_INSPECTION_FAILED")
+        diagnostics = getattr(exc, "diagnostics", None)
+        if isinstance(diagnostics, Diagnostics):
+            for code in sorted(_K04_INSPECTION_CODES.intersection(item.code for item in diagnostics.items)):
+                form.issue(code)
+        return None
+    return witness
+
+
+def _pad_deltas(form, design, witness):
+    centerlines = design["centerlines"]
+    x = centerlines["x_breakpoints_nm"]
+    signal = form.field("L1_layer_identity", "tt")[1]
+    scale = forms.UNIT_NM["mil"]
+    result = []
+    for (side, port), row in zip(_PAD_SLOTS, witness.pads, strict=True):
+        slot = f"{side}_{port}"
+        item = f"{slot}_pad_id"
+        endpoint, identity = form.field(item, "tt")
+        net, = form.field(f"{side}_net", "t")
+        if (row.role, row.endpoint, row.id, row.net) != (f"{side.lower()}.{port}_pad", endpoint, identity, net):
+            form.issue("CAPTURE_PORT_MISMATCH", item)
+            return None
+        if row.layer != signal:
+            form.issue("CAPTURE_LAYER_MISMATCH", item)
+            return None
+        manual = form.field(f"{slot}_pad_center", "cc")
+        api = tuple(Fraction(value) * scale for value in row.api_center_mil)
+        saved = tuple(Fraction(value) * scale for value in row.saved_center_mil)
+        frozen = (x[0 if port == "from" else -1], centerlines[side.lower()]["y_nm"])
+
+        def delta(left, right):
+            return tuple(a - b for a, b in zip(left, right, strict=True))
+
+        result.append(PadDelta(slot, delta(api, manual), delta(saved, manual), delta(saved, api),
+                               not forms.near(api, manual) or not forms.near(api, frozen),
+                               any(not forms.near(saved, target) for target in (manual, frozen, api))))
+    return result
+
+
+def _signed_nm(value):
+    # All inputs are exact finite decimals times an integer unit scale, so
+    # long division terminates, independently of Decimal context or float64.
+    sign = "-" if value < 0 else "+"
+    whole, rest = divmod(abs(value.numerator), value.denominator)
+    digits = []
+    while rest:
+        digit, rest = divmod(rest * 10, value.denominator)
+        digits.append(str(digit))
+    return sign + str(whole) + ("." + "".join(digits) if digits else "")
+
+
+def _delta_line(label, row):
+    fields = ("api_minus_manual", "saved_minus_manual", "saved_minus_api")
+    pairs = (f"{name}=({','.join(map(_signed_nm, getattr(row, name)))})" for name in fields)
+    return f"PAD_DELTA_NM {label} {row.slot} " + " ".join(pairs)
 
 
 def _snapshot_problems(capture):
@@ -443,14 +657,65 @@ def _route(form, raw, design):
             report("CAPTURE_LENGTH_OR_COUNT_MISMATCH", item)
 
 
+def _parse_pad_sources(args, parser):
+    groups = [getattr(args, f"{role}_pad_source") for role in _ROLES]
+    if not any(groups) and not args.show_pad_deltas_nm:
+        return None
+    if (not all(group and len(group) == 1 for group in groups)
+            or any(len(getattr(args, f"{role}_{field}")) != 1 for role in _ROLES for field in ("form", "capture"))):
+        parser.error("All three pad sources, forms and capture archives must each be specified once.")
+    sources = []
+    for ((form_pin, manifest_pin, pcb, witness),) in groups:
+        # Fixed nargs can consume an option as the final missing value.
+        # A relative filename beginning with '-' can be prefixed with './'.
+        if (not _SHA256.fullmatch(form_pin) or not _SHA256.fullmatch(manifest_pin)
+                or any(not text or text.startswith("-") for text in (pcb, witness))):
+            parser.error("Use independent lowercase SHA-256 pins and complete paths.")
+        sources.append(PadSource(form_pin, manifest_pin, Path(pcb), Path(witness)))
+    return sources
+
+
+def _manual_center_geometry_only(problems):
+    # A measured center exceeding the tolerance can be diagnosed if the
+    # complete pinned table still has valid identities and revision/shape.
+    for problem in problems:
+        _, item, code = problem.rsplit(" ", 2)
+        if code == "FROZEN_VALUE_CONFLICT" and item in _PAD_CENTER_FIELDS:
+            continue
+        if code == "PATH_ENDPOINT_CONFLICT" and item in _PAD_TOUCH_FIELDS:
+            continue
+        return False
+    return True
+
+
+def _report(problems, notices=()):
+    if problems:
+        for item in dict.fromkeys(problems):
+            print(item, file=sys.stderr)
+        for notice in notices:
+            print(notice, file=sys.stderr)
+        print("CAPTURE_HISTORY_BLOCKED: no approval for analysis, comparison, or acceptance.", file=sys.stderr)
+        return 2
+    print("REVIEW_REQUIRED: recorded B0/Bwrong/B1 correspondence only; not a site read or acceptance.")
+    return 0
+
+
 def main(argv=None):
     parser = forms.PrivateParser(prog="check_capture_history.py", description=__doc__, allow_abbrev=False)
     parser.add_argument("--digest-scope", required=True, choices=("pcb-bytes",),
                         help="Both source digests in each form name the stable selected PCB file bytes")
-    for role in ("b0", "wrong", "b1"):
-        parser.add_argument(f"--{role}-form", type=Path, required=True)
-        parser.add_argument(f"--{role}-capture", type=Path, required=True)
+    for role in _ROLES:
+        parser.add_argument(f"--{role}-form", type=Path, action="append", required=True)
+        parser.add_argument(f"--{role}-capture", type=Path, action="append", required=True)
+        parser.add_argument(f"--{role}-pad-source", nargs=4, action="append",
+                            metavar=("FORM_SHA256", "MANIFEST_SHA256", "PCB_PATH", "WITNESS_PATH"),
+                            help="Require offline pad source verification for all three revisions")
+    parser.add_argument("--show-pad-deltas-nm", action="store_true",
+                        help="Opt in to local signed deltas after all three pad sources are bound")
     args = parser.parse_args(argv)
+    sources = _parse_pad_sources(args, parser)
+    form_paths = tuple(getattr(args, f"{role}_form")[-1] for role in _ROLES)
+    capture_paths = tuple(getattr(args, f"{role}_capture")[-1] for role in _ROLES)
 
     problems = []
     try:
@@ -458,16 +723,40 @@ def main(argv=None):
     except (OSError, ValueError, csv.Error):
         print("CAPTURE_HISTORY_BLOCKED: unreadable or changed bundled design/template.", file=sys.stderr)
         return 2
-    observations = forms.check_b((args.b0_form, args.wrong_form, args.b1_form), problems, design, keys,
-                                 inspect_missing_fill=True)
-    notices = []
-    if not problems:
-        history = []
-        for (form, observed), path in zip(
-            observations, (args.b0_capture, args.wrong_capture, args.b1_capture), strict=True,
-        ):
+
+    if sources is not None:
+        local_paths = []
+        for label, path in zip(forms.B_CASES, form_paths, strict=True):
             try:
+                local, _ = _local_path(path, forms.MAX_CSV)
+            except (OSError, ValueError, RuntimeError):
+                problems.append(f"{label} - PAD_SOURCE_FORM_FILE_INVALID")
+            else:
+                local_paths.append(local)
+        if problems:
+            return _report(problems)
+        form_paths = tuple(local_paths)
+    observations = forms.check_b(form_paths, problems, design, keys, inspect_missing_fill=True)
+    if sources is not None:
+        for (form, _), source in zip(observations, sources, strict=True):
+            # Form.data is the exact buffer from which all observations were
+            # parsed, including a BOM or CRLF if present.
+            if form.data is not None and sha256(form.data).hexdigest() != source.form_pin:
+                form.issue("PAD_SOURCE_FORM_PIN_MISMATCH")
+    manual_problem_roles = {item.split(" ", 1)[0].split(":", 1)[0] for item in problems}
+
+    notices = []
+    pad_jobs = []
+    if not problems or (sources is not None and _manual_center_geometry_only(problems)):
+        history = []
+        source_slots = sources if sources is not None else (None,) * len(_ROLES)
+        for (form, observed), path, source in zip(observations, capture_paths, source_slots, strict=True):
+            try:
+                if source is not None:
+                    path = _pinned_capture_directory(path, source.manifest_pin)
                 capture = _capture(path)
+                if source is not None and capture.loaded.manifest_sha256 != source.manifest_pin:
+                    raise CaptureProblem("PAD_SOURCE_MANIFEST_PIN_MISMATCH")
             except CaptureProblem as exc:
                 form.issue(str(exc))
                 continue
@@ -479,8 +768,13 @@ def main(argv=None):
                 form.issue("CAPTURE_PCB_BYTES_DIGEST_MISMATCH", forms.DIGEST)
             if capture.raw.editor_version != observed["editor"]:
                 form.issue("CAPTURE_EDITOR_VERSION_MISMATCH", "editor_version")
+            route_start = len(problems)
             _route(form, capture.raw, design)
-            raw_corresponds = len(problems) == prior_problem_count
+            if (source is not None and route_start == prior_problem_count
+                    and all(problem.rsplit(" ", 1)[-1] in _SOURCE_GEOMETRY_CODES
+                            for problem in problems[route_start:])):
+                pad_jobs.append((form, capture, source))
+            raw_corresponds = len(problems) == prior_problem_count and form.label not in manual_problem_roles
             if capture.snapshot is None:
                 raw_only = raw_corresponds
                 form.issue("CAPTURE_PARTIAL")
@@ -498,15 +792,29 @@ def main(argv=None):
             if observed["fill"] is None:
                 form.issue("MANUAL_PLANE_OBSERVATION_MISSING", forms.FILL)
 
-    if problems:
-        for item in dict.fromkeys(problems):
-            print(item, file=sys.stderr)
-        for notice in notices:
-            print(notice, file=sys.stderr)
-        print("CAPTURE_HISTORY_BLOCKED: no approval for analysis, comparison, or acceptance.", file=sys.stderr)
-        return 2
-    print("REVIEW_REQUIRED: recorded B0/Bwrong/B1 correspondence only; not a site read or acceptance.")
-    return 0
+    if len(pad_jobs) == len(_ROLES):
+        inspection = _load_pad_inspection()
+        if inspection is None:
+            problems.append("B-history - PAD_SOURCE_INSPECTION_REQUIRED")
+        else:
+            series = []
+            for form, capture, source in pad_jobs:
+                witness = _source_witness(form, capture, source, *inspection)
+                if witness is not None:
+                    deltas = _pad_deltas(form, design, witness)
+                    if deltas is not None:
+                        series.append((form, deltas))
+            if len(series) == len(_ROLES):
+                for form, deltas in series:
+                    for row in deltas:
+                        if row.api_mismatch:
+                            form.issue("CAPTURE_PAD_CENTER_MISMATCH", f"{row.slot}_pad_center")
+                        if row.candidate_mismatch:
+                            form.issue("CAPTURE_SAVED_PAD_CENTER_MISMATCH", f"{row.slot}_pad_center")
+                if args.show_pad_deltas_nm:
+                    # Buffer the whole table; no per-revision or partial output.
+                    print("\n".join(_delta_line(form.label, row) for form, deltas in series for row in deltas))
+    return _report(problems, notices)
 
 
 if __name__ == "__main__":
