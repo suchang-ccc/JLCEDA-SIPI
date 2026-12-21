@@ -178,6 +178,9 @@ def test_reject_unsupported_or_unbound_active_native_records(raw, old, new, erro
     (b'"strokeWidth":1.5', b'"strokeWidth":1e-900'),
     (b',-90,1,-1.25', b',-90,1,-1e-900'),
     (b'"strokeWidth":1.5', b'"strokeWidth":NaN'),
+    (b'"strokeWidth":1.5', b'"strokeWidth":' + str(10**400).encode("ascii")),
+    (b'"strokeWidth":1.5', rb'"\ud800":1'),
+    (b'"strokeWidth":1.5', rb'"strokeWidth":"\udfff"'),
     (b'"strokeWidth":1.5', b'"strokeWidth":1.5,"strokeWidth":1.5'),
     (b'"strokeWidth":1.5', b'"invented-private-fragment":'),
     (b'"strokeWidth":1.5', b'"invented-private-fragment":"\xff"'),
@@ -190,6 +193,19 @@ def test_native_decoder_rejects_bad_records_without_exposing_parser_error(raw, n
     diagnostic, = fault.value.diagnostics.items
     line = _SOURCE.count(b"\n") + 1
     assert diagnostic.message == f"PCB source:{line}: malformed record"
+    assert fault.value.__context__ is None and fault.value.__cause__ is None
+
+
+def test_nested_native_key_rejects_unpaired_escape_without_exposing_parent(raw):
+    source = _SOURCE.replace(rb'[\"POURED\",\"boundary-a\"]', rb'[\"POURED\",\"sealed-\\ud800\"]')
+    assert source != _SOURCE
+    current = _revision(source, raw)
+    with pytest.raises(ContractError) as fault:
+        verify_copper_source(source, current, **_pins(source, current))
+    issue, = fault.value.diagnostics.items
+    assert (issue.code, issue.path, issue.message) == (
+        "INVALID_PARENT", "/pours", "Expected a native POURED key with one parent ID",
+    )
     assert fault.value.__context__ is None and fault.value.__cause__ is None
 
 

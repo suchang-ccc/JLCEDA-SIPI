@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "pad-center-witness/1: saved pad center candidates",
+  "description": "The schema checks structure. Python checks identities, exact grid correspondence and RawBoard binding. Neither proves native origin or qualifies a board.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format", "kind", "board_id", "revision", "editor_version", "input_sha256", "raw_sha256",
+    "pcb_uuid", "pcb_sha256", "status", "units", "x_positive", "y_positive", "pads"
+  ],
+  "properties": {
+    "format": {"const": "pad-center-witness/1"},
+    "kind": {"enum": ["synthetic", "jlceda-cli"]},
+    "board_id": {"$ref": "#/$defs/id"},
+    "revision": {"$ref": "#/$defs/id"},
+    "editor_version": {"const": "4.1.128"},
+    "input_sha256": {"$ref": "#/$defs/sha256"},
+    "raw_sha256": {"$ref": "#/$defs/sha256"},
+    "pcb_uuid": {"$ref": "#/$defs/id"},
+    "pcb_sha256": {"$ref": "#/$defs/sha256"},
+    "status": {"const": "CANDIDATE_ONLY"},
+    "units": {"const": "mil"},
+    "x_positive": {"const": "right"},
+    "y_positive": {"const": "up"},
+    "pads": {
+      "type": "array",
+      "minItems": 4,
+      "prefixItems": [
+        {"$ref": "#/$defs/pad", "properties": {"role": {"const": "p.from_pad"}}},
+        {"$ref": "#/$defs/pad", "properties": {"role": {"const": "p.to_pad"}}},
+        {"$ref": "#/$defs/pad", "properties": {"role": {"const": "n.from_pad"}}},
+        {"$ref": "#/$defs/pad", "properties": {"role": {"const": "n.to_pad"}}}
+      ],
+      "items": false
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "\\S"},
+    "sha256": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$"},
+    "api_coordinate": {
+      "type": "string",
+      "pattern": "^(?:0|-?[1-9][0-9]{0,308}|-?(?:0|[1-9][0-9]{0,308})\\.[1-9])(?![\\s\\S])"
+    },
+    "saved_coordinate": {
+      "type": "string",
+      "pattern": "^(?:0|-?[1-9][0-9]{0,308}|-?(?:0|[1-9][0-9]{0,308})\\.[0-9]{0,31}[1-9])(?![\\s\\S])"
+    },
+    "pad": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "id", "endpoint", "net", "layer", "api_center_mil", "saved_center_mil"],
+      "properties": {
+        "role": {"enum": ["p.from_pad", "p.to_pad", "n.from_pad", "n.to_pad"]},
+        "id": {"$ref": "#/$defs/id"},
+        "endpoint": {"$ref": "#/$defs/id"},
+        "net": {"$ref": "#/$defs/id"},
+        "layer": {"const": "1"},
+        "api_center_mil": {
+          "type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/api_coordinate"}
+        },
+        "saved_center_mil": {
+          "type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/saved_coordinate"}
+        }
+      }
+    }
+  }
+}
