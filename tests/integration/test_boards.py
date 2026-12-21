@@ -10,6 +10,7 @@ import json
 from os import utime
 from pathlib import Path
 import re
+from stat import S_IFLNK
 from subprocess import CompletedProcess, TimeoutExpired
 
 import pytest
@@ -37,6 +38,197 @@ _g05_spec.loader.exec_module(g05)
 _pad_history_spec = spec_from_file_location("v03_pad_history", _path.with_name("pad_history.py"))
 pad_history = module_from_spec(_pad_history_spec)
 _pad_history_spec.loader.exec_module(pad_history)
+_g01_history_spec = spec_from_file_location("v03_g01_history", _path.with_name("g01_history.py"))
+g01_history = module_from_spec(_g01_history_spec)
+_g01_history_spec.loader.exec_module(g01_history)
+
+
+@pytest.fixture
+def golden_g01_delta_test_double():
+    # Pencil checks from the authored protocol observations, not B02 stdout.
+    # A '!' marks a known over-limit value independently of the signed text.
+    readings = {
+        "B0": "+100000 -99999.999999 +10000 !-10000.000001 -9999.999999 +0.000254 -0.000003 -10000 +0 +2540 -125",
+        "Bwrong": "!-100200 +17190 +125 -1250 +3175 !-10160 +9254.32109877 +2399.9 -10000 +9999.999999 +0",
+        "B1": "-0.005 !+100000.000001 !+10000.000001 -1000 -0.123456789 +0 -9999.999999 +10000 -25.4 -0.127 !-10000.000007",
+    }
+    fields = (
+        "P_length_and_segment_count", "N_length_and_segment_count",
+        "P_s1_width", "N_s1_width", "s1_gap", "P_s2_width", "N_s2_width", "s2_gap",
+        "P_s3_width", "N_s3_width", "s3_gap",
+    )
+    return "".join(
+        f"G01_DELTA_NM {case} {field} raw_minus_manual={value.lstrip('!')} "
+        f"limit_nm={100000 if i < 2 else 10000} {'OVER_LIMIT' if value.startswith('!') else 'WITHIN_LIMIT'}\n"
+        for case, values in readings.items()
+        for i, (field, value) in enumerate(zip(fields, values.split(), strict=True))
+    )
+
+
+def test_g01_history_uses_directed_decimal_nm_and_preserves_the_frozen_width_control(golden_g01_delta_test_double):
+    assert g01_history._expected_stdout("partial") == golden_g01_delta_test_double
+    complete = g01_history._expected_stdout("complete")
+    agree = "G01_DELTA_NM B1 P_s2_width raw_minus_manual=+0 limit_nm=10000 WITHIN_LIMIT\n"
+    disagree = agree.replace("manual=+0", "manual=+1")
+    assert agree in complete
+    assert g01_history._expected_stdout("manual-width-only") == complete.replace(agree, disagree)
+
+
+def test_g01_history_rejects_every_changed_sign_and_mutated_row(golden_g01_delta_test_double):
+    expected = golden_g01_delta_test_double
+    result = CompletedProcess([], 2, expected, g01_history._BLOCKED + "\n")
+
+    def verify(actual):
+        observed = CompletedProcess([], result.returncode, actual, result.stderr)
+        g01_history._check_result(observed, "fixture", stdout=expected)
+
+    verify(expected)
+    signs = tuple(re.finditer(r"(?<=raw_minus_manual=)[+-]", expected))
+    assert len(signs) == 33
+    for match in signs:
+        pos = match.start()
+        altered = expected[:pos] + ("+" if expected[pos] == "-" else "-") + expected[pos + 1:]
+        with pytest.raises(g01_history._pad.PadHistoryError, match="wrong directed nm rows"):
+            verify(altered)
+    rows = expected.splitlines(keepends=True)
+    for altered in (
+        "".join(rows[1:]), "".join((rows[1], rows[0], *rows[2:])), "".join((rows[0], *rows)),
+        expected.replace("G01_DELTA_NM", "G01_DELTA_UM", 1), expected.replace("Bwrong", "B1", 1),
+        expected.replace("P_s1_width", "N_s1_width", 1), expected.replace("N_length", "P_length", 1),
+        expected.replace("+0.000254", "+0.00025", 1), expected.replace("-0.123456789", "-1.23456789e-1", 1),
+        expected.replace("manual=+0 limit", "manual=+0.0 limit", 1),
+        expected.replace("limit_nm=100000", "limit_nm=10000", 1),
+        expected.replace("WITHIN_LIMIT", "OVER_LIMIT", 1), expected.replace("OVER_LIMIT", "WITHIN_LIMIT", 1),
+    ):
+        assert altered != expected
+        with pytest.raises(g01_history._pad.PadHistoryError, match="wrong directed nm rows"):
+            verify(altered)
+
+
+def test_g01_history_verifier_rejects_leaks_unrelated_refusals_and_missing_diagnostics(golden_g01_delta_test_double):
+    required = ("B1:36 P_s2_width CAPTURE_WIDTH_MISMATCH", "B-history - G01_DELTAS_UNAVAILABLE")
+    final = g01_history._BLOCKED
+    clean = "\n".join((*required, final, ""))
+    first = golden_g01_delta_test_double.splitlines(keepends=True)[0]
+    g01_history._check_result(CompletedProcess([], 2, "", clean), "fixture", required=required)
+    for output, error, status, message in (
+        (first, clean, 2, "output when redacted"),
+        ("", first + clean, 2, "unredacted"),
+        ("", clean.replace(required[0] + "\n", ""), 2, "diagnostic missing"),
+        ("", clean.replace(required[0], "B1:36 P_s2_width FROZEN_VALUE_CONFLICT"), 2, "diagnostic missing"),
+        ("", clean.replace(required[0], required[0] + "\n" + required[0]), 2, "duplicate"),
+        ("", clean.replace(final, "B1 C:/invented-local-source 123456\n" + final), 2, "unredacted"),
+        ("", clean, 0, "wrong B02 exit"),
+    ):
+        with pytest.raises(g01_history._pad.PadHistoryError, match=message):
+            g01_history._check_result(CompletedProcess([], status, output, error), "fixture", required=required)
+
+
+@pytest.fixture
+def pinned_g01_history_test_double(tmp_path, monkeypatch):
+    inputs = {name: f"TEST_DOUBLE:{name}\n".encode() for name in g01_history._PINS}
+    pins = {name: sha256(data).hexdigest() for name, data in inputs.items()}
+    for name, data in inputs.items():
+        (tmp_path / name).write_bytes(data)
+    monkeypatch.setattr(g01_history, "_PINS", pins)
+    return tmp_path
+
+
+@pytest.mark.parametrize("filename", tuple(g01_history._PINS))
+def test_g01_history_pins_legacy_inputs_and_new_checker_before_execution(
+    filename, pinned_g01_history_test_double, monkeypatch, capsys,
+):
+    directory = pinned_g01_history_test_double
+    target = directory / filename
+    target.write_bytes(target.read_bytes().replace(b"\n", b"\r\n"))
+    monkeypatch.setattr(g01_history, "_exercise", lambda *_: pytest.fail("changed pin reached execution"))
+    assert g01_history.main(["--b-dir", str(directory)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        f"{g01_history.TEST_DOUBLE}: fixed-input-pin/pin-rejected: {filename}: unexpected B02 input SHA-256\n"
+    )
+
+
+def test_g01_history_refuses_duplicate_b_dir_without_echoing_args(monkeypatch, capsys):
+    monkeypatch.setattr(g01_history, "_read_pins", lambda *_: pytest.fail("ambiguous directory reached pin check"))
+    with pytest.raises(SystemExit) as failure:
+        g01_history.main(["--b-dir", "private-input-TEST_DOUBLE", "--b-dir", "second-input"])
+    captured = capsys.readouterr()
+    assert failure.value.code == 1 and captured.out == ""
+    assert "invalid arguments" in captured.err and "private-input-TEST_DOUBLE" not in captured.err
+
+
+def test_g01_history_refuses_link_before_resolving_archive_directory(tmp_path, monkeypatch, capsys):
+    linked = tmp_path / "unresolved-link-TEST_DOUBLE"
+    original_lstat, original_resolve = Path.lstat, Path.resolve
+
+    class LinkMetadataTestDouble:
+        st_mode = S_IFLNK
+
+    def lstat_test_double(path):
+        return LinkMetadataTestDouble() if path == linked else original_lstat(path)
+
+    def resolve_test_double(path, *args, **kwargs):
+        if path == linked:
+            pytest.fail("linked path was followed before its metadata was validated")
+        return original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", lstat_test_double)
+    monkeypatch.setattr(Path, "resolve", resolve_test_double)
+    assert g01_history.main(["--b-dir", str(linked)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "unlinked B02 review directory" in captured.err
+    assert str(linked) not in captured.err
+
+
+@pytest.mark.parametrize("fault", ("timeout", "mtime-only", "unexpected-stdout", "external-mtime-only"))
+def test_g01_history_failures_are_redacted_no_retry_and_remove_temporary_files(
+    fault, pinned_g01_history_test_double, monkeypatch, capsys,
+):
+    directory = pinned_g01_history_test_double
+    calls, roots = [], []
+    poison = b"C:/fixture-only-private/do-not-copy.txt"
+
+    def change_mtime(path):
+        info = path.stat()
+        utime(path, ns=(info.st_atime_ns, info.st_mtime_ns - 2_000_000_000))
+
+    def fake_process(command, **kwargs):
+        calls.append(command)
+        assert len(calls) == 1 and kwargs["capture_output"] and kwargs["timeout"] == 45
+        assert command[1:5] == ["-I", "-B", "-X", "utf8"]
+        assert command[6:8] == ["--digest-scope", "pcb-bytes"]
+        assert command[8::5][:3] == ["--b0", "--wrong", "--b1"]
+        assert command[-1] == "--show-g01-deltas-nm"
+        if fault == "timeout":
+            raise TimeoutExpired(command, 45, output=poison, stderr=poison)
+        if fault == "mtime-only":
+            change_mtime(roots[0] / "input-TEST_DOUBLE.bin")
+        if fault == "external-mtime-only":
+            change_mtime(directory / "check_g01_history.py")
+        output = poison if fault == "unexpected-stdout" else b""
+        return CompletedProcess(command, 2, output, (g01_history._BLOCKED + "\r\n").encode())
+
+    def exercise_test_double(root, _inputs):
+        roots.append(root)
+        script = root / "input-TEST_DOUBLE.bin"
+        script.write_bytes(b"explicit fixture")
+        archive = g01_history._Archive(script, "a" * 64, root, "b" * 64, "revision", "c" * 64, "d" * 64)
+        return g01_history._run_check(root, "fixture", script, (archive,) * 3, show=True)
+
+    monkeypatch.setattr(g01_history, "_exercise", exercise_test_double)
+    monkeypatch.setattr(g01_history.subprocess, "run", fake_process)
+    assert g01_history.main(["--b-dir", str(directory)]) == 1
+    captured = capsys.readouterr()
+    reason = {
+        "timeout": "checker/timeout-45s [fixture]",
+        "mtime-only": "inventory-after/changed [fixture]: temporary input bytes or modification time changed",
+        "unexpected-stdout": "result-check/mismatch [fixture]: wrong directed nm rows or output when redacted",
+        "external-mtime-only": "external-input-recheck/changed: pinned B02 input bytes or mtime changed",
+    }[fault]
+    assert captured.err == f"{g01_history.TEST_DOUBLE}: {reason}\n"
+    assert captured.out == "" and len(calls) == len(roots) == 1 and not roots[0].exists()
 
 
 @pytest.mark.parametrize("changed", tuple(pad_history._PINS))
