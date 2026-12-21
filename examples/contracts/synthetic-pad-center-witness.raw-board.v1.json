@@ -1,0 +1,44 @@
+{
+  "version": "1.0",
+  "kind": "synthetic",
+  "board_id": "synthetic-witness-焊盘",
+  "revision": "synthetic-pad-center-01",
+  "editor_version": "4.1.128",
+  "input_sha256": "71332e8a5fdbe932c3baea0c27b32246598412e649eec8239503ce6a0c0156e4",
+  "coordinates_unit": "mil",
+  "stack_unit": "mil",
+  "x_positive": "right",
+  "y_positive": "up",
+  "selection": {
+    "version": "1.0",
+    "pair": {
+      "p": {"net": "P", "from_pad": "TA.1", "to_pad": "RA.1"},
+      "n": {"net": "N", "from_pad": "TA.2", "to_pad": "RA.2"}
+    }
+  },
+  "layers": [
+    {"id": "1", "kind": "copper", "thickness": 1.4},
+    {"id": "D1", "kind": "dielectric", "thickness": 8, "er": 4},
+    {"id": "2", "kind": "copper", "thickness": 1.4}
+  ],
+  "pads": [
+    {"id": "part-txlocal-plus", "endpoint": "TA.1", "net": "P", "layers": ["1"], "center": [13.2, -6.7]},
+    {"id": "part-rxlocal-minus", "endpoint": "RA.2", "net": "N", "layers": ["1"], "center": [45.0, -12.4]},
+    {"id": "part-txlocal-minus", "endpoint": "TA.2", "net": "N", "layers": ["1"], "center": [13.2, -12.4]},
+    {"id": "part-rxlocal-plus", "endpoint": "RA.1", "net": "P", "layers": ["1"], "center": [45.0, -6.7]}
+  ],
+  "lines": [
+    {"id": "unrelated-route", "net": "P", "layer": "1", "start": [-101, 99], "end": [-102, 99], "width": 9, "locked": false}
+  ],
+  "arcs": [],
+  "vias": [],
+  "pours": [
+    {"id": "invented-pour", "parent_id": "invented-pour", "layer": "2", "net": "GND", "fill_status": "unknown", "fills": []}
+  ],
+  "diagnostics": {
+    "version": "1.0",
+    "items": [
+      {"stage": "capture", "code": "UNKNOWN_PLANE", "path": "/pours", "message": "No live LAYER_FILL evidence", "blocking": false}
+    ]
+  }
+}
