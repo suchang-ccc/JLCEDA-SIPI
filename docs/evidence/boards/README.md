@@ -298,9 +298,9 @@ Windows / Python 3.13.15 下，上述独立归档连跑两次，摘要一致。�
 
 [g01_history.py](g01_history.py) 单独复核 B02 的 G01 入口，不调用或改变上述焊盘和 G05 对照。
 使用已安装 K04 和 `geometry` 的锁定 Python 3.13（`$jointPython`）；`$bDir` 指向固定 B02 归档的
-`examples/boards/B`（`6dbcc69082a0ca02d3dc657605f6de0a133fdd90`，树 `def515f81b8bd429345c0bd67ac3c27de2aa6569`）。
+`examples/boards/B`（`d6177dda121e6cfc36ee3a75947108ca17476fe0`，树 `cbdda8f4291a7b1fa0c8cec459f7d6915e384b4c`）。
 仍校验上文原样的四个文件，新增 `check_g01_history.py` 原始字节（包括 LF）SHA-256：
-`750d89843383a17244bbc14cee643bf73631444614a0cf1bbbba362a868a937d`。
+`ce4c63570c3923467b16b2cf9a92f01807096e0232d2ec64650adee4783f5899`。
 工具仅执行经过校验的临时副本；运行不需要其他 checkout、Git、网络、原生 PCB 或编辑器。
 
 ```powershell
@@ -350,7 +350,9 @@ P 表值 `60.0997 mm` 对冻结 `60 mm` 未超限，但对原始值得 `-100200 
 ### 普通覆铜附证：显式诊断对照
 
 同一 V03 源归档中保留 [g01_copper_fixture.py](g01_copper_fixture.py) 与 `pad_history.py`，
-以与 `g01_history.py` 的固定 pin 一致的 B02 `examples/boards/B` 运行：
+以与 `g01_history.py` 的固定 pin 一致的 B02 `examples/boards/B` 运行。铜模式的联合解释器须包含
+D01 `3f86b7566cace3f1a04a8f549926ac7b3183aebe`（#63）：B02 显式调用公开入口
+`verify_copper_source(..., require_exact_numbers=True)`，不再另行观察或解析保存记录。
 
 ```powershell
 & $jointPython -I -B -X utf8 docs/evidence/boards/g01_history.py --b-dir $bDir --copper-controls
@@ -384,7 +386,7 @@ P 表值 `60.0997 mm` 对冻结 `60 mm` 未超限，但对原始值得 `-100200 
 `96b8219da6de49e87df8b23548fce7c472fc59dcdb34f6cf41f59bd3c9699aad`）。仅给源数值增加等值尾零
 的正控也退出 2 并输出相同 33 项，但这一组应当保留。所有仿档已清理，不能据此确认原件覆铜。
 
-Windows / Python 3.13.15 / K04 `4d486e6` 用上方修复归档从临时目录各跑两次。旧 27 个
+此前用 Windows / Python 3.13.15 / K04 `4d486e6` 对 B02 `6dbcc69` 从临时目录各跑两次。旧 27 个
 对照的单行摘要逐字不变，SHA-256 为 `09faf19c52fd80366c836a8146d92a52274643b0be825104df5fed2fcbdba44a`。
 新入口的 23 个子进程全部退出 2；原样、附件等值尾零、原件等值尾零三个显式对照各有 33 行，
 其余 stdout 为空。原件隐藏位命中 `G01_COPPER_SOURCE_PRECISION_LOSS`。
@@ -392,3 +394,10 @@ Windows / Python 3.13.15 / K04 `4d486e6` 用上方修复归档从临时目录各
 `d7e12a788b5e107d92767fc8f3d127938391e7e61599efad9e09613f73680db1`；无临时证据残留。
 旧焊盘入口 13 个对照亦从同一归档复跑，摘要不变。板例、解析与穷举默认专项共 117 项通过，
 两个设计基线正常退出。
+
+第 21 轮在含 D01 #63 的隔离 K04 环境以当前固定 B02 归档各跑两次：原 G01 27 项、铜 23 项、
+焊盘 13 项的规范 LF 摘要均与上轮逐字相同。源输入字节与修改时间不变，临时证据已清理。
+上一版 B02 `6dbcc69` 在两个 G01 模式中都因脚本摘要不符而拒绝（退出 1，stdout 为空）；
+当前 B02 配不含严格入口的旧 D01（使用 K04 `4d486e6` 的归档源）也正确报
+`G01_COPPER_VERIFICATION_REQUIRED`，退出 2 且无差值。默认专项仍为 117 项通过，两项设计基线再次通过。
+此次只更新固定输入与复查记录，不更改任何判据；`UNKNOWN_PLANE` 和独立覆铜缺证不解除。

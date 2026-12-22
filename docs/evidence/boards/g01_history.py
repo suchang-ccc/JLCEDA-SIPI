@@ -30,8 +30,8 @@ except (Exception, KeyboardInterrupt):
     raise SystemExit(1) from None
 _failure, _phase, _sha = _pad._failure, _pad._phase, _pad._sha
 _CHECKER = "check_g01_history.py"
-# B02 6dbcc69082a0ca02d3dc657605f6de0a133fdd90: the previous four inputs are unchanged.
-_PINS = {**_pad._PINS, _CHECKER: "750d89843383a17244bbc14cee643bf73631444614a0cf1bbbba362a868a937d"}
+# B02 d6177dda121e6cfc36ee3a75947108ca17476fe0: the previous four inputs are unchanged.
+_PINS = {**_pad._PINS, _CHECKER: "ce4c63570c3923467b16b2cf9a92f01807096e0232d2ec64650adee4783f5899"}
 _CASES = ("B0", "Bwrong", "B1")
 _OPTIONS = ("b0", "wrong", "b1")
 _PARTIAL = ("partial", "partial-agrees")
