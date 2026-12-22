@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from jlceda_sipi.adapters.jlceda import verify_copper_source
+from jlceda_sipi.adapters.jlceda import _copper, verify_copper_source
 from jlceda_sipi.adapters.jlceda._project import documents
 from jlceda_sipi.contracts import ContractError, RawBoard, copper, dumps, loads
 
@@ -29,7 +29,7 @@ _SOURCE = b"""\
 {"type":"POURED","id":"[\\"POURED\\",\\"boundary-a\\"]"}||{"pourFill":[{"id":"obsolete"}]}|
 {"type":"LAYER_FILL","id":"[\\"LAYER_FILL\\",2]"}||{"fill":[]}|
 {"type":"LAYER_FILL","id":"[\\"LAYER_FILL\\",2]"}|||
-{"type":"POURED","id":"[\\"POURED\\",\\"boundary-a\\"]"}||{"pourFill":[{"id":"region-z","fill":true,"strokeWidth":0,"path":[[-7,-4.0,"L",14,-4.0,14,7.5,-7,7.5,-7,-4.0],[2,0.0,"ARC",-90,1,-1.25,"L",-1.25,-1.25,"ARC",-90.0,-2,0.0]]},{"id":"region-a","fill":false,"strokeWidth":1.5,"path":[[-0.0,2,"L",9007199254740993,2.5]]}]}"""
+{"type":"POURED","id":"[\\"POURED\\",\\"boundary-a\\"]"}||{"pourFill":[{"id":"region-z","fill":true,"strokeWidth":0,"path":[[-7,-4.0,"L",14,-4.0,14,7.5,-7,7.5,-7,-4.0],[2,0.0,"ARC",-90,1,-1.25,"L",-1.25,-1.25,"ARC",-90.0,-2,0.0]]},{"id":"region-a","fill":false,"strokeWidth":1.5,"path":[[-0.0,2,"L",9007199254740993,2.0]]}]}"""
 _STROKE = b'"strokeWidth":1.5'
 _LOSSY_STROKE = b'"strokeWidth":1.50000000000000001'
 
@@ -101,7 +101,7 @@ def test_strict_numbers_use_decimal_roundtrip_not_binary_equality_or_literal_spe
 
 @pytest.mark.parametrize(("needle", "replacement"), [
     (_STROKE, _LOSSY_STROKE),
-    (b",9007199254740993,2.5", b",9007199254740993,2.50000000000000001"),
+    (b",9007199254740993,2.0", b",9007199254740993,2.00000000000000001"),
     (b'"ARC",-90.0', b'"ARC",-90.000000000000001'),
 ])
 def test_strict_numbers_reject_loss_even_with_same_decoded_revision_and_matching_sidecar(raw, needle, replacement):
@@ -137,6 +137,41 @@ def test_strict_numbers_review_only_final_selected_poured_payloads(raw):
     current = _revision(source, raw)
     witnessed = verify_copper_source(source, current, **_pins(source, current), require_exact_numbers=True)
     assert witnessed.pours == verify_copper_source(_SOURCE, raw, **_pins(_SOURCE, raw)).pours
+
+
+@pytest.mark.parametrize("failure", ["missing", "stale", "wrong_payload_type"])
+def test_strict_numbers_reject_incomplete_or_incompatible_observation(raw, monkeypatch, failure):
+    # A final update whose decoded content is identical to the previous one.
+    # An equal-valued stale observation must not hide the lost digits.
+    latest = _SOURCE.splitlines()[-1].replace(_STROKE, _LOSSY_STROKE)
+    source = _SOURCE + b"|\n" + latest
+    pins = _pins(source, raw)
+    expected = verify_copper_source(source, raw, **pins)
+    observing = []
+
+    def documents_with_observer_fault(records, label, *, state_records, observe):
+        observing.append(observe is not None)
+
+        def forward(kind, header, data, payload):
+            if _LOSSY_STROKE.decode("ascii") in payload:
+                if failure == "stale":
+                    return
+                payload = payload.encode("utf-8")
+            observe(kind, header, data, payload)
+
+        return documents(records, label, state_records=state_records,
+                         observe=forward if observe is not None and failure != "missing" else None)
+
+    monkeypatch.setattr(_copper, "documents", documents_with_observer_fault)
+    assert verify_copper_source(source, raw, **pins, expected=expected) is expected
+    with pytest.raises(ContractError, match="COPPER_SOURCE_PRECISION_UNAVAILABLE") as fault:
+        verify_copper_source(source, raw, **pins, expected=expected, require_exact_numbers=True)
+    assert observing == [False, True]
+    issue, = fault.value.diagnostics.items
+    assert (issue.path, issue.message, issue.primitive_ids) == (
+        "/pours", "Cannot verify the selected native POURED number tokens", (),
+    )
+    assert fault.value.__context__ is None and fault.value.__cause__ is None
 
 
 @pytest.mark.parametrize("option", [None, 1, 0, "invented-private-option", [True]])

@@ -42,7 +42,7 @@ verified = verify_copper_source(
 )
 ```
 
-旧调用及 `capture_with_copper` 不用迁移，`copper-witness/1` 和 `RawBoard` v1 不变。严格模式也支持不传 `expected` 的重建。只接受真正的布尔值；错误类型报 `INVALID_OPTION`。在既有校验及附证比对都通过后，额外检查所选 PCB 最后生效的 `POURED` 描边和路径浮点记号：`Decimal(token) == Decimal(str(float(token)))`。这是十进制值比较（例如 `1.50`、`15e-1` 合法），不要求二进制精确，也不改写大整数、浮点 `-0.0` 或路径顺序。丢位报脱敏的 `COPPER_SOURCE_PRECISION_LOSS`；B02 可据此替换独立的重复解析，并保留其他拒绝原因。此项不是几何容差检查、原件授信或实铜确认；覆盖仍为 `UNKNOWN`。
+旧调用及 `capture_with_copper` 不用迁移，`copper-witness/1` 和 `RawBoard` v1 不变。严格模式也支持不传 `expected` 的重建。只接受真正的布尔值；错误类型报 `INVALID_OPTION`。在既有校验及附证比对都通过后，额外检查所选 PCB 最后生效的 `POURED` 描边和路径浮点记号：`Decimal(token) == Decimal(str(float(token)))`。这是十进制值比较（例如 `1.50`、`15e-1` 合法），不要求二进制精确，也不改写大整数、浮点 `-0.0` 或路径顺序。丢位报脱敏的 `COPPER_SOURCE_PRECISION_LOSS`；无法为每条活动记录取得匹配原文时，拒绝并报 `COPPER_SOURCE_PRECISION_UNAVAILABLE`。B02 可据此替换独立的重复解析，并保留其他拒绝原因。此项不是几何容差检查、原件授信或实铜确认；覆盖仍为 `UNKNOWN`。
 
 `test_copper_source.py` 用合成多文档 PCB 日志复查不同父/图元 ID、已覆盖和已删除记录、弧/多子路径/描边、严格数字的兼容性与拒绝顺序、受篡改附证；`test_capture.py` 用 `FakeCLI` 测单次调用、旧接口不变、采集后换文件的拒绝及原件/传输错误脱敏。两者均不需要 B01/D02 工程、编辑器或硬件。
 

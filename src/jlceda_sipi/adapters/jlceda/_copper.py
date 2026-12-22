@@ -22,25 +22,27 @@ def _checked(operation, path, *args, **kwargs):
     reject(code, "Invalid native copper evidence or binding", path)
 
 
-def _source_documents(pcb_bytes, states, *, pcb_uuid, poured_text):
+def _source_documents(pcb_bytes, states, *, pcb_uuid, observed_pours):
     selected = False
 
     def observe(kind, header, data, payload):
         nonlocal selected
         if kind == "DOCHEAD":
-            selected = data["docType"] == "PCB" and data.get("uuid") == pcb_uuid
+            selected = isinstance(data, dict) and data.get("docType") == "PCB" and data.get("uuid") == pcb_uuid
         elif selected and kind == "POURED":
-            # Retain only the original text that normal decoding discards.
-            # documents still owns record validation and the logical state.
-            key = header["id"]
-            if payload:
-                poured_text[key] = payload
+            # Keep the text coupled to this decoded record, without copying
+            # or replacing the logical state owned by documents().
+            key = header.get("id") if isinstance(header, dict) else None
+            if type(key) is not str:
+                return
+            if type(payload) is str and not payload:
+                observed_pours.pop(key, None)
             else:
-                poured_text.pop(key, None)
+                observed_pours[key] = data, payload
 
     try:
         return documents(BytesIO(pcb_bytes), "PCB source", state_records=states,
-                         observe=observe if poured_text is not None else None)
+                         observe=observe if observed_pours is not None else None)
     except ContractError as exc:
         # Keep this boundary limited to the fixed text and line number from
         # documents, without attaching the original exception.
@@ -49,7 +51,16 @@ def _source_documents(pcb_bytes, states, *, pcb_uuid, poured_text):
     reject(code, message)
 
 
-def _check_poured_numbers(payloads):
+def _check_poured_numbers(records, observed_pours):
+    active = {key: data for (kind, key), data in records.items() if kind == "POURED"}
+    # A missed replacement can leave the same key and even the same decoded
+    # values behind. Require the original observation of each live object.
+    if active.keys() != observed_pours.keys() or any(
+        data is not active[key] or type(payload) is not str or not payload
+        for key, (data, payload) in observed_pours.items()
+    ):
+        reject("COPPER_SOURCE_PRECISION_UNAVAILABLE", "Cannot verify the selected native POURED number tokens", "/pours")
+
     def roundtrip_float(token):
         value = float(token)
         if Decimal(token) != Decimal(str(value)):
@@ -59,7 +70,7 @@ def _check_poured_numbers(payloads):
     # The shape has already been checked: numbers can only appear in the
     # stroke width and ordered path tokens. Leave integer literals as ints.
     try:
-        for payload in payloads:
+        for _, payload in observed_pours.values():
             json.loads(payload, parse_float=roundtrip_float)
     except (ValueError, ArithmeticError, RecursionError):
         pass
@@ -143,8 +154,8 @@ def verify_copper_source(
         reject("INVALID_OPTION", "require_exact_numbers must be a boolean", "/require_exact_numbers")
 
     states = {}
-    poured_text = {} if require_exact_numbers else None
-    docs = _source_documents(pcb_bytes, states, pcb_uuid=pcb_uuid, poured_text=poured_text)
+    observed_pours = {} if require_exact_numbers else None
+    docs = _source_documents(pcb_bytes, states, pcb_uuid=pcb_uuid, observed_pours=observed_pours)
     doc = next((item for item in docs if item.uuid == pcb_uuid), None)
     if doc is None:
         reject("PCB_BINDING_MISMATCH", "Selected UUID does not identify a PCB document", "/pcb_uuid")
@@ -166,6 +177,6 @@ def verify_copper_source(
         claimed = _checked(copper.dumps, "", expected, indent=None)
         if claimed != _checked(copper.dumps, "", witness, indent=None):
             reject("COPPER_WITNESS_MISMATCH", "Witness differs from the selected PCB evidence and its pins")
-    if poured_text is not None:
-        _check_poured_numbers(poured_text[key] for kind, key in records if kind == "POURED")
+    if observed_pours is not None:
+        _check_poured_numbers(records, observed_pours)
     return expected if expected is not None else witness
