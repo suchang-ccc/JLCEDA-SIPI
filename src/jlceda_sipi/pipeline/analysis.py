@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 from typing import BinaryIO, NoReturn
 from uuid import uuid4
+from warnings import catch_warnings
 
 from .. import __version__, channel
 from ..adapters.jlceda import (
@@ -500,27 +501,38 @@ def _inspect_copper_source(
     verifier: Callable[..., copper.CopperWitness], source: bytes, raw: RawBoard,
     expected: copper.CopperWitness, **pins: str,
 ) -> None:
-    # A legacy verifier or a generic **kwargs shim may silently omit the
-    # strict recheck. Require the explicit option at the installed boundary.
-    try:
-        option = signature(verifier, follow_wrapped=False).parameters.get("require_exact_numbers")
-    except (TypeError, ValueError):
-        option = None
-    if option is not None and option.kind is Parameter.KEYWORD_ONLY:
+    unavailable = "COPPER_SOURCE_PRECISION_UNAVAILABLE"
+    reason = unavailable
+    options = dict(pins, expected=expected, require_exact_numbers=True)
+    # Record warnings regardless of the caller's warning settings; they can
+    # contain evidence. Never let a warning accompany a candidate or diagnosis.
+    with catch_warnings(record=True, action="always") as notices:
         try:
-            verified = verifier(source, raw, **pins, expected=expected, require_exact_numbers=True)
-        except ContractError as exc:
-            issue = next(iter(exc.diagnostics.items), None)
-            reason = issue.code if issue is not None else "INVALID_COPPER_SOURCE"
-        else:
-            if verified is expected:
-                return
-            reason = "COPPER_SOURCE_PRECISION_UNAVAILABLE"
-        # Do not propagate raw diagnostics or their exception context.
+            installed = signature(verifier, follow_wrapped=False)
+            option = installed.parameters.get("require_exact_numbers")
+            # A legacy verifier or generic **kwargs shim can omit the recheck.
+            if not notices and option is not None and option.kind is Parameter.KEYWORD_ONLY:
+                installed.bind(source, raw, **options)
+                if not notices:
+                    try:
+                        verified = verifier(source, raw, **options)
+                    except ContractError as exc:
+                        issue = next(iter(exc.diagnostics.items), None)
+                        reason = issue.code if issue is not None else "INVALID_COPPER_SOURCE"
+                    else:
+                        if verified is expected:
+                            reason = None
+        except Exception:
+            # Mixed installations may fail before or during the call. Do not
+            # expose their exceptions; interrupts still reach the caller.
+            reason = unavailable
+    if not notices:
+        if reason is None:
+            return
         if reason == "COPPER_SOURCE_PRECISION_LOSS":
             _fail(2, Stage.CAPTURE, reason, "",
                   "Native copper source contains a number that cannot round-trip without loss")
-        if reason != "COPPER_SOURCE_PRECISION_UNAVAILABLE":
+        if reason != unavailable:
             _fail(2, Stage.CAPTURE, "INVALID_COPPER_SOURCE", "",
                   "Native copper witness does not match the locked PCB")
     _fail(3, Stage.CAPTURE, "PAD_INSPECTION_UNAVAILABLE", "",

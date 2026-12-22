@@ -5,6 +5,7 @@ import csv
 from dataclasses import replace
 from hashlib import sha256
 from importlib.util import find_spec
+from inspect import signature
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
@@ -12,6 +13,7 @@ from runpy import run_path
 import subprocess
 import sys
 from types import SimpleNamespace
+import warnings
 
 import pytest
 
@@ -931,7 +933,15 @@ def test_inspect_pads_delegates_exact_pins_and_writes_only_stdout(
     expected.write_bytes(doubles.expected_bytes)
     before = _file_tree(tmp_path)
     if mode != "partial-with-copper":
-        monkeypatch.setattr(jlceda, "verify_copper_source", _unexpected)
+        class IncompatibleUnusedVerifierTestDouble:
+            @property
+            def __signature__(self):
+                _unexpected()
+
+            def __call__(self, *args, **kwargs):
+                _unexpected()
+
+        monkeypatch.setattr(jlceda, "verify_copper_source", IncompatibleUnusedVerifierTestDouble())
 
     code, streams = _inspect(monkeypatch, capsysbinary, archive, pcb)
     assert code == 0 and streams.out == doubles.stdout and not streams.err
@@ -1089,14 +1099,21 @@ def test_inspect_pads_requires_exact_live_copper_from_the_pinned_original(
 
 
 @needs_geometry
-@pytest.mark.parametrize("interface", ("legacy", "keyword-sink", "different-object", "missing-observation"))
+@pytest.mark.parametrize("interface", (
+    "legacy", "keyword-sink", "different-object", "missing-observation",
+    "call-warning", "warning-plus-rejection", "signature-warning", "signature-error",
+    "incompatible-pins", "runtime-error", "interrupt",
+))
 def test_inspect_pads_does_not_downgrade_an_incompatible_copper_verifier(
-    tmp_path, monkeypatch, capsysbinary, exact_copper_inspect_archive, interface,
+    tmp_path, monkeypatch, capsysbinary, recwarn, exact_copper_inspect_archive, interface,
 ):
     from jlceda_sipi.adapters.jlceda import _copper
 
     archive, pcb = exact_copper_inspect_archive
+    real_verifier = jlceda.verify_copper_source
+    private = "invented-private-verifier-evidence"
     calls = []
+    metadata_checks = []
 
     def legacy_verifier_test_double(source, raw, *, pcb_uuid, pcb_sha256, raw_sha256, expected=None):
         calls.append("legacy")
@@ -1113,6 +1130,38 @@ def test_inspect_pads_does_not_downgrade_an_incompatible_copper_verifier(
         calls.append("different-object")
         return replace(expected)
 
+    def incompatible_pins_test_double(source, raw, *, pcb_uuid, board_hash, raw_sha256,
+                                      expected=None, require_exact_numbers=False):
+        _unexpected()  # A complete signature bind must fail before the call.
+
+    def explicit_verifier_test_double(source, raw, *, pcb_uuid, pcb_sha256, raw_sha256,
+                                      expected=None, require_exact_numbers=False):
+        assert require_exact_numbers is True
+        calls.append(interface)
+        if interface == "interrupt":
+            raise KeyboardInterrupt(private)
+        if interface == "runtime-error":
+            raise RuntimeError(private)
+        if interface in ("call-warning", "warning-plus-rejection"):
+            warnings.warn(private, RuntimeWarning, stacklevel=2)
+        if interface == "warning-plus-rejection":
+            raise ContractError(Diagnostics((Diagnostic(
+                Stage.CAPTURE, "COPPER_SOURCE_PRECISION_LOSS", "/invented-private-record", private,
+            ),)))
+        return real_verifier(source, raw, pcb_uuid=pcb_uuid, pcb_sha256=pcb_sha256, raw_sha256=raw_sha256,
+                             expected=expected, require_exact_numbers=require_exact_numbers)
+
+    class SignatureVerifierTestDouble:
+        @property
+        def __signature__(self):
+            metadata_checks.append(interface)
+            if interface == "signature-error":
+                raise RuntimeError(private)
+            warnings.warn(private, RuntimeWarning, stacklevel=2)
+            return signature(explicit_verifier_test_double)
+
+        __call__ = staticmethod(explicit_verifier_test_double)
+
     if interface == "missing-observation":
         real_documents = _copper.documents
 
@@ -1126,25 +1175,43 @@ def test_inspect_pads_does_not_downgrade_an_incompatible_copper_verifier(
         verifier = {
             "legacy": legacy_verifier_test_double, "keyword-sink": keyword_sink_test_double,
             "different-object": wrong_result_test_double,
-        }[interface]
+            "incompatible-pins": incompatible_pins_test_double,
+            "signature-warning": SignatureVerifierTestDouble(), "signature-error": SignatureVerifierTestDouble(),
+        }.get(interface, explicit_verifier_test_double)
         monkeypatch.setattr(jlceda, "verify_copper_source", verifier)
-    monkeypatch.setattr(jlceda, "verify_pad_center_source", _unexpected)
+    pad_calls = []
+    real_pad_verifier = jlceda.verify_pad_center_source
+
+    def observe_pad_verification(*args, **kwargs):
+        pad_calls.append(True)
+        return real_pad_verifier(*args, **kwargs)
+
+    monkeypatch.setattr(jlceda, "verify_pad_center_source", observe_pad_verification)
     before, source_before = _file_tree(archive.directory.parent), _file_tree(tmp_path)
     code, streams = _inspect(monkeypatch, capsysbinary, archive, pcb)
-    assert code == 3 and not streams.out
-    assert streams.err.rstrip(b"\r\n") == (
-        b"jlcsipi inspect-pads: error: Offline pad inspection requires the exact-number D01 copper verifier"
-    )
-    with pytest.raises(analysis._Failure) as failure:
+    assert not streams.out and not pad_calls and not recwarn
+    assert private.encode() not in streams.err
+    failure_type = KeyboardInterrupt if interface == "interrupt" else analysis._Failure
+    with pytest.raises(failure_type) as failure:
         analysis.inspect_pads(
             capture=archive.directory, manifest_sha256=archive.manifest_sha256, pcb_input=BytesIO(pcb),
         )
-    item, = failure.value.diagnostics.items
-    assert (item.stage, item.code, item.path, item.primitive_ids) == (
-        Stage.CAPTURE, "PAD_INSPECTION_UNAVAILABLE", "", (),
-    )
-    assert failure.value.__context__ is None
-    assert calls == ([interface] * 2 if interface in ("different-object", "missing-observation") else [])
+    if interface == "interrupt":
+        assert code == 130 and streams.err.rstrip(b"\r\n") == b"jlcsipi inspect-pads: error: Interrupted"
+    else:
+        assert code == failure.value.exit_code == 3
+        message = "Offline pad inspection requires the exact-number D01 copper verifier"
+        assert streams.err.rstrip(b"\r\n") == f"jlcsipi inspect-pads: error: {message}".encode()
+        item, = failure.value.diagnostics.items
+        assert (item.stage, item.code, item.path, item.primitive_ids, item.message) == (
+            Stage.CAPTURE, "PAD_INSPECTION_UNAVAILABLE", "", (), message,
+        )
+        assert failure.value.__context__ is None and failure.value.__cause__ is None
+    called = {"different-object", "missing-observation", "call-warning", "warning-plus-rejection",
+              "runtime-error", "interrupt"}
+    assert calls == ([interface] * 2 if interface in called else [])
+    assert metadata_checks == ([interface] * 2 if interface.startswith("signature-") else [])
+    assert not pad_calls and not recwarn
     assert _file_tree(archive.directory.parent) == before and _file_tree(tmp_path) == source_before
 
 
