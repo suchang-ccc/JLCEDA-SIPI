@@ -543,6 +543,17 @@ def inspect_pads(
     *, capture: Path, manifest_sha256: str, pcb_input: BinaryIO | None, expected: Path | None = None,
 ) -> bytes:
     """Return only candidate JSON from one independently pinned offline capture."""
+    try:
+        return _inspect_pads(capture, manifest_sha256, pcb_input, expected)
+    except _Failure as exc:
+        exit_code, diagnostics = exc.exit_code, exc.diagnostics
+    # Raise outside the handler: even ``from None`` leaves readable context.
+    raise _Failure(exit_code, diagnostics)
+
+
+def _inspect_pads(
+    capture: Path, manifest_sha256: str, pcb_input: BinaryIO | None, expected: Path | None,
+) -> bytes:
     if not _hash_string(manifest_sha256):
         _fail(2, Stage.STRUCTURE, "INVALID_MANIFEST_PIN", "",
               "Supply a lowercase manifest SHA-256 obtained independently")

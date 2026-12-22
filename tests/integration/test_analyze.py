@@ -819,6 +819,23 @@ def _file_tree(directory):
             for path in directory.rglob("*")}
 
 
+def test_inspect_pads_missing_archive_does_not_expose_a_filesystem_error(tmp_path, capsysbinary):
+    capture = tmp_path / "invented-private-missing-capture"
+    pin = "0" * 64
+    assert main(_inspect_args(capture, pin)) == 3
+    streams = capsysbinary.readouterr()
+    assert not streams.out
+    message = "Capture archive must be a published local K04 run of supported layout and size"
+    assert streams.err.rstrip(b"\r\n") == f"jlcsipi inspect-pads: error: {message}".encode()
+    with pytest.raises(analysis._Failure) as failure:
+        analysis.inspect_pads(capture=capture, manifest_sha256=pin, pcb_input=UnreadablePcbTestDouble())
+    assert failure.value.exit_code == 3
+    item, = failure.value.diagnostics.items
+    assert (item.stage, item.code, item.path, item.message) == (Stage.STORAGE, "INVALID_CAPTURE_ARCHIVE", "", message)
+    assert failure.value.__context__ is None and failure.value.__cause__ is None
+    assert not capture.exists()
+
+
 @needs_geometry
 def test_cli_inspect_pads_with_real_source_verification_stays_candidate_only(
     tmp_path, tmp_path_factory, monkeypatch, capsysbinary, pad_source_capture_test_transport,
@@ -1262,6 +1279,15 @@ def test_inspect_pads_rechecks_real_copper_witness_against_the_same_original(
         message = (b"provenance and replay" if edit == "hidden-decimal"
                    else b"Native copper witness does not match the locked PCB")
         assert code in (2, 3) and not streams.out and message in streams.err
+        if edit == "hidden-decimal":
+            with pytest.raises(analysis._Failure) as failure:
+                analysis.inspect_pads(
+                    capture=forged.directory, manifest_sha256=forged.manifest_sha256,
+                    pcb_input=UnreadablePcbTestDouble(),
+                )
+            assert failure.value.exit_code == 3
+            assert failure.value.diagnostics.items[0].code == "INVALID_CAPTURE_ARCHIVE"
+            assert failure.value.__context__ is None and failure.value.__cause__ is None
         assert not doubles.verified and not doubles.bound
         assert all(private not in streams.err for private in (str(tmp_path).encode(), b"test-stroke", b"Traceback"))
     assert _file_tree(tmp_path) == before
@@ -1425,6 +1451,15 @@ def test_inspect_pads_rejects_bad_source_inputs_portably(
     assert code == (3 if missing_dependency else 2)
     assert not streams.out and streams.err.startswith(b"jlcsipi inspect-pads: error:")
     assert all(private not in streams.err for private in (doubles.private.encode(), str(tmp_path).encode(), b"Traceback"))
+    if problem == "bad-expected":
+        with pytest.raises(analysis._Failure) as failure:
+            analysis.inspect_pads(
+                capture=archive.directory, manifest_sha256=archive.manifest_sha256,
+                pcb_input=BytesIO(pcb), expected=expected,
+            )
+        assert failure.value.exit_code == 2
+        assert failure.value.diagnostics.items[0].code == "INVALID_EXPECTED_WITNESS"
+        assert failure.value.__context__ is None and failure.value.__cause__ is None
     assert bool(doubles.verified) == (problem == "binding-rejection") and not doubles.bound
     if missing_dependency:
         assert b"requires the installed D01 verifier and K02" in streams.err
