@@ -100,9 +100,17 @@ python -I -B -X utf8 examples/boards/B/test_observations.py -v
 
 不可信或缺失的归档（例如 `G01_FORM_PIN_MISMATCH`、`G01_MANIFEST_PIN_MISMATCH`）、错版、错误段数、缺图元或精度丢失，都会以固定字段和原因码定位，并报 `G01_DELTAS_UNAVAILABLE`，不输出部分数值。归档程序版本必须与已安装的 K04 一致。两种运行状态均要求冻结的 L1/D1/L2 层序，顶面涂层可以是有来源的等效选项，或在三层上方独立采集的一行冻结介质；两者不能同时使用。不允许额外的层，也不接受用文字确认将候选覆铜当成有效铜。原采集必须有且仅接受精确匹配人工冻结尺寸的正 L2 铜厚；v1 快照不含此厚度，不能用成功重放填补。
 
-`COMPLETE` 需要按原 raw/覆盖选项复算并匹配 v1 快照；有来源的 L1/D1 补参须由 K04 复算且有效值匹配冻结材料。仅含 `UNKNOWN_PLANE` 阻断、诊断与 K04 复算一致的 `PARTIAL`，在三版路径充分时仍可诊断差值，却仍退出 2。两种状态都须声明覆盖冻结回流检查带；`PARTIAL` 无快照来核对有效补参，不接受层补参或随档覆铜附件。独立覆铜确实标记 `missing`，或采集焊盘中心数值超差，也不因显示差值而放行。stderr 末行 `G01_HISTORY_BLOCKED`（2）或至多 `REVIEW_REQUIRED`（0），均不授权分析、实际比较或签核，不会回显路径、身份、摘要或来源文字。
+`COMPLETE` 需要按原 raw/覆盖选项复算并匹配 v1 快照；有来源的 L1/D1 补参须由 K04 复算且有效值匹配冻结材料。仅含 `UNKNOWN_PLANE` 阻断、诊断与 K04 复算一致的 `PARTIAL`，在三版路径充分时仍可诊断差值，却仍退出 2。两种状态都须声明覆盖冻结回流检查带；`PARTIAL` 无快照来核对有效补参，不接受层补参，未提供原件时也不接受随档覆铜附件。独立覆铜确实标记 `missing`，或采集焊盘中心数值超差，也不因显示差值而放行。stderr 末行 `G01_HISTORY_BLOCKED`（2）或至多 `REVIEW_REQUIRED`（0），均不授权分析、实际比较或签核，不会回显路径、身份、摘要或来源文字。
 
-`.\.venv\Scripts\python.exe -I -B -X utf8 examples/boards/B/test_g01_history.py -v` 运行临时合成档矩阵；`& $k04Python -I -B -X utf8 examples/boards/B/test_g01_history.py --k04 -v` 用相同夹具走真实 K04 离线代码，未安装重放入口会明确失败。都没有真实 B 板、现场读数或 G01 结论。
+如三版均是带 `copper-witness.json` 的 K04 `PARTIAL`，且**另已获准取得三版各自同次保存的 PCB 原件**，可在 G01 命令末尾加下列三项。每项恰好一次，不与 `COMPLETE` 或无附件的 `PARTIAL` 混用。此选项沿用 D01 的 4.1.128 普通覆铜缓存子集，不支持内电层 `LAYER_FILL`。
+
+```powershell
+--b0-copper-pcb "<B0.epcb2>" --wrong-copper-pcb "<Bwrong.epcb2>" --b1-copper-pcb "<B1.epcb2>"
+```
+
+先核查三份锁定的人工表、清单、原始路径和 K04 诊断重放，再用 K02 验附件格式、原始小数精度及绑定，且须有与冻结 L2/GND 对应的普通 `POURED`。三份均通过后才读取归档目录外的本机普通原件（各最多 16 MiB；拒绝链接），核对独立锁定的 PCB 字节摘要，并用 D01 公共接口从同一缓冲区重提附证逐项核对。缺依赖、跨版、篡改或任一版不可信都会使整组无差值；可从 `G01_COPPER_WITNESS_*`、`G01_COPPER_PCB_*` 或 `G01_COPPER_SOURCE_MISMATCH` 定位。此模式不写入任何文件、不要求焊盘附证。核对成功只表示同次缓存附证对应，不能从轮廓、描边或缓存推断有效铜，仍保留 `UNKNOWN_PLANE`、缺证和退出 2，默认也不显示差值。
+
+`.\.venv\Scripts\python.exe -I -B -X utf8 examples/boards/B/test_g01_history.py -v` 运行临时合成档矩阵；`& $k04Python -I -B -X utf8 examples/boards/B/test_g01_history.py --k04 -v` 用相同夹具走真实 K04 离线重放与 K02/D01 铜附证核验；缺依赖会明确失败。铜附件测试的 `.bin` 是不可用于编辑器的协议替身，不含设计。两种模式都没有真实 B 板、现场读数或 G01 结论。
 
 ### 显式核查三版焊盘中心来源
 

@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
 from hashlib import sha256
+from importlib import import_module
 from io import BytesIO
 import json
 from pathlib import Path
@@ -29,6 +30,7 @@ SIDES = ("P", "N")
 LENGTH_FIELDS = tuple(f"{side}_length_and_segment_count" for side in SIDES)
 WIDTH_GAP_LIMIT_NM = 10_000
 NM_PER_M = 1_000_000_000
+COPPER_WITNESS = "copper-witness.json"
 BLOCKED = "G01_HISTORY_BLOCKED: no approval for analysis, comparison, or acceptance."
 REVIEW = "REVIEW_REQUIRED: archived B0/Bwrong/B1 G01 correspondence only; not a site read or acceptance."
 # These old diagnostics alone do not invalidate the measured dimensions.
@@ -45,6 +47,7 @@ class _Input:
     form_pin: str
     archive: Path
     manifest_pin: str
+    copper_pcb: Path | None
 
 
 @dataclass(frozen=True, repr=False, slots=True)
@@ -61,6 +64,7 @@ class _PinnedFormBytes:
 
 
 def _arguments(argv):
+    argv = sys.argv[1:] if argv is None else list(argv)
     parser = forms.PrivateParser(prog="check_g01_history.py", description=__doc__, allow_abbrev=False)
     parser.add_argument("--digest-scope", required=True, choices=("pcb-bytes",), action="append")
     for role in history._ROLES:
@@ -68,16 +72,25 @@ def _arguments(argv):
                             metavar=("FORM", "FORM_SHA256", "CAPTURE_DIR", "MANIFEST_SHA256"))
     parser.add_argument("--show-g01-deltas-nm", action="count", default=0,
                         help="Opt in to local raw-minus-manual deltas only after all three inputs bind")
+    copper_options = tuple(f"--{role}-copper-pcb" for role in history._ROLES)
+    # Keep legacy error usage unchanged unless requesting this mode or help.
+    if any(arg.partition("=")[0] in (*copper_options, "-h", "--help") for arg in argv):
+        for option in copper_options:
+            parser.add_argument(option, action="append", metavar="FILE",
+                                help="Original local PCB bytes for the corresponding PARTIAL copper witness")
     args = parser.parse_args(argv)
     groups = [getattr(args, role) for role in history._ROLES]
+    pcbs = [getattr(args, f"{role}_copper_pcb", None) for role in history._ROLES]
     if len(args.digest_scope) != 1 or args.show_g01_deltas_nm > 1 or any(len(group) != 1 for group in groups):
         parser.error("Specify each option once.")
+    if any(pcbs) and not all(pcb and len(pcb) == 1 and pcb[0] and not pcb[0].startswith("-") for pcb in pcbs):
+        parser.error("Use an original local PCB path once for each revision.")
     inputs = []
-    for ((form, form_pin, archive, manifest_pin),) in groups:
+    for ((form, form_pin, archive, manifest_pin),), pcb in zip(groups, pcbs, strict=True):
         if (any(not path or path.startswith("-") for path in (form, archive))
                 or not all(history._SHA256.fullmatch(pin) for pin in (form_pin, manifest_pin))):
             parser.error("Use independent lowercase SHA-256 pins and complete local paths.")
-        inputs.append(_Input(Path(form), form_pin, Path(archive), manifest_pin))
+        inputs.append(_Input(Path(form), form_pin, Path(archive), manifest_pin, Path(pcb[0]) if pcb else None))
     return inputs, args.show_g01_deltas_nm
 
 
@@ -213,11 +226,15 @@ def _check_partial_options(form, raw, options, design):
             form.issue("CAPTURE_RETURN_BAND_TOO_SMALL", field)
 
 
-def _verify_replay(form, capture, design):
+def _verify_replay(form, capture, design, *, with_copper_source=False):
     partial = capture.snapshot is None
     item = "diagnostics.json" if partial else "snapshot.json"
-    if partial and any(a.path == "copper-witness.json" for a in capture.loaded.run.artifacts):
-        form.issue("CAPTURE_PARTIAL_WITNESS_UNSUPPORTED", "copper-witness.json")
+    attached = any(a.path == COPPER_WITNESS for a in capture.loaded.run.artifacts)
+    if with_copper_source and not (partial and attached):
+        form.issue("CAPTURE_PARTIAL_COPPER_WITNESS_REQUIRED", COPPER_WITNESS)
+        return
+    if not with_copper_source and partial and attached:
+        form.issue("CAPTURE_PARTIAL_WITNESS_UNSUPPORTED", COPPER_WITNESS)
         return
     replay = history._load_replay()
     if replay is None:
@@ -267,6 +284,101 @@ def _verify_replay(form, capture, design):
         form.issue("CAPTURE_NORMALIZATION_REPLAY_FAILED", item)
 
 
+def _load_copper_verification():
+    contract = import_module("jlceda_sipi.contracts.copper")
+    adapter = import_module("jlceda_sipi.adapters.jlceda")
+    verify = getattr(adapter, "verify_copper_source", None)
+    if callable(verify) and all(callable(getattr(contract, name, None))
+                                for name in ("loads", "validate_binding", "raw_sha256")):
+        return contract, verify
+    return None
+
+
+def _bound_copper_witness(form, capture, contract):
+    try:
+        data = capture.loaded.read_bytes(COPPER_WITNESS)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            witness = contract.loads(data)
+            # K02 rejects duplicate members and invalid numbers, preserving
+            # native ints (including wide ints) and signed float zero. Also
+            # refuse excess decimal digits that would disappear in float64.
+            json.loads(data, parse_float=_exact_number)
+    except _PrecisionLoss:
+        form.issue("G01_COPPER_WITNESS_PRECISION_LOSS", COPPER_WITNESS)
+        return None
+    except Exception:
+        form.issue("G01_COPPER_WITNESS_INVALID", COPPER_WITNESS)
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            contract.validate_binding(witness, capture.raw, pcb_uuid=capture.marker["board_uuid"],
+                                      pcb_sha256=capture.pcb_sha256)
+            _, layer, _ = form.field("L2_layer_identity_and_copper_thickness", "ttq")
+            net, *_ = form.field("L2_reference_net_and_ground_pad", "ttcc")
+            has_reference = any((row.kind, row.layer, row.net) == ("POURED", layer, net) for row in witness.pours)
+    except Exception:
+        form.issue("G01_COPPER_WITNESS_BINDING_MISMATCH", COPPER_WITNESS)
+        return None
+    if not has_reference:
+        form.issue("G01_COPPER_REFERENCE_POUR_REQUIRED", COPPER_WITNESS)
+        return None
+    return witness
+
+
+def _verify_copper_history(series, inputs, captures, problems):
+    # The optional APIs can raise version-specific exceptions. Their data,
+    # including validators' messages and warnings, never becomes output.
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            verification = _load_copper_verification()
+    except Exception:
+        verification = None
+    if verification is None:
+        problems.append("B-history - G01_COPPER_VERIFICATION_REQUIRED")
+        return False
+    contract, verify = verification
+    witnesses = [_bound_copper_witness(form, capture, contract)
+                 for (form, _, _), capture in zip(series, captures, strict=True)]
+    if any(witness is None for witness in witnesses):
+        return False
+
+    # No source file is read until the entire pinned history and the three
+    # attachments have passed their archive and binding checks.
+    pcb_bytes = []
+    for (form, _, _), capture, source in zip(series, captures, inputs, strict=True):
+        try:
+            path, _ = history._local_path(source.copper_pcb, history._SOURCE_PCB_MAX)
+            if any(path.is_relative_to(other.loaded.directory) for other in captures):
+                raise ValueError
+            _, data = history._read_local_file(source.copper_pcb, history._SOURCE_PCB_MAX)
+        except (OSError, ValueError, RuntimeError):
+            form.issue("G01_COPPER_PCB_FILE_INVALID")
+            continue
+        if sha256(data).hexdigest() != capture.pcb_sha256:
+            form.issue("G01_COPPER_PCB_DIGEST_MISMATCH")
+            continue
+        pcb_bytes.append(data)
+    if len(pcb_bytes) != len(inputs):
+        return False
+
+    begin = len(problems)
+    for (form, _, _), capture, data, witness in zip(series, captures, pcb_bytes, witnesses, strict=True):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                verified = verify(data, capture.raw, pcb_uuid=capture.marker["board_uuid"],
+                                  pcb_sha256=capture.pcb_sha256, raw_sha256=contract.raw_sha256(capture.raw),
+                                  expected=witness)
+        except Exception:
+            verified = None
+        if verified is not witness:
+            form.issue("G01_COPPER_SOURCE_MISMATCH", COPPER_WITNESS)
+    return len(problems) == begin
+
+
 def _compare(form, observed, source, previous_captures, design, problems):
     try:
         path = history._pinned_capture_directory(source.archive, source.manifest_pin)
@@ -298,7 +410,7 @@ def _compare(form, observed, source, previous_captures, design, problems):
         begin = len(problems)
         candidate = _raw_values(form, capture.raw, design)
         if len(problems) == begin:
-            _verify_replay(form, capture, design)
+            _verify_replay(form, capture, design, with_copper_source=source.copper_pcb is not None)
             if len(problems) == begin:
                 values = candidate
     if capture.snapshot is None:
@@ -332,7 +444,10 @@ def main(argv=None):
                 form.issue("MANUAL_PLANE_OBSERVATION_MISSING", forms.FILL)
             if raw is not None:
                 series.append((form, raw, manual))
-    if len(series) != len(inputs):
+    comparable = len(series) == len(inputs)
+    if comparable and inputs[0].copper_pcb is not None:
+        comparable = _verify_copper_history(series, inputs, previous_captures, problems)
+    if not comparable:
         problems.append("B-history - G01_DELTAS_UNAVAILABLE")
     else:
         output = []

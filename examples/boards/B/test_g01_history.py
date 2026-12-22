@@ -12,8 +12,9 @@ import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import warnings
 
-from jlceda_sipi.contracts import Diagnostic, Diagnostics, RawLayer, Stage, dumps
+from jlceda_sipi.contracts import Diagnostic, Diagnostics, RawBoard, RawLayer, Stage, dumps, loads
 
 
 SCRIPT = Path(__file__).with_name("check_g01_history.py")
@@ -26,6 +27,7 @@ FIELDS = ("P_length_and_segment_count", "N_length_and_segment_count",
 TOLERANCES = (100_000, 100_000) + (10_000,) * 9
 REAL_K04 = __name__ == "__main__" and "--k04" in sys.argv
 SLOT_TEST_DOUBLE = Diagnostic(Stage.NORMALIZE, "PLANE_GAP", "/pours/0/fills", "private-slotted-copper")
+COPPER_TEST_DOUBLE = "private-B02-NOT-A-BOARD-copper-test-double"
 
 
 def g01_replay_test_double(raw, overrides):
@@ -42,7 +44,7 @@ def pin(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
-class G01HistoryTests(FIXTURE._HistoryFixture):
+class _G01HistoryFixture(FIXTURE._HistoryFixture):
     def setUp(self):
         self.replay = MODULE.history._load_replay() if REAL_K04 else g01_replay_test_double
         self.assertIsNotNone(self.replay, "--k04 requires the installed K04 replay")
@@ -61,13 +63,14 @@ class G01HistoryTests(FIXTURE._HistoryFixture):
         self.assertIsInstance(result, MODULE.history.Snapshot, case)
         self.capture(case, raw=raw, snapshot=result, files={"inputs/overrides.json": overrides})
 
-    def partial(self, case, raw=None, *, diagnostics=None, files=None, overrides=FIXTURE.OVERRIDES):
+    def partial(self, case, raw=None, *, diagnostics=None, files=None, overrides=FIXTURE.OVERRIDES,
+                marker_changes=None):
         raw = raw or FIXTURE.raw_capture_test_double(case, partial=True)
         if diagnostics is None:
             result = self.replay(raw, overrides)
             self.assertIsInstance(result, Diagnostics)
             diagnostics = Diagnostics(tuple(dict.fromkeys((*raw.diagnostics.items, *result.items))))
-        self.capture(case, raw=raw, partial=True, diagnostics=diagnostics,
+        self.capture(case, raw=raw, partial=True, diagnostics=diagnostics, marker_changes=marker_changes,
                      files={"inputs/overrides.json": overrides, **(files or {})})
         return diagnostics
 
@@ -124,6 +127,8 @@ class G01HistoryTests(FIXTURE._HistoryFixture):
             self.assertIn(reason, err)
         return err
 
+
+class G01HistoryTests(_G01HistoryFixture):
     def test_complete_has_no_default_stdout_and_exact_order_on_request(self):
         before = self.local_bytes()
         self.assertEqual(self.check(show=False, cli=REAL_K04), (0, "", MODULE.REVIEW + "\n"))
@@ -410,6 +415,259 @@ class G01HistoryTests(FIXTURE._HistoryFixture):
             self.assertEqual(code, 2, err)
             self.assertEqual(out, "")
             self.assertIn("INVALID_ARGUMENTS: see --help.", err)
+
+
+def _journal_digest_test_double(obj):
+    return sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def _copper_only_protocol_test_double(case, layer, net):
+    """Satisfies the D01 POURED parser but contains no board, design, or editor project."""
+    raw = FIXTURE.raw_capture_test_double(case, partial=True)
+    region = {"id": f"{COPPER_TEST_DOUBLE}-stroke", "fill": False, "strokeWidth": 1.5,
+              "path": [[-0.0, 2, "ARC", 90, 0, 3, "L", 2, 9_007_199_254_740_993]]}
+    pour = replace(raw.pours[0], layer=layer, net=net)
+    records = (
+        ("META", "META", {"title": COPPER_TEST_DOUBLE}),
+        ("POUR", pour.parent_id, {"layerId": int(layer), "netName": net}),
+        ("POURED", json.dumps(["POURED", pour.parent_id]), {"pourFill": [region]}),
+        ("B02_TEST_DOUBLE", COPPER_TEST_DOUBLE, {"fixture_revision": case}),
+    )
+    head = ("DOCHEAD", "DOCHEAD", {"docType": "PCB", "uuid": FIXTURE.PCB_UUID})
+    source = "".join(json.dumps({"type": kind, "id": id_}) + "||" + json.dumps(fields) + "|\n"
+                     for kind, id_, fields in (head, *records)).encode("utf-8")
+    revision = _journal_digest_test_double(sorted(((kind, id_), _journal_digest_test_double(fields))
+                                                  for kind, id_, fields in records))
+    diagnostics = Diagnostics((
+        Diagnostic(Stage.CAPTURE, "UNKNOWN_PLANE", "/pours", "No live LAYER_FILL evidence", False),
+        Diagnostic(Stage.CAPTURE, "UNKNOWN_FRESHNESS", "/pours", COPPER_TEST_DOUBLE, False, (pour.id,)),
+        Diagnostic(Stage.CAPTURE, "UNVERIFIED_FILL_GEOMETRY", "/pours", COPPER_TEST_DOUBLE, False, (region["id"],)),
+    ))
+    raw = replace(raw, revision=revision, pours=(pour,), diagnostics=diagnostics)
+    raw = loads(RawBoard, dumps(raw))  # Pin the actual K02 v1 captured representation.
+    pcb_pin = sha256(source).hexdigest()
+    payload = json.dumps(dict(
+        format="copper-witness/1", kind=raw.kind, board_id=raw.board_id, revision=raw.revision,
+        editor_version=raw.editor_version, input_sha256=raw.input_sha256,
+        raw_sha256=sha256(dumps(raw, indent=None).encode()).hexdigest(), pcb_uuid=FIXTURE.PCB_UUID,
+        pcb_sha256=pcb_pin, units="native", scale="UNVERIFIED", axes="UNVERIFIED",
+        polarity="UNVERIFIED", freshness="UNVERIFIED", coverage="UNKNOWN",
+        pours=[dict(kind="POURED", id=pour.id, parent_id=pour.parent_id, layer=layer, net=net, regions=[region])],
+    )).encode()
+    marker = dict.fromkeys(("before", "after"), {"index_sha256": FIXTURE.digest("index"), "board_sha256": pcb_pin})
+    return raw, source, payload, marker
+
+
+class CopperContractTestDouble:
+    """Only the K02 API handoff used here; --k04 exercises the real contract."""
+
+    @staticmethod
+    def raw_sha256(raw):
+        return sha256(dumps(raw, indent=None).encode()).hexdigest()
+
+    @staticmethod
+    def loads(data):
+        def pairs(items):
+            if len(dict(items)) != len(items):
+                raise ValueError(COPPER_TEST_DOUBLE)
+            return dict(items)
+
+        def invalid_constant(value):
+            raise ValueError(COPPER_TEST_DOUBLE)
+
+        doc = json.loads(data, object_pairs_hook=pairs, parse_constant=invalid_constant)
+        return SimpleNamespace(**(doc | {"pours": tuple(SimpleNamespace(**p) for p in doc["pours"])}))
+
+    @classmethod
+    def validate_binding(cls, witness, raw, *, pcb_uuid, pcb_sha256):
+        if (witness.raw_sha256, witness.pcb_uuid, witness.pcb_sha256) != (cls.raw_sha256(raw), pcb_uuid, pcb_sha256):
+            raise ValueError(COPPER_TEST_DOUBLE)
+        captured, = raw.pours
+        attached, = witness.pours
+        if (attached.id, attached.parent_id, attached.layer, attached.net) != (
+                captured.id, captured.parent_id, captured.layer, captured.net):
+            raise ValueError(COPPER_TEST_DOUBLE)
+
+
+def _verify_copper_source_test_double(data, raw, *, pcb_uuid, pcb_sha256, raw_sha256, expected):
+    CopperContractTestDouble.validate_binding(expected, raw, pcb_uuid=pcb_uuid, pcb_sha256=pcb_sha256)
+    if sha256(data).hexdigest() != pcb_sha256 or CopperContractTestDouble.raw_sha256(raw) != raw_sha256:
+        raise ValueError(COPPER_TEST_DOUBLE)
+    source_rows = (row.partition(b"||") for row in data.splitlines())
+    regions, = (json.loads(payload.removesuffix(b"|"))["pourFill"] for head, _, payload in source_rows
+                if json.loads(head)["type"] == "POURED")
+    attached, = expected.pours
+    if json.dumps(attached.regions) != json.dumps(regions):
+        raise ValueError(COPPER_TEST_DOUBLE)
+    return expected
+
+
+class CopperHistoryTests(_G01HistoryFixture):
+    def setUp(self):
+        super().setUp()
+        self.complete_archives = self.captures.copy()
+        self.evidence, self.pcbs = {}, {}
+        if REAL_K04:
+            self.assertIsNotNone(MODULE._load_copper_verification(), "--k04 requires installed K02 and D01")
+        else:
+            self.enterContext(patch.dict(MODULE.main.__globals__, {
+                "_load_copper_verification": lambda: (CopperContractTestDouble, _verify_copper_source_test_double),
+            }))
+        for case in CASES:
+            self.copper_fixture(case)
+
+    def copper_fixture(self, case, *, layer="2", net="GND"):
+        raw, data, payload, marker = self.evidence[case] = _copper_only_protocol_test_double(case, layer, net)
+        path = self.root / f"{COPPER_TEST_DOUBLE}-{case}.fixture.bin"
+        path.write_bytes(data)
+        self.pcbs[case] = path
+        pcb_pin = marker["before"]["board_sha256"]
+        self.table(case, source_sha256_before_read=pcb_pin, source_sha256_after_read=pcb_pin,
+                   L2_real_fill_ids_and_check_rectangle_coverage=("missing", "", "", COPPER_TEST_DOUBLE))
+        self.copper_archive(case)
+
+    def copper_archive(self, case, edit=lambda value: value, *, attached=True, diagnostics=None):
+        raw, _, payload, marker = self.evidence[case]
+        self.partial(case, raw, marker_changes=marker, diagnostics=diagnostics,
+                     files={MODULE.COPPER_WITNESS: edit(payload)} if attached else None)
+
+    def copper_args(self):
+        return self.args() + [
+            item for role, case in zip(("b0", "wrong", "b1"), CASES, strict=True)
+            for item in (f"--{role}-copper-pcb", str(self.pcbs[case]))
+        ]
+
+    def watch_original_reads(self):
+        reader = MODULE.history._read_local_file
+        reads = []
+
+        def recorded(path, limit):
+            if path.suffix == ".bin":
+                reads.append(path)
+            return reader(path, limit)
+
+        self.enterContext(patch.object(MODULE.history, "_read_local_file", side_effect=recorded))
+        return reads
+
+    def test_three_copper_attachments_keep_unknowns_and_default_redaction(self):
+        before = self.local_bytes()
+        self.incomparable("CAPTURE_PARTIAL_WITNESS_UNSUPPORTED")
+        code, out, err = self.check(argv=self.copper_args(), cli=REAL_K04)
+        self.assertEqual(code, 2, err)
+        for case in CASES:
+            self.assertIn(f"{case} - CAPTURE_PARTIAL", err)
+            self.assertIn(f"{case} - UNKNOWN_PLANE", err)
+        self.assertEqual(err.count("MANUAL_PLANE_OBSERVATION_MISSING"), 3)
+        self.assertNotIn("G01_DELTAS_UNAVAILABLE", err)
+        self.deltas(out)
+        self.assertEqual(self.check(show=False, argv=self.copper_args(), cli=REAL_K04), (2, "", err))
+        self.assertEqual(self.local_bytes(), before)
+
+    def test_missing_arguments_or_dependencies_fail_before_original_reads(self):
+        reads = self.watch_original_reads()
+        args = self.copper_args()
+        for invalid in (args[:-2], args + args[-2:], args[:-1] + ["--private-copper-path"]):
+            code, out, err = self.check(argv=invalid)
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("INVALID_ARGUMENTS", err)
+        with patch.dict(MODULE.main.__globals__, {"_load_copper_verification": lambda: None}):
+            self.incomparable("G01_COPPER_VERIFICATION_REQUIRED", argv=args)
+        self.assertEqual(reads, [])
+
+    def test_group_cannot_mix_attached_partial_with_other_archives(self):
+        reads = self.watch_original_reads()
+        self.copper_archive("B1", attached=False)
+        self.incomparable("CAPTURE_PARTIAL_COPPER_WITNESS_REQUIRED", argv=self.copper_args())
+        self.captures["B1"] = self.complete_archives["B1"]
+        self.table("B1")
+        self.incomparable("CAPTURE_PARTIAL_COPPER_WITNESS_REQUIRED", argv=self.copper_args())
+        self.assertEqual(reads, [])
+
+    def test_corrupted_or_forged_attachment_is_rejected_before_reading_originals(self):
+        reads = self.watch_original_reads()
+        for old, new, reason in (
+            (b'"format":', b'"private-dup": 1, "private-dup": 2, "format":', "G01_COPPER_WITNESS_INVALID"),
+            (b'"strokeWidth": 1.5', b'"strokeWidth": NaN', "G01_COPPER_WITNESS_INVALID"),
+            (b'"strokeWidth": 1.5', b'"strokeWidth": 1.50000000000000001', "G01_COPPER_WITNESS_PRECISION_LOSS"),
+            (json.loads(self.evidence["B1"][2])["raw_sha256"].encode(), b"0" * 64,
+             "G01_COPPER_WITNESS_BINDING_MISMATCH"),
+        ):
+            with self.subTest(reason=reason):
+                def edit(data):
+                    changed = data.replace(old, new, 1)
+                    self.assertNotEqual(changed, data)
+                    return changed
+
+                self.copper_archive("B1", edit)
+                self.incomparable(f"copper-witness.json {reason}", argv=self.copper_args())
+        self.assertEqual(reads, [])
+
+    def test_ordinary_poured_must_belong_to_the_frozen_reference_layer_and_net(self):
+        reads = self.watch_original_reads()
+        for layer, net in (("1", "GND"), ("2", "private-other-net")):
+            with self.subTest(layer=layer, net=net):
+                self.copper_fixture("B1", layer=layer, net=net)
+                self.incomparable("G01_COPPER_REFERENCE_POUR_REQUIRED", argv=self.copper_args())
+        self.assertEqual(reads, [])
+
+    def test_original_files_are_bounded_regular_private_files_and_bound_to_the_role(self):
+        original = self.pcbs["B1"]
+        missing = self.root / "private-nonexistent.fixture.bin"
+        empty = self.root / "private-empty.fixture.bin"
+        empty.touch()
+        oversized = self.root / "private-oversized.fixture.bin"
+        with oversized.open("wb") as handle:
+            handle.truncate(MODULE.history._SOURCE_PCB_MAX + 1)
+        for path in (missing, empty, oversized, self.captures["B1"] / MODULE.COPPER_WITNESS):
+            self.pcbs["B1"] = path
+            self.incomparable("B1 - G01_COPPER_PCB_FILE_INVALID", argv=self.copper_args())
+        self.pcbs["B1"] = self.pcbs["Bwrong"]
+        self.incomparable("B1 - G01_COPPER_PCB_DIGEST_MISMATCH", argv=self.copper_args())
+        # A local hard link is not an independently scoped original input.
+        linked = self.root / "private-hardlink.fixture.bin"
+        linked.hardlink_to(original)
+        self.pcbs["B1"] = linked
+        self.incomparable("B1 - G01_COPPER_PCB_FILE_INVALID", argv=self.copper_args())
+
+    def test_exact_tokens_reach_d01_without_discarding_native_integer_type_or_signed_zero(self):
+        for old, new in ((b"1.5", b"1.50"), (b"-0.0", b"-0.00")):
+            self.copper_archive("B1", lambda data: data.replace(old, new, 1))
+            self.deltas(self.check(argv=self.copper_args())[1])
+        for old, new in ((b"1.5", b"1.625"), (b"-0.0", b"0.0"), (b", 2,", b", 2.0,")):
+            with self.subTest(old=old, new=new):
+                self.copper_archive("B1", lambda data: data.replace(old, new, 1))
+                self.incomparable("G01_COPPER_SOURCE_MISMATCH", argv=self.copper_args())
+
+    def test_verifier_must_return_the_checked_witness_and_never_echo_a_warning(self):
+        contract, _ = MODULE.main.__globals__["_load_copper_verification"]()
+
+        class IncompatibleVerifierTestDouble(Exception):
+            pass
+
+        def error(*args, **pins):
+            raise IncompatibleVerifierTestDouble(COPPER_TEST_DOUBLE)
+
+        def bad_function(data, raw, **pins):
+            warnings.warn(COPPER_TEST_DOUBLE, RuntimeWarning, stacklevel=1)
+            return pins["expected"]
+
+        for wrong in (lambda *args, **pins: None, lambda *args, **pins: object(), bad_function, error):
+            with patch.dict(MODULE.main.__globals__, {"_load_copper_verification": lambda: (contract, wrong)}):
+                self.incomparable("G01_COPPER_SOURCE_MISMATCH", argv=self.copper_args())
+
+    def test_raw_path_and_replay_binding_cannot_be_bypassed_by_an_attachment(self):
+        reads = self.watch_original_reads()
+        args = self.copper_args()
+        wrong_pin = args.copy()
+        wrong_pin[wrong_pin.index("--b1") + 4] = "7" * 64
+        self.incomparable("G01_MANIFEST_PIN_MISMATCH", argv=wrong_pin)
+        raw, _, _, _ = self.evidence["B1"]
+        reproduced = self.replay(raw, FIXTURE.OVERRIDES)
+        edited = Diagnostics((*raw.diagnostics.items, *reproduced.items[:-1],
+                              replace(reproduced.items[-1], message=COPPER_TEST_DOUBLE + "-forged")))
+        self.copper_archive("B1", diagnostics=edited)
+        self.incomparable("CAPTURE_DIAGNOSTICS_MISMATCH", argv=self.copper_args())
+        self.assertEqual(reads, [])
 
 
 if __name__ == "__main__":
