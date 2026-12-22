@@ -2,11 +2,13 @@
 
 import builtins
 from dataclasses import replace
+from decimal import Decimal
 from fractions import Fraction
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 from itertools import product
 import json
+from math import copysign
 from os import utime
 from pathlib import Path
 import re
@@ -41,6 +43,9 @@ _pad_history_spec.loader.exec_module(pad_history)
 _g01_history_spec = spec_from_file_location("v03_g01_history", _path.with_name("g01_history.py"))
 g01_history = module_from_spec(_g01_history_spec)
 _g01_history_spec.loader.exec_module(g01_history)
+_copper_fixture_spec = spec_from_file_location("v03_g01_copper_fixture", _path.with_name("g01_copper_fixture.py"))
+g01_copper = module_from_spec(_copper_fixture_spec)
+_copper_fixture_spec.loader.exec_module(g01_copper)
 
 
 @pytest.fixture
@@ -85,6 +90,91 @@ def test_g01_history_missing_reference_copper_controls_change_only_the_reference
     assert raw.layers[2].id == altered.layers[2].id == "2"
     assert raw.layers[2].thickness == 1.4 and altered.layers[2].thickness == thickness
     assert replace(altered, layers=(*altered.layers[:2], replace(altered.layers[2], thickness=1.4))) == raw
+
+
+def test_g01_copper_journal_has_only_parser_atoms_and_keeps_native_token_types():
+    source = g01_copper.journal("not-an-editor-board", "B0-fixture", "boundary-test", "GND")
+    data = [line.split(b"||", 1) for line in source.splitlines()]
+    headers = [json.loads(header) for header, _ in data]
+    bodies = [json.loads(body.removesuffix(b"|")) for _, body in data]
+    assert [header["type"] for header in headers] == ["DOCHEAD", "META", "POUR", "POURED"]
+    assert g01_copper.TEST_DOUBLE in bodies[1]["title"]
+    assert bodies[2] == {"layerId": 2, "netName": "GND"}
+    assert json.loads(headers[3]["id"]) == ["POURED", "boundary-test"]
+    solid, stroke = bodies[3]["pourFill"]
+    assert solid["path"][1][2:6] == ["ARC", -90, 8, 1]
+    assert not stroke["fill"] and stroke["strokeWidth"] == 1.5
+    first, _, _, wide, _ = stroke["path"][0]
+    assert type(first) is float and copysign(1, first) == -1
+    assert type(wide) is int and wide == 9007199254740993 and int(float(wide)) != wide
+
+
+@pytest.mark.parametrize("variant", ("changed-arc", "reversed-ring", "reordered-subpaths", "integer-to-float", "signed-zero"))
+def test_g01_copper_identity_mutations_preserve_ids_but_change_exact_native_evidence(variant):
+    before = g01_copper.regions()
+    after = g01_copper.mutate_paths(variant)
+    assert [(row["id"], row["fill"], row["strokeWidth"]) for row in before] == [
+        (row["id"], row["fill"], row["strokeWidth"]) for row in after
+    ]
+    assert json.dumps(before) != json.dumps(after)
+    if variant == "integer-to-float":
+        assert before == after and type(after[0]["path"][0][3]) is float
+    elif variant == "signed-zero":
+        assert before == after and copysign(1, after[1]["path"][0][0]) == 1
+    elif variant == "changed-arc":
+        assert before[0]["path"][1][3] == -90 and after[0]["path"][1][3] == -75
+    elif variant == "reversed-ring":
+        def vertices(path):
+            return [tuple(path[:2]), *zip(path[3::2], path[4::2], strict=True)]
+
+        assert vertices(after[0]["path"][0]) == vertices(before[0]["path"][0])[::-1]
+    else:
+        assert after[0]["path"] == before[0]["path"][::-1]
+    assert g01_copper.regions() == before  # Fresh input for the next variant.
+
+
+@pytest.mark.parametrize("compact", (False, True), ids=("witness", "source"))
+def test_g01_copper_decimal_controls_distinguish_equal_spelling_and_hidden_value_change(compact):
+    original = b'{"strokeWidth":1.5,"other":3}' if compact else b'{"strokeWidth": 1.5, "other": 3}'
+    equivalent = g01_copper.spell_stroke(original, "equivalent-decimal", compact=compact)
+    hidden = g01_copper.spell_stroke(original, "hidden-decimal", compact=compact)
+    assert len({original, equivalent, hidden}) == 3
+    assert json.loads(original) == json.loads(equivalent) == json.loads(hidden)
+
+    def exact(data):
+        return json.loads(data, parse_float=Decimal)["strokeWidth"]
+
+    assert exact(original) == exact(equivalent) != exact(hidden)
+    with pytest.raises(g01_copper.FixtureError, match="one canonical stroke token"):
+        g01_copper.spell_stroke(b"{}" + original * 2, "hidden-decimal", compact=compact)
+
+
+def test_g01_copper_argument_refusal_rejects_values_partial_rows_or_changed_usage(
+    golden_g01_delta_test_double,
+):
+    usage = (
+        "usage: check_g01_history.py [-h] --digest-scope {pcb-bytes}\n"
+        " --b0 FORM FORM_SHA256 CAPTURE_DIR MANIFEST_SHA256\n"
+        " --wrong FORM FORM_SHA256 CAPTURE_DIR MANIFEST_SHA256\n"
+        " --b1 FORM FORM_SHA256 CAPTURE_DIR MANIFEST_SHA256 [--show-g01-deltas-nm]\n"
+        " [--b0-copper-pcb FILE] [--wrong-copper-pcb FILE] [--b1-copper-pcb FILE]\n"
+        "INVALID_ARGUMENTS: see --help.\n"
+    )
+
+    def verify(output, stderr):
+        g01_history._check_result(CompletedProcess([], 2, output, stderr), "fixture", argument_refusal=True)
+
+    verify("", usage)
+    for stderr in (
+        usage.replace("FILE]", "local/copied-data.bin]", 1),
+        usage.replace("[-h]", "[-h] [-h]"),
+        usage.replace("INVALID_ARGUMENTS", "UNKNOWN_PLANE"),
+        usage + "leaked after summary\n",
+    ):
+        with pytest.raises(g01_history._pad.PadHistoryError, match="unexpected or unredacted"):
+            verify("", stderr)
+    with pytest.raises(g01_history._pad.PadHistoryError, match="output when redacted"):
+        verify(golden_g01_delta_test_double.splitlines()[0], usage)
 
 
 def test_g01_history_rejects_every_changed_sign_and_mutated_row(golden_g01_delta_test_double):
@@ -195,9 +285,10 @@ def test_g01_history_refuses_link_before_resolving_archive_directory(tmp_path, m
     assert str(linked) not in captured.err
 
 
-@pytest.mark.parametrize("fault", ("timeout", "mtime-only", "unexpected-stdout", "external-mtime-only"))
+@pytest.mark.parametrize("copper_controls", (False, True), ids=("legacy", "with-copper"))
+@pytest.mark.parametrize("fault", ("timeout", "mtime-only", "bytes-only", "unexpected-stdout", "external-mtime-only"))
 def test_g01_history_failures_are_redacted_no_retry_and_remove_temporary_files(
-    fault, pinned_g01_history_test_double, monkeypatch, capsys,
+    fault, copper_controls, pinned_g01_history_test_double, monkeypatch, capsys,
 ):
     directory = pinned_g01_history_test_double
     calls, roots = [], []
@@ -214,10 +305,17 @@ def test_g01_history_failures_are_redacted_no_retry_and_remove_temporary_files(
         assert command[6:8] == ["--digest-scope", "pcb-bytes"]
         assert command[8::5][:3] == ["--b0", "--wrong", "--b1"]
         assert command[-1] == "--show-g01-deltas-nm"
+        flags = [option for option in command if option.endswith("-copper-pcb")]
+        assert flags == (["--b0-copper-pcb", "--wrong-copper-pcb", "--b1-copper-pcb"] if copper_controls else [])
         if fault == "timeout":
             raise TimeoutExpired(command, 45, output=poison, stderr=poison)
+        input_path = roots[0] / ("journal-TEST_DOUBLE.bin" if copper_controls else "input-TEST_DOUBLE.bin")
         if fault == "mtime-only":
-            change_mtime(roots[0] / "input-TEST_DOUBLE.bin")
+            change_mtime(input_path)
+        if fault == "bytes-only":
+            info = input_path.stat()
+            input_path.write_bytes(b"edited test input")
+            utime(input_path, ns=(info.st_atime_ns, info.st_mtime_ns))
         if fault == "external-mtime-only":
             change_mtime(directory / "check_g01_history.py")
         output = poison if fault == "unexpected-stdout" else b""
@@ -228,15 +326,24 @@ def test_g01_history_failures_are_redacted_no_retry_and_remove_temporary_files(
         script = root / "input-TEST_DOUBLE.bin"
         script.write_bytes(b"explicit fixture")
         archive = g01_history._Archive(script, "a" * 64, root, "b" * 64, "revision", "c" * 64, "d" * 64)
-        return g01_history._run_check(root, "fixture", script, (archive,) * 3, show=True)
+        copper_paths = None
+        if copper_controls:
+            journal = root / "journal-TEST_DOUBLE.bin"
+            journal.write_bytes(b"explicit fixture journal")
+            copper_paths = (journal,) * 3
+        return g01_history._run_check(root, "fixture", script, (archive,) * 3, show=True, copper_pcbs=copper_paths)
 
-    monkeypatch.setattr(g01_history, "_exercise", exercise_test_double)
+    monkeypatch.setattr(g01_history, "_exercise_copper" if copper_controls else "_exercise", exercise_test_double)
     monkeypatch.setattr(g01_history.subprocess, "run", fake_process)
-    assert g01_history.main(["--b-dir", str(directory)]) == 1
+    args = ["--b-dir", str(directory)]
+    if copper_controls:
+        args.append("--copper-controls")
+    assert g01_history.main(args) == 1
     captured = capsys.readouterr()
     reason = {
         "timeout": "checker/timeout-45s [fixture]",
         "mtime-only": "inventory-after/changed [fixture]: temporary input bytes or modification time changed",
+        "bytes-only": "inventory-after/changed [fixture]: temporary input bytes or modification time changed",
         "unexpected-stdout": "result-check/mismatch [fixture]: wrong directed nm rows or output when redacted",
         "external-mtime-only": "external-input-recheck/changed: pinned B02 input bytes or mtime changed",
     }[fault]

@@ -30,8 +30,8 @@ except (Exception, KeyboardInterrupt):
     raise SystemExit(1) from None
 _failure, _phase, _sha = _pad._failure, _pad._phase, _pad._sha
 _CHECKER = "check_g01_history.py"
-# B02 dcf49a0fdc728c2be27ce523102d41be861ce071: the previous four inputs are unchanged.
-_PINS = {**_pad._PINS, _CHECKER: "b74e1f570d0e6b7e8779b7feb9b9d74a26c15aec74bb36a31333d9d4523a222d"}
+# B02 6dbcc69082a0ca02d3dc657605f6de0a133fdd90: the previous four inputs are unchanged.
+_PINS = {**_pad._PINS, _CHECKER: "750d89843383a17244bbc14cee643bf73631444614a0cf1bbbba362a868a937d"}
 _CASES = ("B0", "Bwrong", "B1")
 _OPTIONS = ("b0", "wrong", "b1")
 _PARTIAL = ("partial", "partial-agrees")
@@ -51,6 +51,7 @@ _OVERRIDES = (
 _BLOCKED = "G01_HISTORY_BLOCKED: no approval for analysis, comparison, or acceptance."
 _REVIEW = "REVIEW_REQUIRED: archived B0/Bwrong/B1 G01 correspondence only; not a site read or acceptance."
 _UNAVAILABLE = "B-history - G01_DELTAS_UNAVAILABLE"
+_INVALID_ARGUMENTS = "INVALID_ARGUMENTS: see --help."
 
 # Authored raw geometry, in mm. Breakpoints are deliberately not all nominal.
 # These literal observations do not read the design, manual table, or a snapshot.
@@ -92,6 +93,7 @@ class _Archive(NamedTuple):
     revision: str
     pcb_sha: str
     projection_sha: str
+    pcb: Path | None = None
 
 
 def _read_pins(directory):
@@ -289,7 +291,7 @@ def _form(template, case, profile, variant, label, pcb_sha):
     return stream.getvalue().encode("utf-8")
 
 
-def _archive(root, template, case, *, profile="partial", variant=None):
+def _archive(root, template, case, *, profile="partial", variant=None, copper_builder=None):
     from jlceda_sipi import __version__
     from jlceda_sipi.contracts import Diagnostic, Diagnostics, Run, RunStatus, Snapshot, Stage, to_document
     from jlceda_sipi.pipeline.analysis import replay_normalization
@@ -299,7 +301,11 @@ def _archive(root, template, case, *, profile="partial", variant=None):
     pcb_sha = _fixture_sha(f"{label}:not-native-pcb-bytes")
     raw = _raw(case, profile, variant, label)
     witness_bytes = None
-    if variant == "unverified-copper-attachment":
+    source_bytes = None
+    if copper_builder is not None:
+        raw, source_bytes, witness_bytes = copper_builder(raw, label, variant, pcb_uuid=_PCB)
+        pcb_sha = _sha(source_bytes)
+    elif variant == "unverified-copper-attachment":
         from jlceda_sipi.contracts import copper
 
         # A valid association is weaker than copper coverage. This stand-in
@@ -349,6 +355,10 @@ def _archive(root, template, case, *, profile="partial", variant=None):
     form = directory / "manual-TEST_DOUBLE.csv"
     form_bytes = _form(template, case, profile, variant, label, pcb_sha)
     form.write_bytes(form_bytes)
+    pcb_path = None
+    if source_bytes is not None:
+        pcb_path = directory / "copper-journal-TEST_DOUBLE.bin"
+        pcb_path.write_bytes(source_bytes)
     writer = RunWriter(directory / "capture-TEST_DOUBLE")
     for name, content in (("capture.json", marker), ("inputs/raw.json", raw), ("raw.json", raw),
                           ("inputs/selection.json", raw.selection)):
@@ -364,8 +374,9 @@ def _archive(root, template, case, *, profile="partial", variant=None):
         status = RunStatus.PARTIAL
         diagnostics = Diagnostics(tuple(dict.fromkeys((*raw.diagnostics.items, *result.items))))
         if variant == "restamped-diagnostics":
-            first, *remaining = diagnostics.items
-            diagnostics = Diagnostics((replace(first, path="/pours/0/outline"), *remaining))
+            index = next(i for i, item in enumerate(diagnostics.items) if item.blocking)
+            mutated = replace(diagnostics.items[index], path="/pours/0/outline")
+            diagnostics = Diagnostics((*diagnostics.items[:index], mutated, *diagnostics.items[index + 1:]))
         if witness_bytes is not None:
             writer.write_bytes("copper-witness.json", witness_bytes)
     sealed = writer.finish(Run(
@@ -373,17 +384,20 @@ def _archive(root, template, case, *, profile="partial", variant=None):
         selection=raw.selection, comparison_key=key, diagnostics=diagnostics,
     ))
     loaded = load_run(writer.directory, allow_incomplete=True)
+    artifacts = {a.path for a in loaded.run.artifacts}
     if (loaded.run.status != status or loaded.run.diagnostics != diagnostics
             or loaded.manifest_sha256 != sealed.manifest_sha256
             or loaded.read_bytes("raw.json") != loaded.read_bytes("inputs/raw.json")
             or loaded.read_bytes("inputs/overrides.json") != stored_options
-            or ("snapshot.json" in {a.path for a in loaded.run.artifacts}) != (status == RunStatus.COMPLETE)):
+            or ("snapshot.json" in artifacts) != (status == RunStatus.COMPLETE)
+            or ("copper-witness.json" in artifacts) != (witness_bytes is not None)
+            or witness_bytes is not None and loaded.read_bytes("copper-witness.json") != witness_bytes):
         raise _pad.PadHistoryError("K03 did not reload the expected capture profile")
     return _Archive(form, _sha(form_bytes), writer.directory, loaded.manifest_sha256, raw.revision, pcb_sha,
-                    raw.input_sha256)
+                    raw.input_sha256, pcb_path)
 
 
-def _check_result(result, label, *, stdout="", exit_code=2, required=()):
+def _check_result(result, label, *, stdout="", exit_code=2, required=(), argument_refusal=False):
     def mismatch(detail):
         return _failure("result-check", "mismatch", label, detail)
 
@@ -392,6 +406,18 @@ def _check_result(result, label, *, stdout="", exit_code=2, required=()):
     if result.stdout != stdout:
         raise mismatch("wrong directed nm rows or output when redacted")
     lines = result.stderr.splitlines()
+    if argument_refusal:
+        # argparse wraps usage according to console width. Compare the fixed
+        # synopsis after splitting whitespace, never any received argument.
+        usage = " ".join(lines[:-1]).split()
+        expected = ["usage:", _CHECKER, "[-h]", "--digest-scope", "{pcb-bytes}",
+                    *(value for role in _OPTIONS
+                      for value in (f"--{role}", "FORM", "FORM_SHA256", "CAPTURE_DIR", "MANIFEST_SHA256")),
+                    "[--show-g01-deltas-nm]",
+                    *(value for role in _OPTIONS for value in (f"[--{role}-copper-pcb", "FILE]"))]
+        if not lines or lines[-1] != _INVALID_ARGUMENTS or usage != expected:
+            raise mismatch("unexpected or unredacted B02 argument refusal")
+        return
     final = _BLOCKED if exit_code == 2 else _REVIEW
     need = {*required, final}
     if not lines or lines[-1] != final or not need <= set(lines):
@@ -400,10 +426,14 @@ def _check_result(result, label, *, stdout="", exit_code=2, required=()):
         raise mismatch("unexpected, duplicate or unredacted B02 diagnostic")
 
 
-def _run_check(root, label, script, archives, *, show=False, **expectation):
+def _run_check(root, label, script, archives, *, show=False, copper_pcbs=None, **expectation):
     command = [sys.executable, "-I", "-B", "-X", "utf8", str(script), "--digest-scope", "pcb-bytes"]
     for role, archive in zip(_OPTIONS, archives, strict=True):
         command.extend((f"--{role}", *map(str, archive[:4])))
+    if copper_pcbs is not None:
+        for role, path in zip(_OPTIONS, copper_pcbs, strict=True):
+            if path is not None:
+                command.extend((f"--{role}-copper-pcb", str(path)))
     if show:
         command.append("--show-g01-deltas-nm")
     with _phase("inventory-before", label, rejection="invalid-entry"):
@@ -424,18 +454,60 @@ def _run_check(root, label, script, archives, *, show=False, **expectation):
     return dict(exit_code=result.returncode, delta_rows=len(result.stdout.splitlines()))
 
 
-def _exercise(root, inputs):
-    with _phase("dependencies"):
-        from jlceda_sipi.pipeline.analysis import replay_normalization
-        from jlceda_sipi.storage import RunWriter
-
+def _stage_inputs(root, inputs):
     staged = root / "pinned-input" / "B"
     staged.mkdir(parents=True)
     for name, data in inputs.items():
         (staged / name).write_bytes(data)
     template = inputs["manual-observation.v1.csv"]
     lines = {row[0]: i for i, row in enumerate(csv.reader(template.decode("utf-8").splitlines(), strict=True), 1)}
-    script = staged / _CHECKER
+    def field(case, item, reason):
+        return f"{case}:{lines[item]} {item} {reason}"
+
+    return staged / _CHECKER, template, field
+
+
+def _independent(trio):
+    if any(len({getattr(entry, field) for entry in trio}) != 3
+           for field in ("form_sha", "manifest_sha", "revision", "pcb_sha", "projection_sha")):
+        raise _pad.PadHistoryError("test controls do not have independent pins and raw revision markers")
+    return trio
+
+
+def _partial_diagnostics(field, case, *, capture=True, unknown=True, manual_missing=True):
+    return (
+        *((f"{case} - CAPTURE_PARTIAL",) if capture else ()),
+        *((f"{case} - UNKNOWN_PLANE",) if capture and unknown else ()),
+        *((field(case, _FILL, "MANUAL_PLANE_OBSERVATION_MISSING"),) if manual_missing else ()),
+    )
+
+
+def _dimension_diagnostics(field, case):
+    required = []
+    manual = dict(_readings(case, "partial"))
+    for item, delta, _, status in _oracle(case, "partial"):
+        is_length = item.endswith("_segment_count")
+        length_conflicts = is_length and abs(Decimal(manual[item][0].split(";")[0]) - Decimal("60")) > Decimal("0.1")
+        if length_conflicts or (not is_length and delta):
+            required.append(field(case, item, "FROZEN_VALUE_CONFLICT"))
+        if length_conflicts:
+            required.append(field(case, item, "PATH_LENGTH_CONFLICT"))
+        if is_length and status == "OVER_LIMIT":
+            required.append(field(case, item, "CAPTURE_LENGTH_OR_COUNT_MISMATCH"))
+        elif not is_length and delta:
+            required.append(field(case, item, "CAPTURE_WIDTH_MISMATCH" if item.endswith("_width")
+                                  else "CAPTURE_GAP_MISMATCH"))
+        if status == "OVER_LIMIT":
+            required.append(field(case, item, "G01_DELTA_OVER_LIMIT"))
+    return tuple(required)
+
+
+def _exercise(root, inputs):
+    with _phase("dependencies"):
+        from jlceda_sipi.pipeline.analysis import replay_normalization
+        from jlceda_sipi.storage import RunWriter
+
+    script, template, field = _stage_inputs(root, inputs)
     checks = {}
 
     def archive(case, *, profile="partial", variant=None):
@@ -443,46 +515,16 @@ def _exercise(root, inputs):
             return _archive(root, template, case, profile=profile, variant=variant)
 
     def history(profile):
-        trio = tuple(archive(case, profile=profile) for case in _CASES)
-        if any(len({getattr(entry, field) for entry in trio}) != 3
-               for field in ("form_sha", "manifest_sha", "revision", "pcb_sha", "projection_sha")):
-            raise _pad.PadHistoryError("test controls do not have independent pins and raw revision markers")
-        return trio
+        return _independent(tuple(archive(case, profile=profile) for case in _CASES))
 
     def run(label, archives, **expected):
         checks[label] = _run_check(root, label, script, archives, **expected)
 
-    def field(case, item, reason):
-        return f"{case}:{lines[item]} {item} {reason}"
-
-    def partial(case, *, capture=True, unknown=True, manual_missing=True):
-        return (
-            *((f"{case} - CAPTURE_PARTIAL",) if capture else ()),
-            *((f"{case} - UNKNOWN_PLANE",) if capture and unknown else ()),
-            *((field(case, _FILL, "MANUAL_PLANE_OBSERVATION_MISSING"),) if manual_missing else ()),
-        )
-
-    def dimensions(case):
-        required = []
-        manual = dict(_readings(case, "partial"))
-        for item, delta, _, status in _oracle(case, "partial"):
-            is_length = item.endswith("_segment_count")
-            length_conflicts = is_length and abs(Decimal(manual[item][0].split(";")[0]) - Decimal("60")) > Decimal("0.1")
-            if length_conflicts or (not is_length and delta):
-                required.append(field(case, item, "FROZEN_VALUE_CONFLICT"))
-            if length_conflicts:
-                required.append(field(case, item, "PATH_LENGTH_CONFLICT"))
-            if is_length and status == "OVER_LIMIT":
-                required.append(field(case, item, "CAPTURE_LENGTH_OR_COUNT_MISMATCH"))
-            elif not is_length and delta:
-                required.append(field(case, item, "CAPTURE_WIDTH_MISMATCH" if item.endswith("_width")
-                                      else "CAPTURE_GAP_MISMATCH"))
-            if status == "OVER_LIMIT":
-                required.append(field(case, item, "G01_DELTA_OVER_LIMIT"))
-        return tuple(required)
+    def partial(case, **details):
+        return _partial_diagnostics(field, case, **details)
 
     archives = history("partial")
-    all_partial = tuple(item for case in _CASES for item in (*partial(case), *dimensions(case)))
+    all_partial = tuple(item for case in _CASES for item in (*partial(case), *_dimension_diagnostics(field, case)))
     visible = _expected_stdout("partial")
     run("default-redacted", archives, required=all_partial)
     run("all-33-directed-rows", archives, show=True, stdout=visible, required=all_partial)
@@ -555,6 +597,85 @@ def _exercise(root, inputs):
                 verified_delta_stdout_sha256=_sha(visible.encode("ascii")))
 
 
+def _exercise_copper(root, inputs):
+    with _phase("dependencies"):
+        from jlceda_sipi.adapters.jlceda import verify_copper_source
+        from jlceda_sipi.contracts import copper
+        from jlceda_sipi.pipeline.analysis import replay_normalization
+        from jlceda_sipi.storage import RunWriter
+
+        fixture = SimpleNamespace(**run_path(str(Path(__file__).with_name("g01_copper_fixture.py"))))
+    script, template, field = _stage_inputs(root, inputs)
+    checks = {}
+
+    def archive(case, profile, variant, *, attach=True):
+        with _phase("fixture-manifest", f"{case}-{variant or profile}", rejection="check-failed"):
+            try:
+                return _archive(root, template, case, profile=profile, variant=variant,
+                                copper_builder=fixture.build if attach else None)
+            except fixture.FixtureError as exc:
+                raise _pad.PadHistoryError(str(exc)) from None
+
+    def history(profile):
+        return _independent(tuple(archive(case, profile, None) for case in _CASES))
+
+    def run(label, archives, *, supplied=True, paths=None, **expectation):
+        if supplied and paths is None:
+            paths = tuple(entry.pcb for entry in archives)
+            if any(path is None for path in paths):
+                raise _pad.PadHistoryError("fixture is missing a protocol journal")
+        checks[label] = _run_check(root, label, script, archives, copper_pcbs=paths, **expectation)
+
+    partial = tuple(row for case in _CASES for row in _partial_diagnostics(field, case))
+    measured = partial + tuple(row for case in _CASES for row in _dimension_diagnostics(field, case))
+    visible = _expected_stdout("partial")
+    varied = history("partial")
+    run("copper-bound-redacted", varied, required=measured)
+    run("copper-bound-explicit", varied, show=True, stdout=visible, required=measured)
+    equivalent = archive("B1", "partial", "equivalent-decimal")
+    run("equivalent-decimal", (*varied[:-1], equivalent), show=True, stdout=visible, required=measured)
+    equivalent_source = archive("B1", "partial", "equivalent-source-decimal")
+    run("equivalent-source-decimal", (*varied[:-1], equivalent_source), show=True, stdout=visible, required=measured)
+
+    isolated = history("partial-agrees")
+    paths = tuple(entry.pcb for entry in isolated)
+    run("attached-but-not-opted-in", isolated, show=True, supplied=False, required=(
+        _UNAVAILABLE, *partial, *(f"{case} copper-witness.json CAPTURE_PARTIAL_WITNESS_UNSUPPORTED" for case in _CASES),
+    ))
+    run("incomplete-copper-arguments", isolated, show=True, paths=(*paths[:-1], None), argument_refusal=True)
+    run("swapped-copper-original", isolated, show=True, paths=(*paths[:-1], paths[1]),
+        required=(_UNAVAILABLE, *partial, "B1 - G01_COPPER_PCB_DIGEST_MISMATCH"))
+    run("missing-copper-original", isolated, show=True, paths=(*paths[:-1], root / "absent-TEST_DOUBLE.bin"),
+        required=(_UNAVAILABLE, *partial, "B1 - G01_COPPER_PCB_FILE_INVALID"))
+
+    def blocked(variant, reason, item="copper-witness.json"):
+        last = archive("B1", "partial-agrees", variant)
+        run(variant, (*isolated[:-1], last), show=True, required=(_UNAVAILABLE, *partial, f"B1 {item} {reason}"))
+
+    missing = archive("B1", "partial-agrees", "missing-attachment")
+    # An unrelated unavailable B0 file must not get as far as an attempted
+    # source read when the third K02 attachment is already absent.
+    run("missing-attachment", (*isolated[:-1], missing), show=True,
+        paths=(root / "not-read-TEST_DOUBLE.bin", paths[1], missing.pcb),
+        required=(_UNAVAILABLE, *partial, "B1 copper-witness.json CAPTURE_PARTIAL_COPPER_WITNESS_REQUIRED"))
+    complete = archive("B1", "complete", None, attach=False)
+    run("complete-in-copper-mode", (*isolated[:-1], complete), show=True, paths=paths, required=(
+        _UNAVAILABLE, *_partial_diagnostics(field, "B0"), *_partial_diagnostics(field, "Bwrong"),
+        "B1 copper-witness.json CAPTURE_PARTIAL_COPPER_WITNESS_REQUIRED",
+    ))
+    blocked("missing-reference-pour", "G01_COPPER_REFERENCE_POUR_REQUIRED")
+    blocked("wrong-witness-raw-pin", "G01_COPPER_WITNESS_BINDING_MISMATCH")
+    blocked("invalid-sidecar", "G01_COPPER_WITNESS_INVALID")
+    blocked("hidden-decimal", "G01_COPPER_WITNESS_PRECISION_LOSS")
+    blocked("hidden-source-decimal", "G01_COPPER_SOURCE_PRECISION_LOSS")
+    blocked("restamped-diagnostics", "CAPTURE_DIAGNOSTICS_MISMATCH", "diagnostics.json")
+    for variant in ("changed-arc", "reversed-ring", "reordered-subpaths", "integer-to-float", "signed-zero",
+                    "other-document-uuid", "other-logical-revision"):
+        blocked(variant, "G01_COPPER_SOURCE_MISMATCH")
+    return dict(mode=fixture.TEST_DOUBLE, checks=checks, inputs_unchanged=True,
+                verified_delta_stdout_sha256=_sha(visible.encode("ascii")))
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
         self.print_usage(sys.stderr)
@@ -565,9 +686,11 @@ def main(argv=None):
     parser = _Parser(prog="g01_history.py", description=__doc__, allow_abbrev=False)
     parser.add_argument("--b-dir", type=Path, action="append", required=True,
                         help="unlinked local examples/boards/B from the fixed B02 review archive")
+    parser.add_argument("--copper-controls", action="count", default=0,
+                        help="explicitly exercise three offline POURED attachments without asserting coverage")
     args = parser.parse_args(argv)
-    if len(args.b_dir) != 1:
-        parser.error("specify the fixed input directory exactly once")
+    if len(args.b_dir) != 1 or args.copper_controls > 1:
+        parser.error("specify each argument only once")
     directory, = args.b_dir
     try:
         with _phase("fixed-input-pin", rejection="pin-rejected"):
@@ -576,7 +699,8 @@ def main(argv=None):
             temporary = TemporaryDirectory(prefix=f"{TEST_DOUBLE}-")
         try:
             with _phase("fixture-manifest", rejection="check-failed"):
-                summary = _exercise(Path(temporary.name), pinned[0])
+                verify = _exercise_copper if args.copper_controls else _exercise
+                summary = verify(Path(temporary.name), pinned[0])
         except _pad.PadHistoryError as failure:
             print(f"{TEST_DOUBLE}: {failure.reason}", file=sys.stderr)
             return 1
