@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
+from inspect import Parameter, signature
 import json
 from math import isfinite
 from ntpath import isreserved
@@ -495,6 +496,37 @@ def _inspect_partial(
     return witness
 
 
+def _inspect_copper_source(
+    verifier: Callable[..., copper.CopperWitness], source: bytes, raw: RawBoard,
+    expected: copper.CopperWitness, **pins: str,
+) -> None:
+    # A legacy verifier or a generic **kwargs shim may silently omit the
+    # strict recheck. Require the explicit option at the installed boundary.
+    try:
+        option = signature(verifier, follow_wrapped=False).parameters.get("require_exact_numbers")
+    except (TypeError, ValueError):
+        option = None
+    if option is not None and option.kind is Parameter.KEYWORD_ONLY:
+        try:
+            verified = verifier(source, raw, **pins, expected=expected, require_exact_numbers=True)
+        except ContractError as exc:
+            issue = next(iter(exc.diagnostics.items), None)
+            reason = issue.code if issue is not None else "INVALID_COPPER_SOURCE"
+        else:
+            if verified is expected:
+                return
+            reason = "COPPER_SOURCE_PRECISION_UNAVAILABLE"
+        # Do not propagate raw diagnostics or their exception context.
+        if reason == "COPPER_SOURCE_PRECISION_LOSS":
+            _fail(2, Stage.CAPTURE, reason, "",
+                  "Native copper source contains a number that cannot round-trip without loss")
+        if reason != "COPPER_SOURCE_PRECISION_UNAVAILABLE":
+            _fail(2, Stage.CAPTURE, "INVALID_COPPER_SOURCE", "",
+                  "Native copper witness does not match the locked PCB")
+    _fail(3, Stage.CAPTURE, "PAD_INSPECTION_UNAVAILABLE", "",
+          "Offline pad inspection requires the exact-number D01 copper verifier")
+
+
 def inspect_pads(
     *, capture: Path, manifest_sha256: str, pcb_input: BinaryIO | None, expected: Path | None = None,
 ) -> bytes:
@@ -551,14 +583,9 @@ def inspect_pads(
               "Original PCB bytes do not match the locked capture")
     pins = {"pcb_uuid": pcb_uuid, "pcb_sha256": pcb_sha256, "raw_sha256": raw_sha256}
     if copper_witness is not None:
-        # D01 re-extracts and binds the complete native cache payload, comparing
-        # the K02 int/float encoding and ordered geometry. Its native float64
-        # comparison establishes neither arbitrary decimal exactness nor coverage.
-        try:
-            verify_copper_source(pcb_bytes, raw, **pins, expected=copper_witness)
-        except ContractError:
-            _fail(2, Stage.CAPTURE, "INVALID_COPPER_SOURCE", "",
-                  "Native copper witness does not match the locked PCB")
+        # Match the live native cache without losing decimal digits. This is
+        # still only a source check, not effective reference-plane evidence.
+        _inspect_copper_source(verify_copper_source, pcb_bytes, raw, copper_witness, **pins)
 
     expected_witness = None
     if expected is not None:
