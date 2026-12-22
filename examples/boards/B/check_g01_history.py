@@ -327,6 +327,49 @@ def _bound_copper_witness(form, capture, contract):
     return witness
 
 
+def _load_source_documents():
+    return import_module("jlceda_sipi.adapters.jlceda._project").documents
+
+
+def _check_active_copper_source(data, pcb_uuid, revision, witness):
+    """Inspect only original number tokens in the selected active POURED set."""
+    active = {}
+    selected = False
+    selected_count = 0
+
+    def observe(kind, header, row, payload):
+        nonlocal selected, selected_count
+        if kind == "DOCHEAD":
+            selected = row["docType"] == "PCB" and row.get("uuid") == pcb_uuid
+            selected_count += int(selected)
+        elif selected and kind == "POURED":
+            identity = header["id"]
+            if type(identity) is not str or type(payload) is not str:
+                raise ValueError
+            if payload:
+                active[identity] = payload
+            else:
+                active.pop(identity, None)
+
+    # D01 owns decoding, record boundaries and revision semantics. The
+    # observer supplies only the original text erased by float64 decoding.
+    documents = _load_source_documents()(BytesIO(data), "PCB source", observe=observe)
+    selected_docs = [doc for doc in documents if doc.uuid == pcb_uuid]
+    if selected_count != 1 or len(selected_docs) != 1 or selected_docs[0].state_sha256 != revision:
+        raise ValueError
+    parents = set()
+    for identity in active:
+        key = json.loads(identity)
+        if (type(key) is not list or len(key) != 2 or key[0] != "POURED"
+                or type(key[1]) is not str or key[1] in parents):
+            raise ValueError
+        parents.add(key[1])
+    if not parents or parents != {row.parent_id for row in witness.pours}:
+        raise ValueError
+    for payload in active.values():
+        json.loads(payload, parse_float=_exact_number)
+
+
 def _verify_copper_history(series, inputs, captures, problems):
     # The optional APIs can raise version-specific exceptions. Their data,
     # including validators' messages and warnings, never becomes output.
@@ -372,9 +415,12 @@ def _verify_copper_history(series, inputs, captures, problems):
                 verified = verify(data, capture.raw, pcb_uuid=capture.marker["board_uuid"],
                                   pcb_sha256=capture.pcb_sha256, raw_sha256=contract.raw_sha256(capture.raw),
                                   expected=witness)
+                if verified is not witness:
+                    raise ValueError
+                _check_active_copper_source(data, capture.marker["board_uuid"], capture.raw.revision, witness)
+        except _PrecisionLoss:
+            form.issue("G01_COPPER_SOURCE_PRECISION_LOSS", COPPER_WITNESS)
         except Exception:
-            verified = None
-        if verified is not witness:
             form.issue("G01_COPPER_SOURCE_MISMATCH", COPPER_WITNESS)
     return len(problems) == begin
 

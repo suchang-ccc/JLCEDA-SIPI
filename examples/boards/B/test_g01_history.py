@@ -3,7 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from hashlib import sha256
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 from runpy import run_path
@@ -421,6 +421,37 @@ def _journal_digest_test_double(obj):
     return sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
+def _copper_documents_test_double(stream, label, *, observe):
+    """Exercise the observe callback against only the generated protocol doubles."""
+    docs, records = [], {}
+    selected = None
+
+    def finish():
+        if selected is not None:
+            revision = _journal_digest_test_double(sorted((identity, _journal_digest_test_double(fields))
+                                                          for identity, fields in records.items()))
+            docs.append(SimpleNamespace(uuid=selected, state_sha256=revision))
+
+    for line in stream:
+        header_text, _, payload = line.decode("utf-8").rstrip("\r\n").partition("||")
+        header, payload = json.loads(header_text), payload.removesuffix("|")
+        row = json.loads(payload) if payload else None
+        kind = header["type"]
+        if kind == "DOCHEAD":
+            finish()
+            selected = row["uuid"] if row["docType"] == "PCB" else None
+            records.clear()
+        elif selected is not None:
+            identity = kind, header["id"]
+            if payload:
+                records[identity] = row
+            else:
+                records.pop(identity, None)
+        observe(kind, header, row, payload)
+    finish()
+    return docs
+
+
 def _copper_only_protocol_test_double(case, layer, net):
     """Satisfies the D01 POURED parser but contains no board, design, or editor project."""
     raw = FIXTURE.raw_capture_test_double(case, partial=True)
@@ -493,11 +524,23 @@ def _verify_copper_source_test_double(data, raw, *, pcb_uuid, pcb_sha256, raw_sh
     CopperContractTestDouble.validate_binding(expected, raw, pcb_uuid=pcb_uuid, pcb_sha256=pcb_sha256)
     if sha256(data).hexdigest() != pcb_sha256 or CopperContractTestDouble.raw_sha256(raw) != raw_sha256:
         raise ValueError(COPPER_TEST_DOUBLE)
-    source_rows = (row.partition(b"||") for row in data.splitlines())
-    regions, = (json.loads(payload.removesuffix(b"|"))["pourFill"] for head, _, payload in source_rows
-                if json.loads(head)["type"] == "POURED")
+    active, selected = {}, False
+
+    def observe(kind, header, row, payload):
+        nonlocal selected
+        if kind == "DOCHEAD":
+            selected = row["docType"] == "PCB" and row["uuid"] == pcb_uuid
+        elif selected and kind == "POURED":
+            if payload:
+                active[header["id"]] = row
+            else:
+                active.pop(header["id"], None)
+
+    docs = _copper_documents_test_double(BytesIO(data), "test-double", observe=observe)
+    doc, = (doc for doc in docs if doc.uuid == pcb_uuid)
     attached, = expected.pours
-    if json.dumps(attached.regions) != json.dumps(regions):
+    regions, = (row["pourFill"] for row in active.values())
+    if doc.state_sha256 != raw.revision or json.dumps(attached.regions) != json.dumps(regions):
         raise ValueError(COPPER_TEST_DOUBLE)
     return expected
 
@@ -512,16 +555,22 @@ class CopperHistoryTests(_G01HistoryFixture):
         else:
             self.enterContext(patch.dict(MODULE.main.__globals__, {
                 "_load_copper_verification": lambda: (CopperContractTestDouble, _verify_copper_source_test_double),
+                "_load_source_documents": lambda: _copper_documents_test_double,
             }))
         for case in CASES:
             self.copper_fixture(case)
 
-    def copper_fixture(self, case, *, layer="2", net="GND"):
-        raw, data, payload, marker = self.evidence[case] = _copper_only_protocol_test_double(case, layer, net)
+    def copper_fixture(self, case, *, layer="2", net="GND", edit_source=lambda data: data):
+        raw, data, payload, marker = _copper_only_protocol_test_double(case, layer, net)
+        data = edit_source(data)
+        pcb_pin = sha256(data).hexdigest()
+        marker = {when: {**info, "board_sha256": pcb_pin} for when, info in marker.items()}
+        attachment = json.loads(payload)
+        attachment["pcb_sha256"] = pcb_pin
+        self.evidence[case] = raw, data, json.dumps(attachment).encode(), marker
         path = self.root / f"{COPPER_TEST_DOUBLE}-{case}.fixture.bin"
         path.write_bytes(data)
         self.pcbs[case] = path
-        pcb_pin = marker["before"]["board_sha256"]
         self.table(case, source_sha256_before_read=pcb_pin, source_sha256_after_read=pcb_pin,
                    L2_real_fill_ids_and_check_rectangle_coverage=("missing", "", "", COPPER_TEST_DOUBLE))
         self.copper_archive(case)
@@ -654,6 +703,58 @@ class CopperHistoryTests(_G01HistoryFixture):
         for wrong in (lambda *args, **pins: None, lambda *args, **pins: object(), bad_function, error):
             with patch.dict(MODULE.main.__globals__, {"_load_copper_verification": lambda: (contract, wrong)}):
                 self.incomparable("G01_COPPER_SOURCE_MISMATCH", argv=self.copper_args())
+
+    def test_exact_source_controls_only_for_selected_live_poured(self):
+        old_token = b'"strokeWidth": 1.5'
+        lossy_token = b'"strokeWidth": 1.50000000000000001'
+
+        def obsolete_rows(data):
+            rows = data.splitlines(keepends=True)
+            index = next(i for i, row in enumerate(rows) if old_token in row)
+            active = rows[index]
+            stale = active.replace(old_token, lossy_token)
+            stale_parent = b"private-stale-test-double-parent"
+            parent = FIXTURE.identity("B1", "parent").encode()
+            deleted = stale.replace(parent, stale_parent)
+            deletion = deleted.partition(b"||")[0] + b"||\n"
+            sibling = b"".join(rows).replace(FIXTURE.PCB_UUID.encode(), b"private-other-PCB-test-double")
+            sibling = sibling.replace(old_token, lossy_token).replace(b"-B1-parent", b"-sibling-parent")
+            return b"".join((*rows[:index], stale, deleted, deletion, *rows[index:])) + sibling
+
+        for test, edit in (
+            ("equivalent tokens", lambda data: data.replace(old_token, b'"strokeWidth": 1.50')
+             .replace(b"-0.0", b"-0.00")),
+            ("overwritten, deleted, another PCB", obsolete_rows),
+        ):
+            with self.subTest(test=test):
+                self.copper_fixture("B1", edit_source=edit)
+                code, out, err = self.check(argv=self.copper_args())
+                self.assertEqual(code, 2, err)
+                self.assertNotIn("G01_DELTAS_UNAVAILABLE", err)
+                self.deltas(out)
+        self.copper_fixture("B1", edit_source=lambda data: data.replace(old_token, lossy_token))
+        self.incomparable("B1 copper-witness.json G01_COPPER_SOURCE_PRECISION_LOSS", argv=self.copper_args())
+
+    def test_source_observer_cannot_be_absent_or_skip_the_active_poured(self):
+        documents = MODULE.main.__globals__["_load_source_documents"]()
+
+        def no_observation(stream, label):
+            return documents(stream, label, observe=lambda *row: None)
+
+        def skip_poured(stream, label, *, observe):
+            def filter_row(kind, *rest):
+                if kind != "POURED":
+                    observe(kind, *rest)
+
+            return documents(stream, label, observe=filter_row)
+
+        for parser in (None, no_observation, skip_poured):
+            with patch.dict(MODULE.main.__globals__, {"_load_source_documents": lambda: parser}):
+                self.incomparable("G01_COPPER_SOURCE_MISMATCH", argv=self.copper_args())
+
+        # D01's ordinary failure takes priority over source precision checks.
+        self.copper_archive("B1", lambda data: data.replace(b'"strokeWidth": 1.5', b'"strokeWidth": 1.625'))
+        self.incomparable("B1 copper-witness.json G01_COPPER_SOURCE_MISMATCH", argv=self.copper_args())
 
     def test_raw_path_and_replay_binding_cannot_be_bypassed_by_an_attachment(self):
         reads = self.watch_original_reads()

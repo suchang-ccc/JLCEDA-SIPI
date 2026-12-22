@@ -85,7 +85,7 @@ python -I -B -X utf8 examples/boards/B/test_observations.py -v
 
 ### 显式核对 G01 的逐腿长度、逐段线宽和边距
 
-[G01 对照入口](check_g01_history.py)单独检查三版的独立人工表副本与 K04 原始采集，不调用焊盘附证、不输出焊盘差值。使用已安装 K04 公共离线重放入口及 `geometry` 扩展的 Python 3.13；不打开编辑器、不读 PCB 原件、不改写任何输入：
+[G01 对照入口](check_g01_history.py)单独检查三版的独立人工表副本与 K04 原始采集，不调用焊盘附证、不输出焊盘差值。使用已安装 K04 公共离线重放入口及 `geometry` 扩展的 Python 3.13。默认不读 PCB 原件；仅在下文显式指定三份原件时才只读核对。任何模式都不打开编辑器、不改写输入：
 
 ```powershell
 & $k04Python -I -B -X utf8 examples/boards/B/check_g01_history.py --digest-scope pcb-bytes `
@@ -108,7 +108,7 @@ python -I -B -X utf8 examples/boards/B/test_observations.py -v
 --b0-copper-pcb "<B0.epcb2>" --wrong-copper-pcb "<Bwrong.epcb2>" --b1-copper-pcb "<B1.epcb2>"
 ```
 
-先核查三份锁定的人工表、清单、原始路径和 K04 诊断重放，再用 K02 验附件格式、原始小数精度及绑定，且须有与冻结 L2/GND 对应的普通 `POURED`。三份均通过后才读取归档目录外的本机普通原件（各最多 16 MiB；拒绝链接），核对独立锁定的 PCB 字节摘要，并用 D01 公共接口从同一缓冲区重提附证逐项核对。缺依赖、跨版、篡改或任一版不可信都会使整组无差值；可从 `G01_COPPER_WITNESS_*`、`G01_COPPER_PCB_*` 或 `G01_COPPER_SOURCE_MISMATCH` 定位。此模式不写入任何文件、不要求焊盘附证。核对成功只表示同次缓存附证对应，不能从轮廓、描边或缓存推断有效铜，仍保留 `UNKNOWN_PLANE`、缺证和退出 2，默认也不显示差值。
+先核查三份锁定的人工表、清单、原始路径和 K04 诊断重放，再用 K02 验附件格式、原始小数精度及绑定，且须有与冻结 L2/GND 对应的普通 `POURED`。三份均通过后才读取归档目录外的本机普通原件（各最多 16 MiB；拒绝链接），核对独立锁定的 PCB 字节摘要，并用 D01 公共接口重提附证逐项核对。此模式还需已安装 D01 的原始记录观察能力，在同一缓冲区核对所选 PCB 最后生效的 `POURED` 数值；不检查别的文档、已删除或被覆盖的记录，不用小数舍入掩盖丢位。缺依赖、跨版、篡改或任一版不可信都会使整组无差值；可从 `G01_COPPER_WITNESS_*`、`G01_COPPER_PCB_*`、`G01_COPPER_SOURCE_MISMATCH` 或 `G01_COPPER_SOURCE_PRECISION_LOSS` 定位。此模式不写入任何文件、不要求焊盘附证。核对成功只表示同次缓存附证对应，不能从轮廓、描边或缓存推断有效铜，仍保留 `UNKNOWN_PLANE`、缺证和退出 2，默认也不显示差值。
 
 `.\.venv\Scripts\python.exe -I -B -X utf8 examples/boards/B/test_g01_history.py -v` 运行临时合成档矩阵；`& $k04Python -I -B -X utf8 examples/boards/B/test_g01_history.py --k04 -v` 用相同夹具走真实 K04 离线重放与 K02/D01 铜附证核验；缺依赖会明确失败。铜附件测试的 `.bin` 是不可用于编辑器的协议替身，不含设计。两种模式都没有真实 B 板、现场读数或 G01 结论。
 
