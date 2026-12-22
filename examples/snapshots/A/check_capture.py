@@ -1,7 +1,10 @@
 """Replay the published A capture as a negative D04 control. No editor or network."""
 
 import argparse
+from decimal import Decimal
 from hashlib import sha256
+from inspect import Parameter, signature
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -24,6 +27,20 @@ MAX_WITNESS_BYTES = 64 * 1024
 HERE = Path(__file__).resolve().parent
 
 
+def check_witness_numbers(witness_bytes):
+    """After K02 validation, reject attachment decimals that lose digits."""
+    def roundtrip_float(token):
+        value = float(token)
+        if Decimal(str(value)) != Decimal(token):
+            raise ValueError
+        return value
+
+    try:
+        json.loads(witness_bytes, parse_float=roundtrip_float)
+    except (ValueError, ArithmeticError, RecursionError):
+        raise SystemExit("Copper witness rejected: COPPER_WITNESS_PRECISION_LOSS.") from None
+
+
 def check_copper_witness(raw, witness_path):
     """Verify native cache provenance, without feeding it into normalization."""
     try:
@@ -31,6 +48,13 @@ def check_copper_witness(raw, witness_path):
         from jlceda_sipi.contracts import ContractError, copper
     except ImportError:
         raise SystemExit("Copper witness mode requires the D01 verifier and K02 copper-witness/1; no fallback.") from None
+
+    try:
+        exact_numbers = signature(verify_copper_source, follow_wrapped=False).parameters.get("require_exact_numbers")
+    except (TypeError, ValueError):
+        exact_numbers = None
+    if exact_numbers is None or exact_numbers.kind not in (Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD):
+        raise SystemExit("Copper witness mode requires explicit D01 require_exact_numbers support; no fallback.")
 
     try:
         # One extra byte ensures a longer input cannot pass by sharing a prefix.
@@ -42,8 +66,10 @@ def check_copper_witness(raw, witness_path):
             if len(witness_bytes) > MAX_WITNESS_BYTES:
                 raise SystemExit("Copper witness exceeds the 64 KiB limit for this A example.")
             expected = copper.loads(witness_bytes)
+            check_witness_numbers(witness_bytes)
         witness = verify_copper_source(
             pcb_bytes, raw, pcb_uuid=PCB_UUID, pcb_sha256=PCB_SHA256, raw_sha256=RAW_SHA256, expected=expected,
+            require_exact_numbers=True,
         )
         encoded = copper.dumps(witness, indent=None)
         decoded = copper.loads(encoded)
