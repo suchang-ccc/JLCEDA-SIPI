@@ -132,6 +132,14 @@ from functools import wraps
 def substitute(*args, **require_exact_numbers):
     raise AssertionError("a wrapper with only **kwargs must not be called")
 """
+        incomplete_verifier = """
+def substitute(pcb_bytes, raw, *, pcb_uuid, pcb_sha256, expected=None, require_exact_numbers=False):
+    raise AssertionError("a verifier missing raw_sha256 must not be called")
+"""
+        positional_verifier = """
+def substitute(pcb_bytes, raw, require_exact_numbers=False, *, pcb_uuid, pcb_sha256, raw_sha256, expected=None):
+    raise AssertionError("a verifier with a positional precision option must not be called")
+"""
         sidecar_path.write_bytes(encoded.encode("utf-8"))
         run("strict D01 source derivation", witness_marker, args=args, stdin=pcb_bytes, verifier=strict_verifier)
         run("strict D01 source and attachment", witness_marker, args=attached, stdin=pcb_bytes, verifier=strict_verifier)
@@ -140,6 +148,10 @@ def substitute(*args, **require_exact_numbers):
         run("old D01 verifier", capability_marker, args=args, stdin=pcb_bytes, status=1, verifier=old_verifier)
         run("kwargs-only D01 verifier", capability_marker, args=attached, stdin=pcb_bytes, status=1,
             verifier=kwargs_verifier)
+        run("incomplete D01 binding", capability_marker, args=attached, stdin=pcb_bytes, status=1,
+            verifier=incomplete_verifier)
+        run("positional D01 precision option", capability_marker, args=attached, stdin=pcb_bytes, status=1,
+            verifier=positional_verifier)
 
 
 if __name__ == "__main__":

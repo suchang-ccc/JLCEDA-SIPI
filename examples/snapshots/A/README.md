@@ -18,7 +18,7 @@ uv run --locked --offline --no-sync python -I -B examples/snapshots/A/check_capt
 
 ## 可选：检查原生覆铜附证的交接
 
-此模式使用 K02 的独立 `copper-witness/1`（`0879874`）和支持 `require_exact_numbers` 的 D01 离线验证器（`3f86b75`，#63），不修改 v1 `RawBoard`、`Snapshot` 或 `normalize`。必须同时给出 `--raw <固定 A raw.json>` 和 `--source-pcb-stdin`，后者从二进制 stdin 读取 **B01 `571cc3f` 的原始 A PCB Git blob**，不启动编辑器，不读其他板或调用现场接口。可再指定 `--witness <copper-witness/1 JSON>`（此 A 演练上限 64 KiB），否则由验证器从原件生成附证并在内存中做严格往返。即使提供附件也必须传原件；D01 没有显式支持精度选项时拒绝，不以仅有 `**kwargs` 的接口回退核对。未选 `--source-pcb-stdin` 时旧入口行为不变。
+此模式使用 K02 的独立 `copper-witness/1`（`0879874`）和支持 `require_exact_numbers` 的 D01 离线验证器（`3f86b75`，#63），不修改 v1 `RawBoard`、`Snapshot` 或 `normalize`。必须同时给出 `--raw <固定 A raw.json>` 和 `--source-pcb-stdin`，后者从二进制 stdin 读取 **B01 `571cc3f` 的原始 A PCB Git blob**，不启动编辑器，不读其他板或调用现场接口。可再指定 `--witness <copper-witness/1 JSON>`（此 A 演练上限 64 KiB），否则由验证器从原件生成附证并在内存中做严格往返。即使提供附件也必须传原件；读取 stdin 前先确认 D01 显式声明仅限关键字的精度选项且能绑定完整调用，能力不符即拒绝，不会回退。未选 `--source-pcb-stdin` 时旧入口行为不变。
 
 `check_capture.py` 的 PCB UUID 和字节 SHA-256 锁定自 D02 `8193831:examples/captures/A/capture.json`（其中工程基线指向 B01 `571cc3f`），不用附件自报字段。先校验同次 `raw.json` 文件 SHA-256，再用预先从这份 `RawBoard` 算得的 K02 规范内容摘要绑定；两者与 `input_sha256` 均不能互换。D01 将所选文档的逻辑修订、覆铜归属与 v1 采集告警绑定，并比较**全部**原生区域、子路径和命令（包括顺序和数值类型），不是只核对摘要头。
 

@@ -49,28 +49,28 @@ def check_copper_witness(raw, witness_path):
     except ImportError:
         raise SystemExit("Copper witness mode requires the D01 verifier and K02 copper-witness/1; no fallback.") from None
 
+    source_kwargs = dict(pcb_uuid=PCB_UUID, pcb_sha256=PCB_SHA256, raw_sha256=RAW_SHA256,
+                         expected=None, require_exact_numbers=True)
     try:
-        exact_numbers = signature(verify_copper_source, follow_wrapped=False).parameters.get("require_exact_numbers")
+        verifier_signature = signature(verify_copper_source, follow_wrapped=False)
+        exact_numbers = verifier_signature.parameters.get("require_exact_numbers")
+        if exact_numbers is None or exact_numbers.kind is not Parameter.KEYWORD_ONLY:
+            raise TypeError
+        verifier_signature.bind(b"", raw, **source_kwargs)
     except (TypeError, ValueError):
-        exact_numbers = None
-    if exact_numbers is None or exact_numbers.kind not in (Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD):
-        raise SystemExit("Copper witness mode requires explicit D01 require_exact_numbers support; no fallback.")
+        raise SystemExit("Copper witness mode requires explicit D01 require_exact_numbers support; no fallback.") from None
 
     try:
         # One extra byte ensures a longer input cannot pass by sharing a prefix.
         pcb_bytes = sys.stdin.buffer.read(PCB_SIZE + 1)
-        expected = None
         if witness_path is not None:
             with witness_path.open("rb") as source:
                 witness_bytes = source.read(MAX_WITNESS_BYTES + 1)
             if len(witness_bytes) > MAX_WITNESS_BYTES:
                 raise SystemExit("Copper witness exceeds the 64 KiB limit for this A example.")
-            expected = copper.loads(witness_bytes)
+            source_kwargs["expected"] = copper.loads(witness_bytes)
             check_witness_numbers(witness_bytes)
-        witness = verify_copper_source(
-            pcb_bytes, raw, pcb_uuid=PCB_UUID, pcb_sha256=PCB_SHA256, raw_sha256=RAW_SHA256, expected=expected,
-            require_exact_numbers=True,
-        )
+        witness = verify_copper_source(pcb_bytes, raw, **source_kwargs)
         encoded = copper.dumps(witness, indent=None)
         decoded = copper.loads(encoded)
         if copper.dumps(decoded, indent=None) != encoded or decoded.coverage != "UNKNOWN":
