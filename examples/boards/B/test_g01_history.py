@@ -1,9 +1,11 @@
 """Offline G01 evidence regressions; only named, temporary B protocol stand-ins."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from copy import copy
 from dataclasses import replace
+from decimal import Decimal
 from hashlib import sha256
-from io import BytesIO, StringIO
+from io import StringIO
 import json
 from pathlib import Path
 from runpy import run_path
@@ -14,7 +16,7 @@ import unittest
 from unittest.mock import patch
 import warnings
 
-from jlceda_sipi.contracts import Diagnostic, Diagnostics, RawBoard, RawLayer, Stage, dumps, loads
+from jlceda_sipi.contracts import ContractError, Diagnostic, Diagnostics, RawBoard, RawLayer, Stage, dumps, loads
 
 
 SCRIPT = Path(__file__).with_name("check_g01_history.py")
@@ -421,37 +423,6 @@ def _journal_digest_test_double(obj):
     return sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def _copper_documents_test_double(stream, label, *, observe):
-    """Exercise the observe callback against only the generated protocol doubles."""
-    docs, records = [], {}
-    selected = None
-
-    def finish():
-        if selected is not None:
-            revision = _journal_digest_test_double(sorted((identity, _journal_digest_test_double(fields))
-                                                          for identity, fields in records.items()))
-            docs.append(SimpleNamespace(uuid=selected, state_sha256=revision))
-
-    for line in stream:
-        header_text, _, payload = line.decode("utf-8").rstrip("\r\n").partition("||")
-        header, payload = json.loads(header_text), payload.removesuffix("|")
-        row = json.loads(payload) if payload else None
-        kind = header["type"]
-        if kind == "DOCHEAD":
-            finish()
-            selected = row["uuid"] if row["docType"] == "PCB" else None
-            records.clear()
-        elif selected is not None:
-            identity = kind, header["id"]
-            if payload:
-                records[identity] = row
-            else:
-                records.pop(identity, None)
-        observe(kind, header, row, payload)
-    finish()
-    return docs
-
-
 def _copper_only_protocol_test_double(case, layer, net):
     """Satisfies the D01 POURED parser but contains no board, design, or editor project."""
     raw = FIXTURE.raw_capture_test_double(case, partial=True)
@@ -520,28 +491,49 @@ class CopperContractTestDouble:
             raise ValueError(COPPER_TEST_DOUBLE)
 
 
-def _verify_copper_source_test_double(data, raw, *, pcb_uuid, pcb_sha256, raw_sha256, expected):
+def _copper_error_test_double(code):
+    return ContractError(Diagnostics((Diagnostic(Stage.CAPTURE, code, "/private-pours", COPPER_TEST_DOUBLE),)))
+
+
+def _verify_copper_source_test_double(data, raw, *, pcb_uuid, pcb_sha256, raw_sha256, expected,
+                                      require_exact_numbers=False):
+    """Check the public handoff against our small journal fixture, not a PCB."""
+    if require_exact_numbers is not True:
+        raise ValueError(COPPER_TEST_DOUBLE)
     CopperContractTestDouble.validate_binding(expected, raw, pcb_uuid=pcb_uuid, pcb_sha256=pcb_sha256)
     if sha256(data).hexdigest() != pcb_sha256 or CopperContractTestDouble.raw_sha256(raw) != raw_sha256:
         raise ValueError(COPPER_TEST_DOUBLE)
-    active, selected = {}, False
-
-    def observe(kind, header, row, payload):
-        nonlocal selected
+    active, selected, found = {}, False, False
+    for line in data.splitlines():
+        header, _, payload = line.partition(b"||")
+        header, payload = json.loads(header), payload.removesuffix(b"|")
+        kind = header["type"]
         if kind == "DOCHEAD":
-            selected = row["docType"] == "PCB" and row["uuid"] == pcb_uuid
-        elif selected and kind == "POURED":
+            row = json.loads(payload)
+            selected = (row.get("docType"), row.get("uuid")) == ("PCB", pcb_uuid)
+            if selected and found:
+                raise ValueError(COPPER_TEST_DOUBLE)
+            found |= selected
+        elif selected:
+            identity = kind, header["id"]
             if payload:
-                active[header["id"]] = row
+                active[identity] = payload
             else:
-                active.pop(header["id"], None)
-
-    docs = _copper_documents_test_double(BytesIO(data), "test-double", observe=observe)
-    doc, = (doc for doc in docs if doc.uuid == pcb_uuid)
+                active.pop(identity, None)
+    revision = _journal_digest_test_double(sorted(
+        (identity, _journal_digest_test_double(json.loads(payload))) for identity, payload in active.items()))
     attached, = expected.pours
-    regions, = (row["pourFill"] for row in active.values())
-    if doc.state_sha256 != raw.revision or json.dumps(attached.regions) != json.dumps(regions):
+    payload, = (value for (kind, _), value in active.items() if kind == "POURED")
+    if revision != raw.revision or json.dumps(attached.regions) != json.dumps(json.loads(payload)["pourFill"]):
         raise ValueError(COPPER_TEST_DOUBLE)
+
+    def exact_float(token):
+        value = float(token)
+        if Decimal(token) != Decimal(str(value)):
+            raise _copper_error_test_double("COPPER_SOURCE_PRECISION_LOSS")
+        return value
+
+    json.loads(payload, parse_float=exact_float)
     return expected
 
 
@@ -555,7 +547,6 @@ class CopperHistoryTests(_G01HistoryFixture):
         else:
             self.enterContext(patch.dict(MODULE.main.__globals__, {
                 "_load_copper_verification": lambda: (CopperContractTestDouble, _verify_copper_source_test_double),
-                "_load_source_documents": lambda: _copper_documents_test_double,
             }))
         for case in CASES:
             self.copper_fixture(case)
@@ -621,6 +612,27 @@ class CopperHistoryTests(_G01HistoryFixture):
             self.assertIn("INVALID_ARGUMENTS", err)
         with patch.dict(MODULE.main.__globals__, {"_load_copper_verification": lambda: None}):
             self.incomparable("G01_COPPER_VERIFICATION_REQUIRED", argv=args)
+        self.assertEqual(reads, [])
+
+    def test_public_verifier_must_expose_the_keyword_only_strict_option_before_any_original_read(self):
+        reads = self.watch_original_reads()
+        contract, _ = MODULE.main.__globals__["_load_copper_verification"]()
+
+        def old_verifier(data, raw, *, pcb_uuid, pcb_sha256, raw_sha256, expected=None):
+            self.fail("legacy verifier must not be called")
+
+        def permissive_verifier(*args, **kwargs):
+            self.fail("**kwargs does not advertise strict verification")
+
+        def named_kwargs(*args, **require_exact_numbers):
+            self.fail("named **kwargs does not advertise strict verification")
+
+        def positional_verifier(data, raw, require_exact_numbers=False, **kwargs):
+            self.fail("positional parameter is not the public keyword-only API")
+
+        for wrong in (old_verifier, permissive_verifier, named_kwargs, positional_verifier):
+            with patch.dict(MODULE.main.__globals__, {"_load_copper_verification": lambda: (contract, wrong)}):
+                self.incomparable("G01_COPPER_VERIFICATION_REQUIRED", argv=self.copper_args())
         self.assertEqual(reads, [])
 
     def test_group_cannot_mix_attached_partial_with_other_archives(self):
@@ -693,14 +705,18 @@ class CopperHistoryTests(_G01HistoryFixture):
         class IncompatibleVerifierTestDouble(Exception):
             pass
 
-        def error(*args, **pins):
+        def error(*args, require_exact_numbers, **pins):
+            self.assertIs(require_exact_numbers, True)
             raise IncompatibleVerifierTestDouble(COPPER_TEST_DOUBLE)
 
-        def bad_function(data, raw, **pins):
+        def bad_function(data, raw, *, require_exact_numbers, **pins):
+            self.assertIs(require_exact_numbers, True)
             warnings.warn(COPPER_TEST_DOUBLE, RuntimeWarning, stacklevel=1)
             return pins["expected"]
 
-        for wrong in (lambda *args, **pins: None, lambda *args, **pins: object(), bad_function, error):
+        for wrong in (lambda *args, require_exact_numbers, **pins: None,
+                      lambda *args, require_exact_numbers, expected, **pins: copy(expected),
+                      bad_function, error):
             with patch.dict(MODULE.main.__globals__, {"_load_copper_verification": lambda: (contract, wrong)}):
                 self.incomparable("G01_COPPER_SOURCE_MISMATCH", argv=self.copper_args())
 
@@ -734,27 +750,26 @@ class CopperHistoryTests(_G01HistoryFixture):
                 self.deltas(out)
         self.copper_fixture("B1", edit_source=lambda data: data.replace(old_token, lossy_token))
         self.incomparable("B1 copper-witness.json G01_COPPER_SOURCE_PRECISION_LOSS", argv=self.copper_args())
+        # The normal D01 witness mismatch still takes priority over precision.
+        self.copper_archive("B1", lambda data: data.replace(old_token, b'"strokeWidth": 1.625'))
+        err = self.incomparable("B1 copper-witness.json G01_COPPER_SOURCE_MISMATCH", argv=self.copper_args())
+        self.assertNotIn("G01_COPPER_SOURCE_PRECISION_LOSS", err)
 
-    def test_source_observer_cannot_be_absent_or_skip_the_active_poured(self):
-        documents = MODULE.main.__globals__["_load_source_documents"]()
+    def test_only_the_public_precision_error_gets_its_own_redacted_diagnostic(self):
+        contract, _ = MODULE.main.__globals__["_load_copper_verification"]()
+        for code, reported in (
+            ("COPPER_SOURCE_PRECISION_LOSS", "G01_COPPER_SOURCE_PRECISION_LOSS"),
+            ("COPPER_SOURCE_PRECISION_UNAVAILABLE", "G01_COPPER_SOURCE_MISMATCH"),
+            ("private-other-precision-code", "G01_COPPER_SOURCE_MISMATCH"),
+        ):
+            with self.subTest(code=code):
+                def fail(*args, require_exact_numbers, **pins):
+                    self.assertIs(require_exact_numbers, True)
+                    raise _copper_error_test_double(code)
 
-        def no_observation(stream, label):
-            return documents(stream, label, observe=lambda *row: None)
-
-        def skip_poured(stream, label, *, observe):
-            def filter_row(kind, *rest):
-                if kind != "POURED":
-                    observe(kind, *rest)
-
-            return documents(stream, label, observe=filter_row)
-
-        for parser in (None, no_observation, skip_poured):
-            with patch.dict(MODULE.main.__globals__, {"_load_source_documents": lambda: parser}):
-                self.incomparable("G01_COPPER_SOURCE_MISMATCH", argv=self.copper_args())
-
-        # D01's ordinary failure takes priority over source precision checks.
-        self.copper_archive("B1", lambda data: data.replace(b'"strokeWidth": 1.5', b'"strokeWidth": 1.625'))
-        self.incomparable("B1 copper-witness.json G01_COPPER_SOURCE_MISMATCH", argv=self.copper_args())
+                with patch.dict(MODULE.main.__globals__, {"_load_copper_verification": lambda: (contract, fail)}):
+                    err = self.incomparable(f"copper-witness.json {reported}", argv=self.copper_args())
+                    self.assertNotIn(f" {code}\n", err)
 
     def test_raw_path_and_replay_binding_cannot_be_bypassed_by_an_attachment(self):
         reads = self.watch_original_reads()
