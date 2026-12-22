@@ -1,7 +1,9 @@
 """Verify optional POURED evidence against an independently pinned saved PCB."""
 
+from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
+import json
 
 from jlceda_sipi.contracts import ContractError, RawBoard, copper
 from jlceda_sipi.contracts.copper import CopperWitness
@@ -20,15 +22,50 @@ def _checked(operation, path, *args, **kwargs):
     reject(code, "Invalid native copper evidence or binding", path)
 
 
-def _source_documents(pcb_bytes, states):
+def _source_documents(pcb_bytes, states, *, pcb_uuid, poured_text):
+    selected = False
+
+    def observe(kind, header, data, payload):
+        nonlocal selected
+        if kind == "DOCHEAD":
+            selected = data["docType"] == "PCB" and data.get("uuid") == pcb_uuid
+        elif selected and kind == "POURED":
+            # Retain only the original text that normal decoding discards.
+            # documents still owns record validation and the logical state.
+            key = header["id"]
+            if payload:
+                poured_text[key] = payload
+            else:
+                poured_text.pop(key, None)
+
     try:
-        return documents(BytesIO(pcb_bytes), "PCB source", state_records=states)
+        return documents(BytesIO(pcb_bytes), "PCB source", state_records=states,
+                         observe=observe if poured_text is not None else None)
     except ContractError as exc:
         # Keep this boundary limited to the fixed text and line number from
         # documents, without attaching the original exception.
         issue = exc.diagnostics.items[0]
         code, message = issue.code, issue.message
     reject(code, message)
+
+
+def _check_poured_numbers(payloads):
+    def roundtrip_float(token):
+        value = float(token)
+        if Decimal(token) != Decimal(str(value)):
+            raise ValueError
+        return value
+
+    # The shape has already been checked: numbers can only appear in the
+    # stroke width and ordered path tokens. Leave integer literals as ints.
+    try:
+        for payload in payloads:
+            json.loads(payload, parse_float=roundtrip_float)
+    except (ValueError, ArithmeticError, RecursionError):
+        pass
+    else:
+        return
+    reject("COPPER_SOURCE_PRECISION_LOSS", "Native POURED number cannot round-trip through float64", "/pours")
 
 
 def _pours(records, raw):
@@ -81,14 +118,16 @@ def _pours(records, raw):
 
 def verify_copper_source(
     pcb_bytes: bytes, raw: RawBoard, *, pcb_uuid: str, pcb_sha256: str, raw_sha256: str,
-    expected: CopperWitness | None = None,
+    expected: CopperWitness | None = None, require_exact_numbers: bool = False,
 ) -> CopperWitness:
     """Extract or verify exact native evidence; never assert effective copper.
 
     The caller must independently pin the intended PCB UUID, source bytes,
     and canonical RawBoard as one association, not from the expected
     witness. This does not recreate or revalidate an editor capture from
-    its lossy v1 projection.
+    its lossy v1 projection. Set require_exact_numbers to reject decimal
+    value loss in the selected PCB's live POURED records after binding
+    and any expected witness comparison.
     """
     if type(pcb_bytes) is not bytes:
         reject("INVALID_PCB_SOURCE", "Expected original PCB bytes")
@@ -100,20 +139,24 @@ def verify_copper_source(
         reject("RAW_BINDING_MISMATCH", "Canonical RawBoard digest does not match the independent pin", "/raw_sha256")
     if raw.editor_version != NATIVE_SERIALIZER:
         reject("UNSUPPORTED_SERIALIZER", "Native POURED evidence is supported only for 4.1.128", "/editor_version")
+    if type(require_exact_numbers) is not bool:
+        reject("INVALID_OPTION", "require_exact_numbers must be a boolean", "/require_exact_numbers")
 
     states = {}
-    docs = _source_documents(pcb_bytes, states)
+    poured_text = {} if require_exact_numbers else None
+    docs = _source_documents(pcb_bytes, states, pcb_uuid=pcb_uuid, poured_text=poured_text)
     doc = next((item for item in docs if item.uuid == pcb_uuid), None)
     if doc is None:
         reject("PCB_BINDING_MISMATCH", "Selected UUID does not identify a PCB document", "/pcb_uuid")
     if doc.state_sha256 != raw.revision:
         reject("SOURCE_CHANGED", "Selected PCB revision differs from the pinned RawBoard", "/raw/revision")
 
+    records = states[doc.uuid]
     witness = _checked(copper.from_document, "/pours", dict(
         format="copper-witness/1", kind=raw.kind, board_id=raw.board_id, revision=raw.revision,
         editor_version=raw.editor_version, input_sha256=raw.input_sha256, raw_sha256=raw_sha256,
         pcb_uuid=pcb_uuid, pcb_sha256=pcb_sha256, units="native", scale="UNVERIFIED", axes="UNVERIFIED",
-        polarity="UNVERIFIED", freshness="UNVERIFIED", coverage="UNKNOWN", pours=_pours(states[doc.uuid], raw),
+        polarity="UNVERIFIED", freshness="UNVERIFIED", coverage="UNKNOWN", pours=_pours(records, raw),
     ))
     _checked(copper.validate_binding, "/pours", witness, raw, pcb_uuid=pcb_uuid, pcb_sha256=pcb_sha256)
     if expected is not None:
@@ -123,5 +166,6 @@ def verify_copper_source(
         claimed = _checked(copper.dumps, "", expected, indent=None)
         if claimed != _checked(copper.dumps, "", witness, indent=None):
             reject("COPPER_WITNESS_MISMATCH", "Witness differs from the selected PCB evidence and its pins")
-        return expected
-    return witness
+    if poured_text is not None:
+        _check_poured_numbers(poured_text[key] for kind, key in records if kind == "POURED")
+    return expected if expected is not None else witness
