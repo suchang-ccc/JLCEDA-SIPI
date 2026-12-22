@@ -5,6 +5,7 @@ import csv
 from dataclasses import replace
 from hashlib import sha256
 from importlib.util import find_spec
+from inspect import signature
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
@@ -12,6 +13,7 @@ from runpy import run_path
 import subprocess
 import sys
 from types import SimpleNamespace
+import warnings
 
 import pytest
 
@@ -817,6 +819,23 @@ def _file_tree(directory):
             for path in directory.rglob("*")}
 
 
+def test_inspect_pads_missing_archive_does_not_expose_a_filesystem_error(tmp_path, capsysbinary):
+    capture = tmp_path / "invented-private-missing-capture"
+    pin = "0" * 64
+    assert main(_inspect_args(capture, pin)) == 3
+    streams = capsysbinary.readouterr()
+    assert not streams.out
+    message = "Capture archive must be a published local K04 run of supported layout and size"
+    assert streams.err.rstrip(b"\r\n") == f"jlcsipi inspect-pads: error: {message}".encode()
+    with pytest.raises(analysis._Failure) as failure:
+        analysis.inspect_pads(capture=capture, manifest_sha256=pin, pcb_input=UnreadablePcbTestDouble())
+    assert failure.value.exit_code == 3
+    item, = failure.value.diagnostics.items
+    assert (item.stage, item.code, item.path, item.message) == (Stage.STORAGE, "INVALID_CAPTURE_ARCHIVE", "", message)
+    assert failure.value.__context__ is None and failure.value.__cause__ is None
+    assert not capture.exists()
+
+
 @needs_geometry
 def test_cli_inspect_pads_with_real_source_verification_stays_candidate_only(
     tmp_path, tmp_path_factory, monkeypatch, capsysbinary, pad_source_capture_test_transport,
@@ -930,6 +949,16 @@ def test_inspect_pads_delegates_exact_pins_and_writes_only_stdout(
     expected = tmp_path / "external-expected.json"
     expected.write_bytes(doubles.expected_bytes)
     before = _file_tree(tmp_path)
+    if mode != "partial-with-copper":
+        class IncompatibleUnusedVerifierTestDouble:
+            @property
+            def __signature__(self):
+                _unexpected()
+
+            def __call__(self, *args, **kwargs):
+                _unexpected()
+
+        monkeypatch.setattr(jlceda, "verify_copper_source", IncompatibleUnusedVerifierTestDouble())
 
     code, streams = _inspect(monkeypatch, capsysbinary, archive, pcb)
     assert code == 0 and streams.out == doubles.stdout and not streams.err
@@ -951,6 +980,256 @@ def _rewrap_capture(path, archive, *, files=None, **run_fields):
     for name in sorted((_paths(archive) | changes.keys()) - {"diagnostics.json"}):
         writer.write_bytes(name, changes[name] if name in changes else archive.read_bytes(name))
     return writer.finish(replace(archive.run, artifacts=(), **run_fields))
+
+
+@pytest.fixture
+def exact_copper_inspect_archive(tmp_path_factory, monkeypatch, pad_source_capture_test_transport):
+    """Extend the invented D01 transport with decimal native copper geometry."""
+    session, selection, transport = pad_source_capture_test_transport
+
+    def with_decimals(source):
+        old, new = b'"strokeWidth":0', b'"strokeWidth":1.5'
+        assert source.count(old) == 1
+        source = source.replace(old, new)
+        old, new = b'"L",40,0,40,40', b'"L",2.5,0,40,40'
+        assert source.count(old) == 1
+        return source.replace(old, new)
+
+    pcb = with_decimals(transport.path.read_bytes())
+    transport.path.write_bytes(pcb)
+    for name in ("source", "source_after"):
+        transport.value[name] = with_decimals(transport.value[name].encode()).decode()
+    region, = transport.value["pours"][0]["fills"]
+    region["width"], region["paths"][0][3] = 1.5, 2.5
+    output = tmp_path_factory.mktemp("exact-copper-inspection")
+    result = analysis.capture_run(
+        session=session.session_id, project=transport.index, board_uuid=session.board.document.uuid,
+        board_file=session.board.relative_path, selection=_input_file(output / "selection.json", selection),
+        overrides=_input_file(output / "overrides.json", OPTIONS), out=output / "capture",
+        with_copper_witness=True,
+    )
+    archive = result.run
+    assert archive is not None and (result.exit_code, archive.run.status) == (2, RunStatus.PARTIAL)
+    assert "copper-witness.json" in _paths(archive) and "snapshot.json" not in _paths(archive)
+    assert [call[0] for call in transport.calls] == ["session", "invoke", "session"]
+    for name in ("discover", "read_editor", "read_editor_with_copper", "solve"):
+        monkeypatch.setattr(analysis, name, _unexpected)
+    monkeypatch.setattr(analysis.channel, "evaluate", _unexpected)
+    monkeypatch.setattr(subprocess, "run", _unexpected)
+    return archive, pcb
+
+
+def _repin_inspect_source(archive, source):
+    """Re-seal a test-only archive for a different synthetic original byte stream."""
+    marker = json.loads(archive.read_bytes("capture.json"))
+    sidecar = copper.loads(archive.read_bytes("copper-witness.json"))
+    pcb_sha256 = sha256(source).hexdigest()
+    assert pcb_sha256 != sidecar.pcb_sha256
+    for when in ("before", "after"):
+        marker[when]["board_sha256"] = pcb_sha256
+    sidecar = replace(sidecar, pcb_sha256=pcb_sha256)
+    result = _rewrap_capture(archive.directory.with_name("independently-resealed"), archive, files={
+        "capture.json": json.dumps(marker).encode(),
+        "copper-witness.json": copper.dumps(sidecar).encode(),
+    })
+    assert file_sha256(result.directory / "manifest.json") == result.manifest_sha256
+    assert result.manifest_sha256 != archive.manifest_sha256
+    assert load_run(result.directory, allow_incomplete=True).run == result.run
+    assert result.read_bytes("raw.json") == archive.read_bytes("raw.json")
+    return result, sidecar
+
+
+@needs_geometry
+@pytest.mark.parametrize("edit", ("stroke-loss", "path-loss", "same-value", "overwritten", "deleted"))
+def test_inspect_pads_requires_exact_live_copper_from_the_pinned_original(
+    tmp_path, monkeypatch, capsysbinary, exact_copper_inspect_archive, edit,
+):
+    from jlceda_sipi.contracts import pad_centers
+
+    archive, pcb = exact_copper_inspect_archive
+    active, = (record for record in pcb.splitlines() if record.startswith(b'{"type":"POURED",'))
+    lossy_stroke = active.replace(b'"strokeWidth":1.5', b'"strokeWidth":1.50000000000000001')
+    lossy_path = active.replace(b'"L",2.5,', b'"L",2.50000000000000001,')
+    assert lossy_stroke != active and lossy_path != active
+    if edit == "stroke-loss":
+        changed = lossy_stroke
+    elif edit == "path-loss":
+        changed = lossy_path
+    elif edit == "same-value":
+        changed = active.replace(b'"strokeWidth":1.5', b'"strokeWidth":1.50').replace(b'"L",2.5,', b'"L",25e-1,')
+    elif edit == "overwritten":
+        changed = b"\n".join((lossy_stroke, active))
+    else:
+        # A different native key no longer in the live state, with a proper tombstone.
+        stale = lossy_path.replace(b"cached-parent", b"invented-deleted-parent")
+        tombstone = stale.partition(b"||")[0] + b"|||"
+        changed = b"\n".join((stale, tombstone, active))
+    source = pcb.replace(active, changed, 1)
+    assert source != pcb
+    archive, sidecar = _repin_inspect_source(archive, source)
+    raw = loads(RawBoard, archive.read_bytes("raw.json"))
+    marker = json.loads(archive.read_bytes("capture.json"))
+    pins = dict(pcb_uuid=marker["board_uuid"], pcb_sha256=marker["before"]["board_sha256"],
+                raw_sha256=copper.raw_sha256(raw))
+    assert pins["pcb_sha256"] == sha256(source).hexdigest()
+    # Binding and the legacy float64 comparison accept every re-sealed fixture.
+    # This ensures the lossy cases test strict source verification, not a mismatched pin.
+    assert jlceda.verify_copper_source(source, raw, **pins, expected=sidecar) is sidecar
+    real_pad_verifier = jlceda.verify_pad_center_source
+    pad_calls = []
+
+    def observe_pad_verification(pcb_bytes, raw, **options):
+        pad_calls.append(pcb_bytes)
+        return real_pad_verifier(pcb_bytes, raw, **options)
+
+    monkeypatch.setattr(jlceda, "verify_pad_center_source", observe_pad_verification)
+    monkeypatch.setattr(analysis, "RunWriter", _unexpected)
+    output = archive.directory.parent
+    before, source_before = _file_tree(output), _file_tree(tmp_path)
+    code, streams = _inspect(monkeypatch, capsysbinary, archive, source)
+    if edit.endswith("-loss"):
+        assert (code, bool(streams.out), bool(pad_calls)) == (2, False, False)
+        assert streams.err.rstrip(b"\r\n") == (
+            b"jlcsipi inspect-pads: error: Native copper source contains a number that cannot round-trip without loss"
+        )
+        with pytest.raises(analysis._Failure) as failure:
+            analysis.inspect_pads(
+                capture=archive.directory, manifest_sha256=archive.manifest_sha256, pcb_input=BytesIO(source),
+                expected=tmp_path / "must-not-open-expected-witness.json",
+            )
+        item, = failure.value.diagnostics.items
+        assert (item.stage, item.code, item.path, item.primitive_ids) == (
+            Stage.CAPTURE, "COPPER_SOURCE_PRECISION_LOSS", "", (),
+        )
+        assert failure.value.__context__ is None and not pad_calls
+    else:
+        assert code == 0 and pad_calls == [source] and not streams.err
+        witness = pad_centers.loads(streams.out)
+        assert witness.status == "CANDIDATE_ONLY" and witness.pcb_sha256 == pins["pcb_sha256"]
+        assert [(pad.role, pad.endpoint, pad.net, pad.saved_center_mil) for pad in witness.pads] == [
+            ("p.from_pad", "TA.1", "P", ("13.2357967", "-6.69544")),
+            ("p.to_pad", "RA.1", "P", ("44.98354", "-6.69544")),
+            ("n.from_pad", "TA.2", "N", ("13.21345669", "-12.3656789")),
+            ("n.to_pad", "RA.2", "N", ("44.96119999", "-12.3656789")),
+        ]
+    assert _file_tree(output) == before and _file_tree(tmp_path) == source_before
+
+
+@needs_geometry
+@pytest.mark.parametrize("interface", (
+    "legacy", "keyword-sink", "different-object", "missing-observation",
+    "call-warning", "warning-plus-rejection", "signature-warning", "signature-error",
+    "incompatible-pins", "runtime-error", "interrupt",
+))
+def test_inspect_pads_does_not_downgrade_an_incompatible_copper_verifier(
+    tmp_path, monkeypatch, capsysbinary, recwarn, exact_copper_inspect_archive, interface,
+):
+    from jlceda_sipi.adapters.jlceda import _copper
+
+    archive, pcb = exact_copper_inspect_archive
+    real_verifier = jlceda.verify_copper_source
+    private = "invented-private-verifier-evidence"
+    calls = []
+    metadata_checks = []
+
+    def legacy_verifier_test_double(source, raw, *, pcb_uuid, pcb_sha256, raw_sha256, expected=None):
+        calls.append("legacy")
+        return expected
+
+    def keyword_sink_test_double(*args, **kwargs):
+        return legacy_verifier_test_double(*args, **{
+            name: value for name, value in kwargs.items() if name != "require_exact_numbers"
+        })
+
+    def wrong_result_test_double(source, raw, *, pcb_uuid, pcb_sha256, raw_sha256,
+                                 expected=None, require_exact_numbers=False):
+        assert require_exact_numbers is True
+        calls.append("different-object")
+        return replace(expected)
+
+    def incompatible_pins_test_double(source, raw, *, pcb_uuid, board_hash, raw_sha256,
+                                      expected=None, require_exact_numbers=False):
+        _unexpected()  # A complete signature bind must fail before the call.
+
+    def explicit_verifier_test_double(source, raw, *, pcb_uuid, pcb_sha256, raw_sha256,
+                                      expected=None, require_exact_numbers=False):
+        assert require_exact_numbers is True
+        calls.append(interface)
+        if interface == "interrupt":
+            raise KeyboardInterrupt(private)
+        if interface == "runtime-error":
+            raise RuntimeError(private)
+        if interface in ("call-warning", "warning-plus-rejection"):
+            warnings.warn(private, RuntimeWarning, stacklevel=2)
+        if interface == "warning-plus-rejection":
+            raise ContractError(Diagnostics((Diagnostic(
+                Stage.CAPTURE, "COPPER_SOURCE_PRECISION_LOSS", "/invented-private-record", private,
+            ),)))
+        return real_verifier(source, raw, pcb_uuid=pcb_uuid, pcb_sha256=pcb_sha256, raw_sha256=raw_sha256,
+                             expected=expected, require_exact_numbers=require_exact_numbers)
+
+    class SignatureVerifierTestDouble:
+        @property
+        def __signature__(self):
+            metadata_checks.append(interface)
+            if interface == "signature-error":
+                raise RuntimeError(private)
+            warnings.warn(private, RuntimeWarning, stacklevel=2)
+            return signature(explicit_verifier_test_double)
+
+        __call__ = staticmethod(explicit_verifier_test_double)
+
+    if interface == "missing-observation":
+        real_documents = _copper.documents
+
+        def drop_observer_parser_test_double(records, label, *, state_records, observe=None):
+            assert observe is not None
+            calls.append("missing-observation")
+            return real_documents(records, label, state_records=state_records)
+
+        monkeypatch.setattr(_copper, "documents", drop_observer_parser_test_double)
+    else:
+        verifier = {
+            "legacy": legacy_verifier_test_double, "keyword-sink": keyword_sink_test_double,
+            "different-object": wrong_result_test_double,
+            "incompatible-pins": incompatible_pins_test_double,
+            "signature-warning": SignatureVerifierTestDouble(), "signature-error": SignatureVerifierTestDouble(),
+        }.get(interface, explicit_verifier_test_double)
+        monkeypatch.setattr(jlceda, "verify_copper_source", verifier)
+    pad_calls = []
+    real_pad_verifier = jlceda.verify_pad_center_source
+
+    def observe_pad_verification(*args, **kwargs):
+        pad_calls.append(True)
+        return real_pad_verifier(*args, **kwargs)
+
+    monkeypatch.setattr(jlceda, "verify_pad_center_source", observe_pad_verification)
+    before, source_before = _file_tree(archive.directory.parent), _file_tree(tmp_path)
+    code, streams = _inspect(monkeypatch, capsysbinary, archive, pcb)
+    assert not streams.out and not pad_calls and not recwarn
+    assert private.encode() not in streams.err
+    failure_type = KeyboardInterrupt if interface == "interrupt" else analysis._Failure
+    with pytest.raises(failure_type) as failure:
+        analysis.inspect_pads(
+            capture=archive.directory, manifest_sha256=archive.manifest_sha256, pcb_input=BytesIO(pcb),
+        )
+    if interface == "interrupt":
+        assert code == 130 and streams.err.rstrip(b"\r\n") == b"jlcsipi inspect-pads: error: Interrupted"
+    else:
+        assert code == failure.value.exit_code == 3
+        message = "Offline pad inspection requires the exact-number D01 copper verifier"
+        assert streams.err.rstrip(b"\r\n") == f"jlcsipi inspect-pads: error: {message}".encode()
+        item, = failure.value.diagnostics.items
+        assert (item.stage, item.code, item.path, item.primitive_ids, item.message) == (
+            Stage.CAPTURE, "PAD_INSPECTION_UNAVAILABLE", "", (), message,
+        )
+        assert failure.value.__context__ is None and failure.value.__cause__ is None
+    called = {"different-object", "missing-observation", "call-warning", "warning-plus-rejection",
+              "runtime-error", "interrupt"}
+    assert calls == ([interface] * 2 if interface in called else [])
+    assert metadata_checks == ([interface] * 2 if interface.startswith("signature-") else [])
+    assert not pad_calls and not recwarn
+    assert _file_tree(archive.directory.parent) == before and _file_tree(tmp_path) == source_before
 
 
 @pytest.mark.parametrize("native_capture", [True], indirect=True)
@@ -1000,6 +1279,15 @@ def test_inspect_pads_rechecks_real_copper_witness_against_the_same_original(
         message = (b"provenance and replay" if edit == "hidden-decimal"
                    else b"Native copper witness does not match the locked PCB")
         assert code in (2, 3) and not streams.out and message in streams.err
+        if edit == "hidden-decimal":
+            with pytest.raises(analysis._Failure) as failure:
+                analysis.inspect_pads(
+                    capture=forged.directory, manifest_sha256=forged.manifest_sha256,
+                    pcb_input=UnreadablePcbTestDouble(),
+                )
+            assert failure.value.exit_code == 3
+            assert failure.value.diagnostics.items[0].code == "INVALID_CAPTURE_ARCHIVE"
+            assert failure.value.__context__ is None and failure.value.__cause__ is None
         assert not doubles.verified and not doubles.bound
         assert all(private not in streams.err for private in (str(tmp_path).encode(), b"test-stroke", b"Traceback"))
     assert _file_tree(tmp_path) == before
@@ -1163,6 +1451,15 @@ def test_inspect_pads_rejects_bad_source_inputs_portably(
     assert code == (3 if missing_dependency else 2)
     assert not streams.out and streams.err.startswith(b"jlcsipi inspect-pads: error:")
     assert all(private not in streams.err for private in (doubles.private.encode(), str(tmp_path).encode(), b"Traceback"))
+    if problem == "bad-expected":
+        with pytest.raises(analysis._Failure) as failure:
+            analysis.inspect_pads(
+                capture=archive.directory, manifest_sha256=archive.manifest_sha256,
+                pcb_input=BytesIO(pcb), expected=expected,
+            )
+        assert failure.value.exit_code == 2
+        assert failure.value.diagnostics.items[0].code == "INVALID_EXPECTED_WITNESS"
+        assert failure.value.__context__ is None and failure.value.__cause__ is None
     assert bool(doubles.verified) == (problem == "binding-rejection") and not doubles.bound
     if missing_dependency:
         assert b"requires the installed D01 verifier and K02" in streams.err

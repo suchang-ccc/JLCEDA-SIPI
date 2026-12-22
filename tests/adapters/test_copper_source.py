@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from jlceda_sipi.adapters.jlceda import verify_copper_source
+from jlceda_sipi.adapters.jlceda import _copper, verify_copper_source
 from jlceda_sipi.adapters.jlceda._project import documents
 from jlceda_sipi.contracts import ContractError, RawBoard, copper, dumps, loads
 
@@ -30,6 +30,8 @@ _SOURCE = b"""\
 {"type":"LAYER_FILL","id":"[\\"LAYER_FILL\\",2]"}||{"fill":[]}|
 {"type":"LAYER_FILL","id":"[\\"LAYER_FILL\\",2]"}|||
 {"type":"POURED","id":"[\\"POURED\\",\\"boundary-a\\"]"}||{"pourFill":[{"id":"region-z","fill":true,"strokeWidth":0,"path":[[-7,-4.0,"L",14,-4.0,14,7.5,-7,7.5,-7,-4.0],[2,0.0,"ARC",-90,1,-1.25,"L",-1.25,-1.25,"ARC",-90.0,-2,0.0]]},{"id":"region-a","fill":false,"strokeWidth":1.5,"path":[[-0.0,2,"L",9007199254740993,2.0]]}]}"""
+_STROKE = b'"strokeWidth":1.5'
+_LOSSY_STROKE = b'"strokeWidth":1.50000000000000001'
 
 
 def _pins(source, raw):
@@ -57,9 +59,11 @@ def raw():
     ))
 
 
-def test_exact_source_extraction_preserves_native_tokens_and_unknown_raw(raw):
+@pytest.mark.parametrize("strict", [False, True])
+def test_exact_source_extraction_preserves_native_tokens_and_unknown_raw(raw, strict):
     pins = _pins(_SOURCE, raw)
-    source = verify_copper_source(_SOURCE, raw, **pins)
+    mode = {"require_exact_numbers": True} if strict else {}
+    source = verify_copper_source(_SOURCE, raw, **pins, **mode)
     assert source.kind == "synthetic" and source.units == "native" and source.coverage == "UNKNOWN"
     assert {source.scale, source.axes, source.polarity, source.freshness} == {"UNVERIFIED"}
     assert source.input_sha256 == raw.input_sha256 != source.raw_sha256
@@ -80,7 +84,131 @@ def test_exact_source_extraction_preserves_native_tokens_and_unknown_raw(raw):
     assert all(pour.fill_status == "unknown" and not pour.fills for pour in raw.pours)
 
     recorded = copper.loads(copper.dumps(source))
-    assert verify_copper_source(_SOURCE, raw, **pins, expected=recorded) is recorded
+    assert verify_copper_source(_SOURCE, raw, **pins, **mode, expected=recorded) is recorded
+
+
+@pytest.mark.parametrize(("token", "value"), [
+    (b"1.50", 1.5), (b"15e-1", 1.5), (b"0.10", 0.1), (b"5e-324", 5e-324),
+])
+def test_strict_numbers_use_decimal_roundtrip_not_binary_equality_or_literal_spelling(raw, token, value):
+    source = _SOURCE.replace(_STROKE, b'"strokeWidth":' + token)
+    current = _revision(source, raw)
+    pins = _pins(source, current)
+    expected = verify_copper_source(source, current, **pins)
+    actual = verify_copper_source(source, current, **pins, expected=expected, require_exact_numbers=True)
+    assert actual is expected and actual.pours[0].regions[1].strokeWidth == value
+
+
+@pytest.mark.parametrize(("needle", "replacement"), [
+    (_STROKE, _LOSSY_STROKE),
+    (b",9007199254740993,2.0", b",9007199254740993,2.00000000000000001"),
+    (b'"ARC",-90.0', b'"ARC",-90.000000000000001'),
+])
+def test_strict_numbers_reject_loss_even_with_same_decoded_revision_and_matching_sidecar(raw, needle, replacement):
+    source = _SOURCE.replace(needle, replacement)
+    pins = _pins(source, raw)
+    expected = replace(verify_copper_source(_SOURCE, raw, **_pins(_SOURCE, raw)), pcb_sha256=pins["pcb_sha256"])
+    assert _revision(source, raw) == raw
+    assert verify_copper_source(source, raw, **pins, expected=expected) is expected
+    assert verify_copper_source(source, raw, **pins, expected=expected, require_exact_numbers=False) is expected
+
+    for claim in (None, expected):
+        with pytest.raises(ContractError, match="COPPER_SOURCE_PRECISION_LOSS") as fault:
+            verify_copper_source(source, raw, **pins, expected=claim, require_exact_numbers=True)
+        issue, = fault.value.diagnostics.items
+        assert (issue.path, issue.primitive_ids) == ("/pours", ())
+        assert replacement.decode("ascii") not in dumps(fault.value.diagnostics)
+        assert fault.value.__context__ is None and fault.value.__cause__ is None
+
+
+def test_strict_numbers_review_only_final_selected_poured_payloads(raw):
+    # Loss in another PCB, a superseded record, and the selected parent POUR.
+    source = _SOURCE.replace(b'"strokeWidth":0}]}', _LOSSY_STROKE + b"}]}").replace(
+        b'{"id":"obsolete"}',
+        b'{"id":"obsolete","fill":true,"path":[[0,0,"L",1,1]],' + _LOSSY_STROKE + b"}",
+    ).replace(b'"GND","layerId":2', b'"GND","layerId":2,"otherNumber":1.50000000000000001')
+    # Set then delete a separate POURED record; a footprint with the same
+    # UUID is not the chosen PCB and also must not supply its own POURED.
+    header = rb'{"type":"POURED","id":"[\"POURED\",\"gone\"]"}||'
+    lossy = b'{"pourFill":[{"id":"invented-stale","fill":true,"path":[[0,0,"L",1,1]],' + _LOSSY_STROKE + b"}]}"
+    source += b"|\n" + header + lossy + b"|\n" + header + b"|\n"
+    source += b'{"type":"DOCHEAD"}||{"docType":"FOOTPRINT","uuid":"invented-selected-pcb"}|\n' + header + lossy
+    assert source.count(_LOSSY_STROKE) == 4
+    current = _revision(source, raw)
+    witnessed = verify_copper_source(source, current, **_pins(source, current), require_exact_numbers=True)
+    assert witnessed.pours == verify_copper_source(_SOURCE, raw, **_pins(_SOURCE, raw)).pours
+
+
+@pytest.mark.parametrize("failure", ["missing", "stale", "wrong_payload_type"])
+def test_strict_numbers_reject_incomplete_or_incompatible_observation(raw, monkeypatch, failure):
+    # A final update whose decoded content is identical to the previous one.
+    # An equal-valued stale observation must not hide the lost digits.
+    latest = _SOURCE.splitlines()[-1].replace(_STROKE, _LOSSY_STROKE)
+    source = _SOURCE + b"|\n" + latest
+    pins = _pins(source, raw)
+    expected = verify_copper_source(source, raw, **pins)
+    observing = []
+
+    def documents_with_observer_fault(records, label, *, state_records, observe):
+        observing.append(observe is not None)
+
+        def forward(kind, header, data, payload):
+            if _LOSSY_STROKE.decode("ascii") in payload:
+                if failure == "stale":
+                    return
+                payload = payload.encode("utf-8")
+            observe(kind, header, data, payload)
+
+        return documents(records, label, state_records=state_records,
+                         observe=forward if observe is not None and failure != "missing" else None)
+
+    monkeypatch.setattr(_copper, "documents", documents_with_observer_fault)
+    assert verify_copper_source(source, raw, **pins, expected=expected) is expected
+    with pytest.raises(ContractError, match="COPPER_SOURCE_PRECISION_UNAVAILABLE") as fault:
+        verify_copper_source(source, raw, **pins, expected=expected, require_exact_numbers=True)
+    assert observing == [False, True]
+    issue, = fault.value.diagnostics.items
+    assert (issue.path, issue.message, issue.primitive_ids) == (
+        "/pours", "Cannot verify the selected native POURED number tokens", (),
+    )
+    assert fault.value.__context__ is None and fault.value.__cause__ is None
+
+
+@pytest.mark.parametrize("option", [None, 1, 0, "invented-private-option", [True]])
+def test_strict_number_option_requires_a_real_bool(raw, option):
+    with pytest.raises(ContractError, match="INVALID_OPTION") as fault:
+        verify_copper_source(_SOURCE, raw, **_pins(_SOURCE, raw), require_exact_numbers=option)
+    issue, = fault.value.diagnostics.items
+    assert (issue.path, issue.message, issue.primitive_ids) == (
+        "/require_exact_numbers", "require_exact_numbers must be a boolean", (),
+    )
+    assert fault.value.__context__ is None and fault.value.__cause__ is None
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("uuid", "PCB_BINDING_MISMATCH"),
+    ("revision", "SOURCE_CHANGED"),
+    ("shape", "INVALID_FIELD"),
+    ("raw_binding", "CONFLICTING_RAW_COPPER"),
+    ("expected", "COPPER_WITNESS_MISMATCH"),
+])
+def test_strict_numbers_do_not_hide_existing_rejections(raw, case, code):
+    source = _SOURCE.replace(_STROKE, _LOSSY_STROKE)
+    expected = None
+    if case == "revision":
+        raw = replace(raw, revision="0" * 64)
+    elif case == "shape":
+        source = source.replace(b",14,7.5", b",true,7.5")
+        raw = _revision(source, raw)
+    elif case == "raw_binding":
+        raw = replace(raw, pours=(replace(raw.pours[0], fill_status="known"), raw.pours[1]))
+    elif case == "expected":
+        expected = replace(verify_copper_source(source, raw, **_pins(source, raw)), pcb_sha256="0" * 64)
+    pins = _pins(source, raw)
+    if case == "uuid":
+        pins["pcb_uuid"] = "invented-absent-pcb"
+    with pytest.raises(ContractError, match=code):
+        verify_copper_source(source, raw, **pins, expected=expected, require_exact_numbers=True)
 
 
 @pytest.mark.parametrize("change", ["type", "signed-zero", "arc", "path-order", "region-order", "stroke", "owner"])

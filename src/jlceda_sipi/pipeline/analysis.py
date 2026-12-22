@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
+from inspect import Parameter, signature
 import json
 from math import isfinite
 from ntpath import isreserved
@@ -11,6 +12,7 @@ from pathlib import Path
 import re
 from typing import BinaryIO, NoReturn
 from uuid import uuid4
+from warnings import catch_warnings
 
 from .. import __version__, channel
 from ..adapters.jlceda import (
@@ -495,10 +497,63 @@ def _inspect_partial(
     return witness
 
 
+def _inspect_copper_source(
+    verifier: Callable[..., copper.CopperWitness], source: bytes, raw: RawBoard,
+    expected: copper.CopperWitness, **pins: str,
+) -> None:
+    unavailable = "COPPER_SOURCE_PRECISION_UNAVAILABLE"
+    reason = unavailable
+    options = dict(pins, expected=expected, require_exact_numbers=True)
+    # Record warnings regardless of the caller's warning settings; they can
+    # contain evidence. Never let a warning accompany a candidate or diagnosis.
+    with catch_warnings(record=True, action="always") as notices:
+        try:
+            installed = signature(verifier, follow_wrapped=False)
+            option = installed.parameters.get("require_exact_numbers")
+            # A legacy verifier or generic **kwargs shim can omit the recheck.
+            if not notices and option is not None and option.kind is Parameter.KEYWORD_ONLY:
+                installed.bind(source, raw, **options)
+                if not notices:
+                    try:
+                        verified = verifier(source, raw, **options)
+                    except ContractError as exc:
+                        issue = next(iter(exc.diagnostics.items), None)
+                        reason = issue.code if issue is not None else "INVALID_COPPER_SOURCE"
+                    else:
+                        if verified is expected:
+                            reason = None
+        except Exception:
+            # Mixed installations may fail before or during the call. Do not
+            # expose their exceptions; interrupts still reach the caller.
+            reason = unavailable
+    if not notices:
+        if reason is None:
+            return
+        if reason == "COPPER_SOURCE_PRECISION_LOSS":
+            _fail(2, Stage.CAPTURE, reason, "",
+                  "Native copper source contains a number that cannot round-trip without loss")
+        if reason != unavailable:
+            _fail(2, Stage.CAPTURE, "INVALID_COPPER_SOURCE", "",
+                  "Native copper witness does not match the locked PCB")
+    _fail(3, Stage.CAPTURE, "PAD_INSPECTION_UNAVAILABLE", "",
+          "Offline pad inspection requires the exact-number D01 copper verifier")
+
+
 def inspect_pads(
     *, capture: Path, manifest_sha256: str, pcb_input: BinaryIO | None, expected: Path | None = None,
 ) -> bytes:
     """Return only candidate JSON from one independently pinned offline capture."""
+    try:
+        return _inspect_pads(capture, manifest_sha256, pcb_input, expected)
+    except _Failure as exc:
+        exit_code, diagnostics = exc.exit_code, exc.diagnostics
+    # Raise outside the handler: even ``from None`` leaves readable context.
+    raise _Failure(exit_code, diagnostics)
+
+
+def _inspect_pads(
+    capture: Path, manifest_sha256: str, pcb_input: BinaryIO | None, expected: Path | None,
+) -> bytes:
     if not _hash_string(manifest_sha256):
         _fail(2, Stage.STRUCTURE, "INVALID_MANIFEST_PIN", "",
               "Supply a lowercase manifest SHA-256 obtained independently")
@@ -551,14 +606,9 @@ def inspect_pads(
               "Original PCB bytes do not match the locked capture")
     pins = {"pcb_uuid": pcb_uuid, "pcb_sha256": pcb_sha256, "raw_sha256": raw_sha256}
     if copper_witness is not None:
-        # D01 re-extracts and binds the complete native cache payload, comparing
-        # the K02 int/float encoding and ordered geometry. Its native float64
-        # comparison establishes neither arbitrary decimal exactness nor coverage.
-        try:
-            verify_copper_source(pcb_bytes, raw, **pins, expected=copper_witness)
-        except ContractError:
-            _fail(2, Stage.CAPTURE, "INVALID_COPPER_SOURCE", "",
-                  "Native copper witness does not match the locked PCB")
+        # Match the live native cache without losing decimal digits. This is
+        # still only a source check, not effective reference-plane evidence.
+        _inspect_copper_source(verify_copper_source, pcb_bytes, raw, copper_witness, **pins)
 
     expected_witness = None
     if expected is not None:

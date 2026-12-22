@@ -28,12 +28,23 @@ node --test tests/adapters/read.test.mjs
 
 - `capture_with_copper(session, selection) -> (raw, witness)` 先做一次原有只读采集，再按同一 `Board` 的 PCB 字节摘要重读该文件提取附证。无第二次编辑器调用。`capture(session, selection)` 的返回、检查与支持范围不变；没有 `copper-witness/1` 输入的 CLI、JS、D02/K04/K05 无需迁移。
 - 新入口采集失败时只发布固定原因码、已知字段范围及恢复建议，不带旧诊断中的路径、记录名、图元 ID、传输自报版本或方法。脚本未定义的错误码折为 `CAPTURE_FAILED`。旧 `capture` 保留原本供本地排障的诊断；这项脱敏也不适用于采集成功时返回的 `raw` 和 `witness`，分享前仍须审核。
-- 离线入口 `verify_copper_source(pcb_bytes, raw, *, pcb_uuid, pcb_sha256, raw_sha256, expected=None)` 不读工程或归档文件，不调用 CLI 或编辑器。三个固定值在读取附证**之前**从同一组可信采集/归档取得：显式 PCB 文档 UUID、PCB 字节 SHA-256、K02 定义的 RawBoard v1 规范内容 SHA-256。必须提供已经锁定的 `RawBoard`；仅存附证或仅有 `input_sha256` 不够。文件摘要不是 RawBoard 规范摘要，`input_sha256` 也不能从 v1 投影反解。传入已加载的 `expected` 才是复核既有附证；未传则从原件重建一个附证。
+- 离线入口 `verify_copper_source(pcb_bytes, raw, *, pcb_uuid, pcb_sha256, raw_sha256, expected=None, require_exact_numbers=False)` 不读工程或归档文件，不调用 CLI 或编辑器。三个固定值在读取附证**之前**从同一组可信采集/归档取得：显式 PCB 文档 UUID、PCB 字节 SHA-256、K02 定义的 RawBoard v1 规范内容 SHA-256。必须提供已经锁定的 `RawBoard`；仅存附证或仅有 `input_sha256` 不够。文件摘要不是 RawBoard 规范摘要，`input_sha256` 也不能从 v1 投影反解。传入已加载的 `expected` 才是复核既有附证；未传则从原件重建一个附证。
 - 离线核验失败保留固定原因码、受限字段或原件行号，不附带可能含原始数据的契约或解码异常链。这只约束返回的诊断和异常链，不隔离进程内存，也不保证回溯局部变量脱敏。
 - 只支持报告为 `4.1.128` 的普通 `POURED`。按 `DOCHEAD` UUID 选最后有效状态并比较逻辑修订；不借用其他文档、历史覆盖记录或已删除的内电层。磁盘复合键的父记录须与 RawBoard 一一对应，且层、网、区域/采集告警匹配。磁盘键绑定的是父 ID；独立 API 图元 ID（可与父不同）来自已经锁定的 RawBoard，不是从磁盘猜出的。缓存行按 API ID 排序；同一缓存内的区域、子路径和命令保持磁盘原序，保留整数/浮点及浮点 `-0.0`，不通过 JS 的数值投影重建。若有 `expected`，完整内容须严格相同。
 - 活动 `LAYER_FILL`（即使 RawBoard 没有对应行）、混合表示、孤儿、冲突或重复身份、未支持的缓存字段/路径、数字下溢和 JSON 重键拒绝，抛阻断性 `ContractError`。没有缓存的 `POUR` 边框不会转成附证。成功仍只证明磁盘缓存及其与采集的绑定；比例、轴、极性、新鲜度均未确认，覆盖仍是 `UNKNOWN`。D04 可把未改动的 `raw` 交给 `normalize`，不能因此补 `fills`、移除 `UNKNOWN_PLANE` 或推进正式验收。
 
-`test_copper_source.py` 用合成多文档 PCB 日志复查不同父/图元 ID、已覆盖和已删除记录、弧/多子路径/描边、严格数字和受篡改附证；`test_capture.py` 用 `FakeCLI` 测单次调用、旧接口不变、采集后换文件的拒绝及原件/传输错误脱敏。两者均不需要 B01/D02 工程、编辑器或硬件。
+若下游需要排除原件十进制丢位（#17 K04 的离线核验、#18 B02 的历史证据核验），可在使用包含此参数的 D01 后显式开启：
+
+```python
+verified = verify_copper_source(
+    pcb_bytes, raw, pcb_uuid=trusted_uuid, pcb_sha256=trusted_pcb_byte_sha256,
+    raw_sha256=trusted_canonical_raw_sha256, expected=witness, require_exact_numbers=True,
+)
+```
+
+旧调用及 `capture_with_copper` 不用迁移，`copper-witness/1` 和 `RawBoard` v1 不变。严格模式也支持不传 `expected` 的重建。只接受真正的布尔值；错误类型报 `INVALID_OPTION`。在既有校验及附证比对都通过后，额外检查所选 PCB 最后生效的 `POURED` 描边和路径浮点记号：`Decimal(token) == Decimal(str(float(token)))`。这是十进制值比较（例如 `1.50`、`15e-1` 合法），不要求二进制精确，也不改写大整数、浮点 `-0.0` 或路径顺序。丢位报脱敏的 `COPPER_SOURCE_PRECISION_LOSS`；无法为每条活动记录取得匹配原文时，拒绝并报 `COPPER_SOURCE_PRECISION_UNAVAILABLE`。B02 可据此替换独立的重复解析，并保留其他拒绝原因。此项不是几何容差检查、原件授信或实铜确认；覆盖仍为 `UNKNOWN`。
+
+`test_copper_source.py` 用合成多文档 PCB 日志复查不同父/图元 ID、已覆盖和已删除记录、弧/多子路径/描边、严格数字的兼容性与拒绝顺序、受篡改附证；`test_capture.py` 用 `FakeCLI` 测单次调用、旧接口不变、采集后换文件的拒绝及原件/传输错误脱敏。两者均不需要 B01/D02 工程、编辑器或硬件。
 
 另用归档原字节做过**离线**烟测：从 `571cc3f` 取 A 的 `.epcb2`，从 `8193831` 取 `examples/captures/A/{capture.json,raw.json,poured-source.json}`。先用 `capture.json` 核验 `raw.json` 文件摘要，从已验证 RawBoard 算规范摘要 `00f9b93b717e3fa74cf5551f4afb5719d2e453a6dddca0eb731391584d5a0017`；UUID 和 PCB 摘要来自同一 `capture.json`，不取自附证。1 条 POURED 的 5 个区域、6 条原生子路径和归档 `native_atoms` 对应原文严格匹配；`coverage=UNKNOWN`。取 Git 内容须保留原字节（例如 Python `subprocess.check_output(["git", "show", "<提交>:<路径>"])`），不能用会重编码或换行的输出重定向。这不是新一次现场采集。
 
