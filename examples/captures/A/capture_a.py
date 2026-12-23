@@ -5,18 +5,20 @@ import csv
 from dataclasses import replace
 from decimal import Decimal, DecimalException, InvalidOperation
 from hashlib import sha256
-from io import StringIO
+from inspect import signature
+from io import BytesIO, StringIO
 import json
 from math import isfinite
 import os
 from pathlib import Path
 import re
+from runpy import run_path
 import stat
 import subprocess
 import time
 
 from jlceda_sipi.adapters.jlceda import Session, capture, discover
-from jlceda_sipi.adapters.jlceda._project import decode, digest, saved_state
+from jlceda_sipi.adapters.jlceda._project import decode, digest, documents, saved_state
 from jlceda_sipi.contracts import (
     ContractError, RawBoard, Selection, dumps, loads, to_document, validate_normalization_dk,
 )
@@ -40,6 +42,13 @@ PUBLISHED_CAPTURE = {
     "capture.json": "db6fc3f5b43997f0772976a38300264a511de5782c3780dddba9e72dce64740b",
 }
 STABLE_STAGES = ("stable", "after_first", "after_second", "closed")
+A_REBUILT_FORMAT = "d02-a-rebuilt-capture/1"
+REBUILD_LIMITS = {INDEX: 64 * 1024, PCB: 1024 * 1024}
+# Byte hashes of the original cache-free B01 kit generated at B01, not a receipt.
+KIT_INITIAL = {
+    INDEX: "7c59854c0b5b04332e25d827b6d5aeaa2625df95518b26243ca65cc41e5d4142",
+    PCB: "1d0439afbef43449d7aba38545e8e0ef5eb898b434d8368a3ffd55a2d6fac745",
+}
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 LENGTH_TO_MM = {"mil": Decimal("0.0254"), "mm": Decimal(1)}
 MAX_ERROR_MM = {key: Decimal("0.10") if key.endswith("LENGTH") else Decimal("0.01")
@@ -446,9 +455,8 @@ def compare_form(fields, stream, *, editor_pad_ids=None):
     return result
 
 
-def read_editor_observation(path):
-    """Read one bounded, regular local file before decoding or parsing CSV."""
-    path_error = "Editor observation requires an unlinked local regular file"
+def check_local_path(path, path_error):
+    """Reject links on local paths before resolving or opening any file."""
     require(".." not in path.parts and not (path.anchor and not path.is_absolute()), path_error)
     path = path.absolute()
     if os.name == "nt":
@@ -460,12 +468,18 @@ def read_editor_observation(path):
                 and not any(isreserved(part) for part in path.parts[1:]), path_error)
         # Removable, fixed, optical and RAM disks are local; remote drives are not.
         require(windll.kernel32.GetDriveTypeW(path.anchor) in (2, 3, 5, 6), path_error)
+    for component in reversed((path, *path.parents)):
+        info = component.lstat()
+        require(not stat.S_ISLNK(info.st_mode) and not (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ), path_error)
+    return path, info
+
+
+def bounded_local_bytes(path, limit, label):
+    path_error = f"{label} requires an unlinked local regular file"
     try:
-        for component in reversed((path, *path.parents)):
-            info = component.lstat()
-            require(not stat.S_ISLNK(info.st_mode) and not (
-                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            ), path_error)
+        path, info = check_local_path(path, path_error)
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, path_error)
         flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0)
                  | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
@@ -473,11 +487,18 @@ def read_editor_observation(path):
             opened = os.fstat(stream.fileno())
             require(stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1
                     and (opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino), path_error)
-            data = stream.read(EDITOR_OBSERVATION_MAX_BYTES + 1)
+            data = stream.read(limit + 1)
     except OSError:
-        raise ValueError("Editor observation file could not be read") from None
-    require(len(data) <= EDITOR_OBSERVATION_MAX_BYTES, "Editor observation CSV exceeds 64 KiB")
-    require(len(data) == opened.st_size, "Editor observation file size changed during read")
+        raise ValueError(f"{label} file could not be read") from None
+    unit_label = "Editor observation CSV" if label == "Editor observation" else label
+    require(len(data) <= limit, f"{unit_label} exceeds {limit // 1024} KiB")
+    require(len(data) == opened.st_size, f"{label} file size changed during read")
+    return data
+
+
+def read_editor_observation(path):
+    """Read one bounded, regular local file before decoding or parsing CSV."""
+    data = bounded_local_bytes(path, EDITOR_OBSERVATION_MAX_BYTES, "Editor observation")
     return StringIO(data.decode("utf-8-sig"), newline="")
 
 
@@ -524,9 +545,249 @@ def live_capture(directory):
     print(json.dumps(metadata, indent=2))
 
 
+class RebuiltCaptureError(ValueError):
+    """Only these fixed, local D02 messages may reach rebuilt capture stderr."""
+
+
+def rebuilt_require(condition, reason):
+    if not condition:
+        raise RebuiltCaptureError(reason)
+
+
+def rebuilt_dependencies():
+    """Opt in without changing D02's old commands or silently using old D01."""
+    verifier = ROOT / "tests/fixtures/board_a/verify_rebuild.py"
+    try:
+        from jlceda_sipi.adapters.jlceda import capture_with_copper, verify_copper_source
+        from jlceda_sipi.contracts import copper
+        b01 = run_path(str(verifier))
+        rebuilt_require("require_exact_numbers" in signature(verify_copper_source).parameters,
+                        "Strict D01 copper-source verification is required")
+        return b01, capture_with_copper, verify_copper_source, copper
+    except (ImportError, OSError):
+        pass
+    raise RebuiltCaptureError("Use a checkout with the merged B01 verifier and strict D01 copper API")
+
+
+def rebuilt_project_bytes(index):
+    rebuilt_require(index.name == INDEX and index.parent.name == NAME,
+                    "Select the explicit B01 index inside the named A project")
+    try:
+        # Check both paths before the directory scan; only the fixed files
+        # are read, even if an unexpected additional candidate is present.
+        resolved, _ = check_local_path(index, "Unsafe rebuilt A index")
+        check_local_path(resolved.parent / PCB, "Unsafe rebuilt A PCB")
+        rebuilt_require(list(resolved.parent.glob("*.eprj3")) == [resolved]
+                        and list((resolved.parent / "pcb").glob("*.epcb2")) == [resolved.parent / PCB],
+                        "Ambiguous rebuilt A index or PCB")
+        return {key: bounded_local_bytes(resolved.parent / key, limit, "Rebuilt A source")
+                for key, limit in REBUILD_LIMITS.items()}
+    except RebuiltCaptureError:
+        raise
+    except (OSError, ValueError):
+        pass
+    raise RebuiltCaptureError("Rebuilt A requires bounded, unlinked local source files")
+
+
+def byte_hashes(blobs):
+    return {key: sha256(blob).hexdigest() for key, blob in blobs.items()}
+
+
+def rebuilt_fingerprint(blobs, b01):
+    """Bind B01's ticket-based fingerprint to D01's selected logical PCB."""
+    index, pcb = blobs[INDEX], blobs[PCB]
+    profile = decode(index.decode("utf-8-sig"))["profile"]
+    rebuilt_require(profile["pcbs"][UUID]["version"] == "1"
+                    and not any(profile.get(name) for name in (
+                        "schematics", "sheets", "panels", "blockSymbols", "simulations",
+                    )), "Unsupported rebuilt A project profile")
+
+    def check_head(kind, header, data, payload):
+        if kind == "DOCHEAD":
+            rebuilt_require(isinstance(data, dict) and data.get("version") == "1",
+                            "Unsupported rebuilt A native document version")
+
+    states = {}
+    docs = documents(BytesIO(pcb), "A PCB", state_records=states, observe=check_head)
+    rebuilt_require(len(docs) == 1 and docs[0].uuid == UUID and docs[0].title == NAME
+                    and not docs[0].layer_fill_ids, "Expected the single supported A PCB identity")
+    _, live = b01["records"](pcb)
+    atoms = {(kind, key): data for (scope, uid, kind, key), data in live.items()
+             if (scope, uid) == ("PCB", UUID)}
+    rebuilt_require(digest(sorted(atoms.items())) == digest(sorted(states[UUID].items())),
+                    "B01 and D01 disagree about the saved PCB records")
+    return b01["fingerprint"](index, pcb), docs[0].state_sha256
+
+
+def require_rebuilt_match(candidate, reference):
+    rebuilt_require(candidate["layout_sha256"] == reference["layout_sha256"],
+                    "Rebuilt A board identity or layout differs from B01")
+    rebuilt_require(candidate["fill_sha256"] == reference["fill_sha256"],
+                    "Rebuilt A native cache shape differs from B01")
+
+
+def rebuilt_projection(raw, witness, pinned, selection, revision):
+    """Allow only the copy identity, derived revision/digest, and verified cache region IDs."""
+    rebuilt_require(raw.selection == selection and raw.revision == revision
+                    and SHA256_HEX.fullmatch(raw.board_id), "Rebuilt A capture identity mismatch")
+    pour, = witness.pours
+    rebuilt_require((pour.id, pour.parent_id, pour.layer, pour.net) ==
+                    (pinned.pours[0].id, pinned.pours[0].parent_id, "2", "GND")
+                    and len(pour.regions) == 5, "Rebuilt A cache parent or regions mismatch")
+
+    def projection(value):
+        # D01 and the exact source verifier bind every warning's region ID.
+        # Normalize only these IDs for comparison with the old public capture;
+        # the output always carries the new IDs and original diagnostic order.
+        items = tuple(replace(item, primitive_ids=()) if item.code == "UNVERIFIED_FILL_GEOMETRY"
+                      else item for item in value.diagnostics.items)
+        return dumps(replace(value, board_id=pinned.board_id, input_sha256=pinned.input_sha256,
+                             revision=pinned.revision, diagnostics=replace(value.diagnostics, items=items)),
+                     indent=None)
+
+    rebuilt_require(projection(raw) == projection(pinned), "Captured A projection differs from the fixed A")
+
+
+def capture_rebuilt_twice(index, sid, previous, original, fingerprint, reference, selection,
+                          pinned, snapshots, dependencies):
+    b01, capture_with_copper, verify_source, copper = dependencies
+    stable = rebuilt_project_bytes(index)
+    snapshots["stable"] = byte_hashes(stable)
+    rebuilt_require(stable[PCB] == original[PCB], "Rebuilt A PCB changed on open")
+    stable_fingerprint, revision = rebuilt_fingerprint(stable, b01)
+    require_rebuilt_match(stable_fingerprint, reference)
+    rebuilt_require(revision == fingerprint[1], "Rebuilt A logical PCB revision changed on open")
+    board, = discover(index)
+    rebuilt_require((board.relative_path, board.document.uuid, board.document.title,
+                     board.document.state_sha256, board.index_sha256, board.file_sha256)
+                    == (PCB, UUID, NAME, revision, snapshots["stable"][INDEX], snapshots["stable"][PCB]),
+                    "Discovery does not match the pinned rebuilt A PCB")
+    session = Session(sid, board, timeout_ms=30_000)
+    samples = []
+    for stage in ("after_first", "after_second"):
+        owned_session(sid, index, previous)
+        raw, witness = capture_with_copper(session, selection)
+        verified = verify_source(original[PCB], raw, pcb_uuid=UUID,
+                                 pcb_sha256=snapshots["unopened"][PCB], raw_sha256=copper.raw_sha256(raw),
+                                 expected=witness, require_exact_numbers=True)
+        rebuilt_projection(raw, verified, pinned, selection, revision)
+        snapshots[stage] = byte_hashes(rebuilt_project_bytes(index))
+        rebuilt_require(snapshots[stage] == snapshots["stable"], "Rebuilt A copy changed during capture")
+        samples.append((raw, verified, dumps(raw, indent=None), copper.dumps(verified, indent=None)))
+    rebuilt_require(samples[0][2:] == samples[1][2:], "Rebuilt A capture or witness changed between reads")
+    return samples[0][:2]
+
+
+def close_rebuilt_session(sid, index, previous):
+    # Refuse to close an ambiguous session even after a failed read.
+    try:
+        owned_session(sid, index, previous)
+        cli("session", "close", "--session", sid, "--destroy", "true")
+        return
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError, AttributeError, KeyError, RecursionError):
+        pass
+    raise RebuiltCaptureError("Could not safely close the isolated rebuilt A session") from None
+
+
+def live_rebuilt(directory, source, pins):
+    """Record two exact reads of a private working copy of the explicitly pinned public rebuild."""
+    phase = "dependencies"
+    try:
+        rebuilt_require(set(pins) == set(REBUILD_LIMITS)
+                        and all(type(pin) is str and SHA256_HEX.fullmatch(pin) for pin in pins.values()),
+                        "Provide both independent 64-character lowercase SHA-256 pins")
+        dependencies = rebuilt_dependencies()
+        b01, _, verify_source, copper = dependencies
+        phase = "source preflight"
+        original = rebuilt_project_bytes(source)
+        rebuilt_require(byte_hashes(original) == pins, "Rebuilt A source does not match the supplied pins")
+        rebuilt_require(all(pins[key] not in (PUBLISHED[key], KIT_INITIAL[key]) for key in REBUILD_LIMITS),
+                        "Do not mix published or initial B01 bytes into this rebuilt A capture")
+        published = {key: public_file(f"{NAME}/{key}", value) for key, value in PUBLISHED.items()}
+        reference, _ = rebuilt_fingerprint(published, b01)
+        fingerprint = rebuilt_fingerprint(original, b01)
+        require_rebuilt_match(fingerprint[0], reference)
+        pinned, _ = read_run(CAPTURE_DIR)
+        selection = loads(Selection, public_file("selection.v1.json", SELECTION_HASH))
+        rebuilt_require(selection == pinned.selection, "Fixed B01 selection disagrees with the frozen capture")
+        # Confirm the integrated strict API and fixed sample can be read before
+        # opening the editor, and never take digest pins from the new sidecar.
+        verify_source(published[PCB], pinned, pcb_uuid=UUID, pcb_sha256=PUBLISHED[PCB],
+                      raw_sha256=copper.raw_sha256(pinned), require_exact_numbers=True)
+        phase = "copy preparation"
+        directory.mkdir(exist_ok=False)
+        index = directory / NAME / INDEX
+        (index.parent / "pcb").mkdir(parents=True, exist_ok=False)
+        for key, blob in original.items():
+            with (index.parent / key).open("xb") as stream:
+                stream.write(blob)
+        snapshots = {"unopened": byte_hashes(rebuilt_project_bytes(index))}
+        rebuilt_require(snapshots["unopened"] == pins, "Initial rebuilt A copy differs from the pins")
+        phase = "isolated session ownership"
+        previous = {session_id(row) for row in sessions()}
+        opened = cli("open", "--headless", "true", "--path", index.as_posix())
+        sid = session_id(opened)
+        rebuilt_require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.:-]*", sid)
+                        and Path(opened["path"]).resolve() == index and opened["headless"] is True,
+                        "The opened session is not the isolated rebuilt A copy")
+        owned_session(sid, index, previous)
+        try:
+            phase = "isolated A activation"
+            activate_copy(sid, index, previous)
+            phase = "strict D01 capture and repeat comparison"
+            raw, witness = capture_rebuilt_twice(index, sid, previous, original, fingerprint, reference,
+                                                 selection, pinned, snapshots, dependencies)
+        finally:
+            close_rebuilt_session(sid, index, previous)
+        phase = "post-close source comparison"
+        rebuilt_require(all(session_id(row) != sid or row.get("status") == "closed" for row in sessions()),
+                        "Could not confirm closure of the isolated rebuilt A session")
+        snapshots["closed"] = byte_hashes(rebuilt_project_bytes(index))
+        rebuilt_require(snapshots["closed"] == snapshots["stable"], "Rebuilt A copy changed at close")
+        originals_after = byte_hashes(rebuilt_project_bytes(source))
+        rebuilt_require(originals_after == pins, "Original rebuilt A files changed")
+        phase = "local evidence write"
+        raw_bytes = (dumps(raw) + "\n").encode("utf-8")
+        witness_bytes = (copper.dumps(witness) + "\n").encode("utf-8")
+        metadata = {
+            "format": A_REBUILT_FORMAT, "fixture_commit": B01, "pcb_uuid": UUID, "relative_pcb": PCB,
+            "selection_sha256": SELECTION_HASH, "editor_version": raw.editor_version, "revision": raw.revision,
+            "input_sha256": raw.input_sha256, "raw_sha256": copper.raw_sha256(raw),
+            "raw_file_sha256": sha256(raw_bytes).hexdigest(),
+            "witness_file_sha256": sha256(witness_bytes).hexdigest(),
+            "original_sha256": {"before": pins, "after": originals_after}, "source_sha256": snapshots,
+            "index_changed_on_activation": snapshots["unopened"][INDEX] != snapshots["stable"][INDEX],
+            "layout_sha256": fingerprint[0]["layout_sha256"], "fill_sha256": fingerprint[0]["fill_sha256"],
+            "pour_parent": {"id": witness.pours[0].parent_id, "layer": "2", "net": "GND"},
+            "equal_reads": 2, "strict_native_numbers": True, "manual_status": "PENDING",
+            "plane_coverage": "UNKNOWN",
+        }
+        for name, data in (
+            ("raw.json", raw_bytes), ("copper-witness.json", witness_bytes),
+            (".capture-rebuilt.tmp", (json.dumps(metadata, indent=2, allow_nan=False) + "\n").encode("utf-8")),
+        ):
+            with (directory / name).open("xb") as stream:
+                stream.write(data)
+        (directory / ".capture-rebuilt.tmp").rename(directory / "capture-rebuilt.json")
+        print(json.dumps({"status": "CAPTURE_RECORDED", "format": A_REBUILT_FORMAT,
+                          "manual_status": "PENDING", "plane_coverage": "UNKNOWN"}))
+        return
+    except RebuiltCaptureError:
+        raise
+    except (ContractError, OSError, subprocess.SubprocessError, ValueError, TypeError,
+            AttributeError, KeyError, IndexError, RecursionError):
+        pass
+    raise RebuiltCaptureError(f"Rebuilt A stopped at {phase}; no fallback") from None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, exit_on_error=False)
-    parser.add_argument("--live", action="store_true", help="open a new headless A copy")
+    live = parser.add_mutually_exclusive_group()
+    live.add_argument("--live", action="store_true", help="open a new headless A copy")
+    live.add_argument("--live-rebuilt", action="store_true", help="capture a new headless copy of the pinned B01 rebuild")
+    parser.add_argument("--rebuild-project", type=Path, help="explicit local rebuilt B01 .eprj3")
+    parser.add_argument("--rebuilt-index-sha256", help="independently verified rebuilt index SHA-256")
+    parser.add_argument("--rebuilt-pcb-sha256", help="independently verified rebuilt PCB SHA-256")
     parser.add_argument("--out", type=Path, help="new live directory directly under ignored out/")
     parser.add_argument("--run", type=Path, help="offline capture directory; default: published example")
     parser.add_argument("--manual", type=Path, help="local B01 CSV with independently observed values")
@@ -535,6 +796,28 @@ def main():
         args = parser.parse_args()
     except argparse.ArgumentError:
         parser.error("Invalid arguments (see --help)")
+    rebuild_options = (args.rebuild_project, args.rebuilt_index_sha256, args.rebuilt_pcb_sha256)
+    if args.live_rebuilt:
+        rebuilt_require(all(value is not None for value in rebuild_options) and args.out is not None
+                        and not (args.run or args.manual or args.editor_observation),
+                        "Use --live-rebuilt with --rebuild-project, both SHA-256 pins and a new --out only")
+        path_error = "Use a new direct subdirectory of the local out/ folder"
+        rebuilt_require(".." not in args.out.parts and not (args.out.anchor and not args.out.is_absolute()),
+                        path_error)
+        out = args.out.absolute()
+        rebuilt_require(out.parent == ROOT / "out", path_error)
+        # Check the existing repository ancestry before creating the shared
+        # ignored out/ folder; check out/ itself before creating a child.
+        try:
+            check_local_path(ROOT, path_error)
+            out.parent.mkdir(exist_ok=True)
+            check_local_path(out.parent, path_error)
+        except (OSError, ValueError):
+            raise RebuiltCaptureError(path_error) from None
+        live_rebuilt(out, args.rebuild_project,
+                     {INDEX: args.rebuilt_index_sha256, PCB: args.rebuilt_pcb_sha256})
+        return
+    require(all(value is None for value in rebuild_options), "Rebuild options require --live-rebuilt")
     require(args.editor_observation is None or (not args.live and args.manual is None),
             "--editor-observation cannot be combined with --manual or --live")
     if not args.live:

@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from jlceda_sipi.adapters.jlceda import Session, capture, discover
-from jlceda_sipi.contracts import ContractError, RawBoard, dumps, loads
+from jlceda_sipi.contracts import ContractError, RawBoard, dumps, loads, to_document
 from jlceda_sipi.geometry.pairing import pair_routes
 
 
@@ -944,3 +944,219 @@ def test_editor_observation_cli_errors_are_redacted_and_do_not_fall_back(tmp_pat
     if failure in ("manual", "live"):
         assert b"cannot be combined" in result.stderr
     assert list(tmp_path.iterdir()) == ([path] if failure in bad_data else [])
+
+
+NEW_REGION = "1234567890abcdef"  # Named fabricated save, never field evidence.
+
+
+@pytest.fixture
+def rebuilt_public_a_test_double(tmp_path, monkeypatch):
+    """Pinned public source with synthetic cache identity and fake lceda-pro transport."""
+    deps = probe.ROOT / "tests/fixtures/board_a/verify_rebuild.py"
+    if not deps.is_file():
+        pytest.skip("requires the merged B01 verifier and strict D01 API")
+    probe.rebuilt_dependencies()
+    public = {name: probe.public_file(f"{probe.NAME}/{name}", expected)
+              for name, expected in probe.PUBLISHED.items()}
+    index = tmp_path / "TEST_DOUBLE_SOURCE_PATH" / probe.NAME / probe.INDEX
+    (index.parent / "pcb").mkdir(parents=True)
+    index.write_bytes(public[probe.INDEX] + b"\n")
+    pcb = index.parent / probe.PCB
+    pcb.write_bytes(public[probe.PCB].replace(b"9afffe357a1bea4b", NEW_REGION.encode("ascii")))
+    result = tmp_path / "TEST_DOUBLE_LOCAL_RUN"
+    fixed, _ = probe.read_run(A)
+    before = {"sessionId": "PREEXISTING_TEST_DOUBLE", "projectPath": "TEST_DOUBLE_OTHER_PROJECT"}
+    active = {"sessionId": "OWNED_TEST_DOUBLE", "origin": "cli", "headless": True}
+    calls = []
+    state = {"activate": True, "opened": False, "reads": 0}
+    runner = subprocess.run
+
+    def public_a_transport_test_double(argv, **kwargs):
+        if argv[0] == "git":
+            assert argv[1] == "show"
+            return runner(argv, **kwargs)
+        assert argv[0] == "lceda-pro" and not kwargs.get("shell")
+        args = argv[1:]
+        calls.append(args)
+        if args == ["session", "list"]:
+            value = [before, active] if state["opened"] else [before]
+        elif args[:3] == ["open", "--headless", "true"]:
+            assert args[3:5] == ["--path", (result / probe.NAME / probe.INDEX).as_posix()]
+            copied = Path(args[4])
+            assert probe.rebuilt_project_bytes(copied) == probe.rebuilt_project_bytes(index)
+            active.update(projectPath=str(copied), path=str(copied))
+            if state.get("wrong_session"):
+                active["origin"] = "user"
+            state["opened"] = True
+            value = active
+        elif args[:2] == ["session", "close"]:
+            assert args[2:] == ["--session", "OWNED_TEST_DOUBLE", "--destroy", "true"]
+            state["opened"] = False
+            if state.get("mutate_original"):
+                index.write_bytes(index.read_bytes() + b"\n")
+            if state.get("mutate_close"):
+                copied = Path(active["path"])
+                copied.write_bytes(copied.read_bytes() + b"\n")
+            value = {"closed": True}
+        else:
+            assert args[:3] == ["invoke", "--session", "OWNED_TEST_DOUBLE"]
+            copied = Path(active["path"])
+            if "--code" in args:
+                assert args[args.index("--code") + 1] == probe.SELECT_A
+                assert sorted(path.name for path in copied.parent.iterdir()) == [probe.INDEX, "pcb"]
+                copied.write_bytes(copied.read_bytes() + b"\n")
+                if state.get("mutate_pcb_on_open"):
+                    board = copied.parent / probe.PCB
+                    board.write_bytes(board.read_bytes() + b"\n")
+                value = state["activate"]
+            else:
+                assert Path(args[args.index("--code-file") + 1]).name == "read.js"
+                assert json.loads(args[args.index("--args") + 1]) == {
+                    "pair": to_document(fixed.selection)["pair"], "uuid": probe.UUID,
+                }
+                state["reads"] += 1
+                value = public_a_api_result_test_double(copied, fixed, state)
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "value": value}).encode())
+
+    monkeypatch.setattr(subprocess, "run", public_a_transport_test_double)
+    return index, pcb, result, calls, state
+
+
+def public_a_api_result_test_double(index, raw, state):
+    live = probe.saved_state(discover(index)[0])
+    records = (index.parent / probe.PCB).read_bytes().splitlines(keepends=True)
+    start = next(i for i, record in enumerate(records)
+                 if b'"type":"DOCHEAD"' in record and b'"docType":"PCB"' in record)
+    source = b"".join(records[start:]).decode()
+    project = ("TEST_DOUBLE_CHANGED_PROJECT" if state.get("different_reads") and state["reads"] == 2
+               else "TEST_DOUBLE_PROJECT_ID")
+    identity = [project, probe.UUID, "TEST_DOUBLE_TAB"]
+    stack = []
+    for layer_id, kind in ((5, "other"), (1, "copper"), (361, "dielectric"), (2, "copper"), (6, "other")):
+        physical = live["LAYER_PHYS", json.dumps(["LAYER_PHYS", layer_id], separators=(",", ":"))]
+        descriptor = live["LAYER", json.dumps(["LAYER", layer_id], separators=(",", ":"))]
+        stack.append({"layerId": layer_id, "kind": kind, "layerType": descriptor["layerType"], **physical})
+    lines = [dict(to_document(line), layer=1) for line in raw.lines]
+    if state.get("wrong_width"):
+        lines[0]["width"] += 0.25
+    pads = [dict(id=pad.id, endpoint=pad.endpoint, net=pad.net, center=pad.center,
+                 layer=1, shape=["RECT", 19.7, 5.9, 0], rotation=0, special=[], hole=None)
+            for pad in raw.pads]
+    if state.get("wrong_endpoint"):
+        pads[0]["endpoint"] = "J1.1"
+    if state.get("wrong_pad_center"):
+        pads[0]["center"] = (0, 0)
+    parent = raw.pours[0].parent_id
+    native = live["POURED", json.dumps(["POURED", parent], separators=(",", ":"))]["pourFill"]
+    pours = [dict(id=parent, parent_id=parent, layer=2, net="GND",
+                  fills=[dict(id=row["id"], solid=row["fill"], width=row["strokeWidth"], paths=row["path"])
+                         for row in native])]
+    if state.get("wrong_cache"):
+        pours[0]["fills"][0]["width"] += 1
+    return dict(version="4.1.128", errors=[], before=identity, after=identity, source=source, source_after=source,
+                coordinates_unit="mil", x_positive="right", y_positive="up", pair=to_document(raw.selection)["pair"],
+                stack={"unit": "mil", "layers": stack}, lines=lines, pads=pads, pours=pours, arcs=[], vias=[])
+
+
+def rebuilt_source_pins(index):
+    return probe.byte_hashes(probe.rebuilt_project_bytes(index))
+
+
+def test_rebuilt_capture_runs_strict_d01_twice_on_owned_copy(rebuilt_public_a_test_double, capsys):
+    index, pcb, out, calls, state = rebuilt_public_a_test_double
+    pins = rebuilt_source_pins(index)
+    probe.live_rebuilt(out, index, pins)
+    summary = json.loads(capsys.readouterr().out)
+    assert summary == {"status": "CAPTURE_RECORDED", "format": probe.A_REBUILT_FORMAT,
+                       "manual_status": "PENDING", "plane_coverage": "UNKNOWN"}
+    assert state["reads"] == 2 and not state["opened"]
+    assert sum(row[:2] == ["session", "close"] for row in calls) == 1
+    assert pins == rebuilt_source_pins(index)
+    assert not (out / "capture.json").exists()
+    assert {path.name for path in out.iterdir()} == {
+        "raw.json", "copper-witness.json", "capture-rebuilt.json", probe.NAME,
+    }
+    evidence_text = (out / "capture-rebuilt.json").read_text(encoding="utf-8")
+    assert "TEST_DOUBLE_" not in evidence_text
+    evidence = json.loads(evidence_text)
+    assert evidence["original_sha256"] == {"before": pins, "after": pins}
+    assert evidence["source_sha256"]["unopened"] == pins and evidence["index_changed_on_activation"] is True
+    assert evidence["equal_reads"] == 2 and evidence["strict_native_numbers"] is True
+    snapshots = evidence["source_sha256"]
+    assert all(snapshots[key] == snapshots["stable"] for key in probe.STABLE_STAGES)
+    assert all(stage[probe.PCB] == pins[probe.PCB] for stage in snapshots.values())
+    raw_bytes = (out / "raw.json").read_bytes()
+    sidecar_bytes = (out / "copper-witness.json").read_bytes()
+    assert sha256(raw_bytes).hexdigest() == evidence["raw_file_sha256"]
+    assert sha256(sidecar_bytes).hexdigest() == evidence["witness_file_sha256"]
+    raw = loads(RawBoard, raw_bytes)
+    _, _, verify_source, copper = probe.rebuilt_dependencies()
+    witness = copper.loads(sidecar_bytes)
+    verify_source(pcb.read_bytes(), raw, pcb_uuid=probe.UUID, pcb_sha256=pins[probe.PCB],
+                  raw_sha256=evidence["raw_sha256"], expected=witness, require_exact_numbers=True)
+    historical, _ = probe.read_run(A)
+    assert raw.selection == historical.selection and raw.pads == historical.pads and raw.lines == historical.lines
+    assert raw.board_id != historical.board_id and raw.revision != historical.revision
+    assert raw.pours[0].fill_status == "unknown" and not raw.pours[0].fills
+    assert witness.pours[0].regions[0].id == NEW_REGION and witness.coverage == "UNKNOWN"
+
+
+@pytest.mark.parametrize("change,reason,opened", [
+    ("bad_pin", "supplied pins", False),
+    ("bad_shape", "native cache shape", False),
+    ("published_index", "Do not mix published or initial", False),
+    ("published_pcb", "Do not mix published or initial", False),
+    ("native_version", "native document version", False),
+    ("hardlink", "unlinked local source", False),
+    ("wrong_session", "isolated session ownership", True),
+    ("mutate_pcb_on_open", "PCB changed on open", True),
+    ("wrong_width", "strict D01 capture", True),
+    ("wrong_endpoint", "strict D01 capture", True),
+    ("wrong_pad_center", "projection differs", True),
+    ("wrong_cache", "strict D01 capture", True),
+    ("different_reads", "changed between reads", True),
+    ("mutate_close", "copy changed at close", True),
+    ("mutate_original", "Original rebuilt A files changed", True),
+    ("lossy_native", "strict D01 capture", True),
+])
+def test_rebuilt_capture_rejects_changed_or_ambiguous_evidence(
+    rebuilt_public_a_test_double, capsys, change, reason, opened,
+):
+    index, pcb, out, calls, state = rebuilt_public_a_test_double
+    if change == "hardlink":
+        os.link(pcb, pcb.parent / "TEST_DOUBLE_LINK")
+        pins = {probe.INDEX: sha256(index.read_bytes()).hexdigest(), probe.PCB: sha256(pcb.read_bytes()).hexdigest()}
+    else:
+        if change == "bad_shape":
+            pcb.write_bytes(pcb.read_bytes().replace(b'"strokeWidth":1', b'"strokeWidth":2', 1))
+        elif change == "native_version":
+            pcb.write_bytes(pcb.read_bytes().replace(b'"version":"1"', b'"version":"2"', 1))
+        elif change == "lossy_native":
+            pcb.write_bytes(pcb.read_bytes().replace(b"273.37204724", b"273.37204724000000000001", 1))
+        elif change.startswith("published_"):
+            name = probe.INDEX if change.endswith("_index") else probe.PCB
+            (index.parent / name).write_bytes(probe.public_file(f"{probe.NAME}/{name}", probe.PUBLISHED[name]))
+        pins = rebuilt_source_pins(index)
+    if change == "bad_pin":
+        pins[probe.PCB] = "0" * 64
+    state[change] = True
+    with pytest.raises(probe.RebuiltCaptureError, match=reason) as caught:
+        probe.live_rebuilt(out, index, pins)
+    assert "TEST_DOUBLE_" not in str(caught.value)
+    assert not capsys.readouterr().out
+    assert (out.exists() and any(row[0] == "open" for row in calls)) is opened
+    assert not (out / "capture-rebuilt.json").exists() and not (out / "raw.json").exists()
+    assert not (out / "copper-witness.json").exists()
+    close = any(row[:2] == ["session", "close"] for row in calls)
+    assert close is (opened and change != "wrong_session")
+
+
+@pytest.mark.parametrize("args,text", [
+    (("--live-rebuilt", "--live"), "Invalid arguments"),
+    (("--rebuild-project", "TEST_DOUBLE_UNTRUSTED_NAME"), "Rebuild options require"),
+    (("--live-rebuilt", "--run", "TEST_DOUBLE_UNTRUSTED_NAME"), "Use --live-rebuilt"),
+])
+def test_rebuilt_options_do_not_dispatch_into_old_modes(args, text):
+    result = editor_test_command(*args)
+    assert result.returncode != 0 and not result.stdout
+    assert text.encode() in result.stderr and b"TEST_DOUBLE" not in result.stderr
