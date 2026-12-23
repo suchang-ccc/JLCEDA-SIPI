@@ -47,6 +47,7 @@ REBUILD_LIMITS = {INDEX: 64 * 1024, PCB: 1024 * 1024}
 # Byte hash of the PCB in the original cache-free kit generated at B01, not a receipt.
 KIT_INITIAL_PCB = "1d0439afbef43449d7aba38545e8e0ef5eb898b434d8368a3ffd55a2d6fac745"
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+PCB_SAVE_MARKER = re.compile(r"1|[1-9][0-9]{12}")
 LENGTH_TO_MM = {"mil": Decimal("0.0254"), "mm": Decimal(1)}
 MAX_ERROR_MM = {key: Decimal("0.10") if key.endswith("LENGTH") else Decimal("0.01")
                 for key in ("P_LENGTH", "N_LENGTH", "P_WIDTH", "N_WIDTH", "GAP")}
@@ -598,15 +599,23 @@ def rebuilt_fingerprint(blobs, b01):
     """Bind B01's ticket-based fingerprint to D01's selected logical PCB."""
     index, pcb = blobs[INDEX], blobs[PCB]
     profile = decode(index.decode("utf-8-sig"))["profile"]
-    rebuilt_require(profile["pcbs"][UUID]["version"] == "1"
+    save_marker = profile["pcbs"][UUID]["version"]
+    rebuilt_require(type(save_marker) is str and PCB_SAVE_MARKER.fullmatch(save_marker)
                     and not any(profile.get(name) for name in (
-                        "schematics", "sheets", "panels", "blockSymbols", "simulations",
+                        "schematics", "sheets", "panels", "blockSymbols", "simSchematics", "simulations",
                     )), "Unsupported rebuilt A project profile")
 
     def check_head(kind, header, data, payload):
-        if kind == "DOCHEAD":
-            rebuilt_require(isinstance(data, dict) and data.get("version") == "1",
-                            "Unsupported rebuilt A native document version")
+        if kind != "DOCHEAD":
+            return
+        # The editor may stamp the selected PCB's saved revision. Only this
+        # document may carry the independently matching index marker.
+        rebuilt_require(isinstance(data, dict), "Unsupported rebuilt A native document version")
+        if (data.get("docType"), data.get("uuid")) == ("PCB", UUID):
+            rebuilt_require(data.get("version") == save_marker,
+                            "Rebuilt A PCB save marker differs between the index and PCB")
+        else:
+            rebuilt_require(data.get("version") == "1", "Unsupported rebuilt A native document version")
 
     states = {}
     docs = documents(BytesIO(pcb), "A PCB", state_records=states, observe=check_head)

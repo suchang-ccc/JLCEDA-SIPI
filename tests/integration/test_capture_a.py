@@ -947,6 +947,7 @@ def test_editor_observation_cli_errors_are_redacted_and_do_not_fall_back(tmp_pat
 
 
 NEW_REGION = "1234567890abcdef"  # Named fabricated save, never field evidence.
+SYNTHETIC_SAVE_MARKER = "1234567890123"
 
 
 @pytest.fixture
@@ -1008,6 +1009,8 @@ def rebuilt_public_a_test_double(tmp_path, monkeypatch):
                 if state.get("mutate_pcb_on_open"):
                     board = copied.parent / probe.PCB
                     board.write_bytes(board.read_bytes() + b"\n")
+                if state.get("unmatched_marker_on_open"):
+                    rewrite_synthetic_index_marker(copied, SYNTHETIC_SAVE_MARKER)
                 value = state["activate"]
             else:
                 assert Path(args[args.index("--code-file") + 1]).name == "read.js"
@@ -1062,11 +1065,36 @@ def rebuilt_source_pins(index):
     return probe.byte_hashes(probe.rebuilt_project_bytes(index))
 
 
-@pytest.mark.parametrize("index_unchanged", [False, True])
-def test_rebuilt_capture_runs_strict_d01_twice_on_owned_copy(rebuilt_public_a_test_double, capsys, index_unchanged):
+def rewrite_synthetic_index_marker(index, marker, *, extra=None):
+    content = json.loads(index.read_bytes())
+    content["profile"]["pcbs"][probe.UUID]["version"] = marker
+    if extra is not None:
+        content["profile"].update(extra)
+    index.write_bytes(json.dumps(content).encode("utf-8"))
+
+
+def rewrite_synthetic_dochead_marker(pcb, scope, marker, *, uuid=None):
+    rows = pcb.read_bytes().splitlines(keepends=True)
+    for i, row in enumerate(rows):
+        header, payload = row.rstrip(b"\r\n").split(b"||", 1)
+        if json.loads(header)["type"] == "DOCHEAD":
+            data = json.loads(payload.removesuffix(b"|"))
+            if data["docType"] == scope:
+                data["version"] = marker
+                if uuid is not None:
+                    data["uuid"] = uuid
+                rows[i] = header + b"||" + json.dumps(data, separators=(",", ":")).encode() + b"|\n"
+    pcb.write_bytes(b"".join(rows))
+
+
+@pytest.mark.parametrize("mode", ["changed-index", "unchanged-index", "stamped-pcb"])
+def test_rebuilt_capture_runs_strict_d01_twice_on_owned_copy(rebuilt_public_a_test_double, capsys, mode):
     index, pcb, out, calls, state = rebuilt_public_a_test_double
-    if index_unchanged:
+    if mode == "unchanged-index":
         index.write_bytes(probe.public_file(f"{probe.NAME}/{probe.INDEX}", probe.PUBLISHED[probe.INDEX], offline=True))
+    elif mode == "stamped-pcb":
+        rewrite_synthetic_index_marker(index, SYNTHETIC_SAVE_MARKER)
+        rewrite_synthetic_dochead_marker(pcb, "PCB", SYNTHETIC_SAVE_MARKER)
     pins = rebuilt_source_pins(index)
     probe.live_rebuilt(out, index, pins)
     summary = json.loads(capsys.readouterr().out)
@@ -1112,6 +1140,7 @@ def test_rebuilt_capture_runs_strict_d01_twice_on_owned_copy(rebuilt_public_a_te
     ("hardlink", "unlinked local source", False),
     ("wrong_session", "isolated session ownership", True),
     ("mutate_pcb_on_open", "PCB changed on open", True),
+    ("unmatched_marker_on_open", "save marker differs", True),
     ("wrong_width", "strict D01 capture", True),
     ("wrong_endpoint", "strict D01 capture", True),
     ("wrong_pad_center", "projection differs", True),
@@ -1150,6 +1179,32 @@ def test_rebuilt_capture_rejects_changed_or_ambiguous_evidence(
     assert not (out / "copper-witness.json").exists()
     close = any(row[:2] == ["session", "close"] for row in calls)
     assert close is (opened and change != "wrong_session")
+
+
+@pytest.mark.parametrize("index_marker,scope,native_marker,uuid,extra,reason", [
+    ("2", "PCB", "2", None, None, "project profile"),
+    ("0234567890123", "PCB", "0234567890123", None, None, "project profile"),
+    ("12345678901234", "PCB", "12345678901234", None, None, "project profile"),
+    ("123456789012x", "PCB", "123456789012x", None, None, "project profile"),
+    ("１２３４５６７８９０１２３", "PCB", "１２３４５６７８９０１２３", None, None, "project profile"),
+    (1234567890123, "PCB", 1234567890123, None, None, "project profile"),
+    (SYNTHETIC_SAVE_MARKER, "PCB", 1234567890123, None, None, "save marker differs"),
+    (SYNTHETIC_SAVE_MARKER, "PCB", "1234567890124", None, None, "save marker differs"),
+    (SYNTHETIC_SAVE_MARKER, "PCB", "1", None, None, "save marker differs"),
+    ("1", "FOOTPRINT", SYNTHETIC_SAVE_MARKER, None, None, "native document version"),
+    ("1", "DEVICE", SYNTHETIC_SAVE_MARKER, None, None, "native document version"),
+    (SYNTHETIC_SAVE_MARKER, "PCB", SYNTHETIC_SAVE_MARKER, "synthetic-wrong-pcb", None, "native document version"),
+    ("1", "PCB", "1", None, {"simSchematics": {"synthetic-other-scope": {}}}, "project profile"),
+])
+def test_rebuilt_capture_requires_a_matching_typed_pcb_save_marker(
+    rebuilt_public_a_test_double, index_marker, scope, native_marker, uuid, extra, reason,
+):
+    index, pcb, out, calls, _ = rebuilt_public_a_test_double
+    rewrite_synthetic_index_marker(index, index_marker, extra=extra)
+    rewrite_synthetic_dochead_marker(pcb, scope, native_marker, uuid=uuid)
+    with pytest.raises(probe.RebuiltCaptureError, match=reason):
+        probe.live_rebuilt(out, index, rebuilt_source_pins(index))
+    assert not out.exists() and not calls
 
 
 def test_rebuilt_capture_requires_actual_strict_keyword_before_open(rebuilt_public_a_test_double, monkeypatch):
