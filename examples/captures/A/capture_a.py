@@ -5,7 +5,7 @@ import csv
 from dataclasses import replace
 from decimal import Decimal, DecimalException, InvalidOperation
 from hashlib import sha256
-from inspect import signature
+from inspect import Parameter, signature
 from io import BytesIO, StringIO
 import json
 from math import isfinite
@@ -79,9 +79,9 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
-def public_file(relative, expected):
+def public_file(relative, expected, *, offline=False):
     result = subprocess.run(
-        ["git", "show", f"{B01}:examples/boards/A/{relative}"], cwd=ROOT,
+        ["git", *(["--no-lazy-fetch"] if offline else []), "show", f"{B01}:examples/boards/A/{relative}"], cwd=ROOT,
         capture_output=True, stdin=subprocess.DEVNULL, timeout=15,
     )
     require(not result.returncode and sha256(result.stdout).hexdigest() == expected,
@@ -558,8 +558,12 @@ def rebuilt_dependencies():
         from jlceda_sipi.adapters.jlceda import capture_with_copper, verify_copper_source
         from jlceda_sipi.contracts import copper
         b01 = run_path(str(verifier))
-        rebuilt_require("require_exact_numbers" in signature(verify_copper_source).parameters,
+        check = signature(verify_copper_source, follow_wrapped=False)
+        exact = check.parameters.get("require_exact_numbers")
+        rebuilt_require(exact is not None and exact.kind is Parameter.KEYWORD_ONLY,
                         "Strict D01 copper-source verification is required")
+        check.bind(b"", None, pcb_uuid=UUID, pcb_sha256="", raw_sha256="",
+                   expected=None, require_exact_numbers=True)
         return b01, capture_with_copper, verify_copper_source, copper
     except (ImportError, OSError):
         pass
@@ -667,6 +671,7 @@ def capture_rebuilt_twice(index, sid, previous, original, fingerprint, reference
         verified = verify_source(original[PCB], raw, pcb_uuid=UUID,
                                  pcb_sha256=snapshots["unopened"][PCB], raw_sha256=copper.raw_sha256(raw),
                                  expected=witness, require_exact_numbers=True)
+        rebuilt_require(verified is witness, "Strict D01 did not verify the supplied rebuilt A witness")
         rebuilt_projection(raw, verified, pinned, selection, revision)
         snapshots[stage] = byte_hashes(rebuilt_project_bytes(index))
         rebuilt_require(snapshots[stage] == snapshots["stable"], "Rebuilt A copy changed during capture")
@@ -700,12 +705,12 @@ def live_rebuilt(directory, source, pins):
         rebuilt_require(byte_hashes(original) == pins, "Rebuilt A source does not match the supplied pins")
         rebuilt_require(pins[PCB] not in (PUBLISHED[PCB], KIT_INITIAL_PCB),
                         "Rebuilt A PCB cannot be the published or initial B01 PCB")
-        published = {key: public_file(f"{NAME}/{key}", value) for key, value in PUBLISHED.items()}
+        published = {key: public_file(f"{NAME}/{key}", value, offline=True) for key, value in PUBLISHED.items()}
         reference, _ = rebuilt_fingerprint(published, b01)
         fingerprint = rebuilt_fingerprint(original, b01)
         require_rebuilt_match(fingerprint[0], reference)
         pinned, _ = read_run(CAPTURE_DIR)
-        selection = loads(Selection, public_file("selection.v1.json", SELECTION_HASH))
+        selection = loads(Selection, public_file("selection.v1.json", SELECTION_HASH, offline=True))
         rebuilt_require(selection == pinned.selection, "Fixed B01 selection disagrees with the frozen capture")
         # Confirm the integrated strict API and fixed sample can be read before
         # opening the editor, and never take digest pins from the new sidecar.

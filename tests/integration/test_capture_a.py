@@ -973,7 +973,7 @@ def rebuilt_public_a_test_double(tmp_path, monkeypatch):
 
     def public_a_transport_test_double(argv, **kwargs):
         if argv[0] == "git":
-            assert argv[1] == "show"
+            assert argv[1:3] == ["--no-lazy-fetch", "show"]
             return runner(argv, **kwargs)
         assert argv[0] == "lceda-pro" and not kwargs.get("shell")
         args = argv[1:]
@@ -1066,7 +1066,7 @@ def rebuilt_source_pins(index):
 def test_rebuilt_capture_runs_strict_d01_twice_on_owned_copy(rebuilt_public_a_test_double, capsys, index_unchanged):
     index, pcb, out, calls, state = rebuilt_public_a_test_double
     if index_unchanged:
-        index.write_bytes(probe.public_file(f"{probe.NAME}/{probe.INDEX}", probe.PUBLISHED[probe.INDEX]))
+        index.write_bytes(probe.public_file(f"{probe.NAME}/{probe.INDEX}", probe.PUBLISHED[probe.INDEX], offline=True))
     pins = rebuilt_source_pins(index)
     probe.live_rebuilt(out, index, pins)
     summary = json.loads(capsys.readouterr().out)
@@ -1136,7 +1136,7 @@ def test_rebuilt_capture_rejects_changed_or_ambiguous_evidence(
         elif change == "lossy_native":
             pcb.write_bytes(pcb.read_bytes().replace(b"273.37204724", b"273.37204724000000000001", 1))
         elif change == "published_pcb":
-            pcb.write_bytes(probe.public_file(f"{probe.NAME}/{probe.PCB}", probe.PUBLISHED[probe.PCB]))
+            pcb.write_bytes(probe.public_file(f"{probe.NAME}/{probe.PCB}", probe.PUBLISHED[probe.PCB], offline=True))
         pins = rebuilt_source_pins(index)
     if change == "bad_pin":
         pins[probe.PCB] = "0" * 64
@@ -1150,6 +1150,44 @@ def test_rebuilt_capture_rejects_changed_or_ambiguous_evidence(
     assert not (out / "copper-witness.json").exists()
     close = any(row[:2] == ["session", "close"] for row in calls)
     assert close is (opened and change != "wrong_session")
+
+
+def test_rebuilt_capture_requires_actual_strict_keyword_before_open(rebuilt_public_a_test_double, monkeypatch):
+    from functools import wraps
+
+    from jlceda_sipi.adapters import jlceda
+
+    index, _, out, calls, _ = rebuilt_public_a_test_double
+
+    @wraps(jlceda.verify_copper_source)
+    def permissive_verifier_test_double(*args, **kwargs):
+        pytest.fail("A permissive wrapper must not receive a strict request")
+
+    monkeypatch.setattr(jlceda, "verify_copper_source", permissive_verifier_test_double)
+    with pytest.raises(probe.RebuiltCaptureError, match="Strict D01 copper-source verification is required"):
+        probe.live_rebuilt(out, index, rebuilt_source_pins(index))
+    assert not out.exists() and not calls
+
+
+def test_rebuilt_capture_rejects_a_different_verified_witness(rebuilt_public_a_test_double, monkeypatch):
+    from jlceda_sipi.adapters import jlceda
+
+    index, _, out, _, _ = rebuilt_public_a_test_double
+    verify = jlceda.verify_copper_source
+
+    def substitute_witness_test_double(
+        content, raw, *, pcb_uuid, pcb_sha256, raw_sha256, expected=None, require_exact_numbers=False,
+    ):
+        if expected is not None:
+            assert require_exact_numbers is True
+        checked = verify(content, raw, pcb_uuid=pcb_uuid, pcb_sha256=pcb_sha256, raw_sha256=raw_sha256,
+                         expected=expected, require_exact_numbers=require_exact_numbers)
+        return replace(checked)
+
+    monkeypatch.setattr(jlceda, "verify_copper_source", substitute_witness_test_double)
+    with pytest.raises(probe.RebuiltCaptureError, match="did not verify the supplied rebuilt A witness"):
+        probe.live_rebuilt(out, index, rebuilt_source_pins(index))
+    assert not (out / "capture-rebuilt.json").exists()
 
 
 @pytest.mark.parametrize("args,text", [
