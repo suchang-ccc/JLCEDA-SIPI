@@ -368,6 +368,171 @@ def test_native_serialization_preserves_routes_and_coating(native_sample):
     assert raw == capture(session, selection)
 
 
+def _add_native_records(native_sample, saved=(), live=()):
+    session, selection, cli = native_sample
+    if saved:
+        with cli.path.open("ab") as output:
+            output.write(records(*saved).encode("utf-8"))
+        session = replace(session, board=discover(session.board.index)[0])
+    for key in ("source", "source_after"):
+        cli.value[key] += records(*live)
+    return session, selection, cli
+
+
+def _primitive(key, **fields):
+    return record("PRIMITIVE", json.dumps(key, separators=(",", ":")), **fields)
+
+
+@pytest.mark.parametrize("active_has_display", [
+    pytest.param(True, id="active-rgb-and-display"),
+    pytest.param(False, id="active-rgb-only"),
+])
+def test_native_primitive_display_differences_preserve_saved_identity_and_api_projection(
+    native_sample, active_has_display,
+):
+    original_session, selection, cli = native_sample
+    original = capture(original_session, selection)
+    names = ("BACKGROUND", "BOLDGRID", "COORDINATEAXIS", "CURSOR", "GRID", "SELECTBOX")
+    saved = [_primitive(["PRIMITIVE", name], color="#012aBc", display=True) for name in names]
+    saved += [
+        _primitive(["PRIMITIVE", name, 0], color="#876543")
+        for name in ("BOARDSHAPE", "DRC", "PARTITION", "PROHIBITEDREGION")
+    ]
+    saved += [_primitive(["PRIMITIVE", "ALL", n], color=None, display=True) for n in (0, 48, 49, 50, 51)]
+    active_fields = {"color": "#fedcba"}
+    if active_has_display:
+        active_fields["display"] = False
+    live = [_primitive(["PRIMITIVE", name], **active_fields) for name in names]
+    # Keep the existing unrelated active-only PRIMITIVE treatment.
+    live.append(_primitive(["PRIMITIVE", "EDITOR_INITIALIZED_CONFIG", 1], color="#111111"))
+    session, _, _ = _add_native_records(native_sample, saved=saved, live=live)
+    board_bytes = cli.path.read_bytes()
+    cli.calls.clear()
+
+    raw, witness = capture_with_copper(session, selection)
+
+    assert [call[1] for call in cli.calls] == ["session", "invoke", "session"]
+    assert cli.path.read_bytes() == board_bytes
+    assert raw.board_id == original.board_id and raw.selection == selection
+    assert raw.revision == session.board.document.state_sha256 and raw.revision != original.revision
+    assert raw.input_sha256 != original.input_sha256
+    assert (raw.lines, raw.pads, raw.layers, raw.pours) == (
+        original.lines, original.pads, original.layers, original.pours,
+    )
+    assert witness.pcb_sha256 == sha256(board_bytes).hexdigest()
+    assert witness.raw_sha256 == copper.raw_sha256(raw) and witness.coverage == "UNKNOWN"
+    assert all(pour.fill_status == "unknown" and not pour.fills for pour in raw.pours)
+
+
+@pytest.mark.parametrize(("key", "before", "after"), [
+    (["PRIMITIVE", "BOARDSHAPE", 0], {"color": "#012aBc"}, {"color": "#002233"}),
+    (["PRIMITIVE", "ALL", 50], {"color": None, "display": True}, {"color": None, "display": False}),
+])
+def test_native_indexed_primitive_display_only_allows_omission(native_sample, key, before, after):
+    session, selection, _ = _add_native_records(
+        native_sample, saved=[_primitive(key, **before)], live=[_primitive(key, **after)],
+    )
+    with pytest.raises(ContractError, match="Saved PRIMITIVE record differs"):
+        capture(session, selection)
+
+
+@pytest.mark.parametrize(("key", "saved", "live"), [
+    pytest.param(["PRIMITIVE", "BACKGROUND"], {"color": "#ffffff", "display": True}, None, id="missing-two-part"),
+    pytest.param(["PRIMITIVE", "GRID"], {"color": "#ffffff", "display": True},
+                 {"color": "#001122", "display": False, "originX": 10}, id="live-geometry"),
+    pytest.param(["PRIMITIVE", "BOARDSHAPE", 0], {"color": "#ffffff", "path": []},
+                 None, id="saved-geometry"),
+    pytest.param(["PRIMITIVE", "DRC", 0], {"color": "#ffffff"},
+                 {"color": "#001122", "ruleContext": {}}, id="live-rule"),
+    pytest.param(["PRIMITIVE", "GRID"], {"color": "#ffffff", "display": True},
+                 {"color": "#112233", "display": 0}, id="numeric-boolean"),
+    pytest.param(["PRIMITIVE", "ALL", 0], {"color": None, "display": 1},
+                 None, id="saved-numeric-boolean"),
+    pytest.param(["PRIMITIVE", "ALL", 51], {"color": None, "display": True},
+                 {"color": "#112233", "display": False}, id="mixed-payload"),
+    pytest.param(["PRIMITIVE", "GRID"], {"color": "#ffffff", "display": True},
+                 {"display": False}, id="missing-color"),
+    pytest.param(["PRIMITIVE", "GRID"], {"color": "#ffffff"},
+                 {"color": "#112233"}, id="missing-saved-display"),
+    pytest.param(["PRIMITIVE", "GRID"], {"color": "#ffffff", "display": True},
+                 {"color": "#112233", "lock": False}, id="color-only-with-unknown-field"),
+    pytest.param(["PRIMITIVE", "GRID"], {"color": "#ffffff", "display": True},
+                 {"color": None}, id="color-only-with-null"),
+    pytest.param(["PRIMITIVE", "DRC", 0], {"color": "red"},
+                 None, id="named-color"),
+    pytest.param(["PRIMITIVE", "DRC", 0], {"color": "#11223344"},
+                 None, id="alpha-color"),
+    pytest.param(["PRIMITIVE", "DRC", 0], {"color": "#abcz12"},
+                 None, id="invalid-hex"),
+    pytest.param(["PRIMITIVE", "DRC", False], {"color": "#ffffff"},
+                 None, id="bool-index"),
+    pytest.param(["PRIMITIVE", "DRC", 0.0], {"color": "#ffffff"},
+                 None, id="float-index"),
+    pytest.param(["PRIMITIVE", "DRC", "0"], {"color": "#ffffff"},
+                 None, id="string-index"),
+    pytest.param(["PRIMITIVE", "DRC", 1], {"color": "#ffffff"},
+                 None, id="unknown-index"),
+    pytest.param(["PRIMITIVE", "ALL", 47], {"color": None, "display": True},
+                 None, id="unknown-all-index"),
+    pytest.param(["PRIMITIVE", "ALL", 0, 0], {"color": None, "display": True},
+                 None, id="extra-key-element"),
+    pytest.param(["PRIMITIVE", "grid"], {"color": "#ffffff", "display": True},
+                 {"color": "#112233"}, id="unknown-name"),
+    pytest.param(["RULE", "DRC", 0], {"color": "#ffffff"},
+                 None, id="wrong-key-tag"),
+    pytest.param('["PRIMITIVE","DRC",0', {"color": "#ffffff"},
+                 None, id="malformed-key"),
+])
+def test_native_primitive_display_rejects_unknown_saved_or_matched_live_shape(native_sample, key, saved, live):
+    rows = (record("PRIMITIVE", key, **saved),) if isinstance(key, str) else (_primitive(key, **saved),)
+    session, selection, _ = _add_native_records(
+        native_sample, saved=rows, live=() if live is None else (_primitive(key, **live),),
+    )
+    with pytest.raises(ContractError, match="Saved PRIMITIVE record differs"):
+        capture(session, selection)
+
+
+@pytest.mark.parametrize("alias", ['["PRIMITIVE", "DRC", 0]', '["PRIMITIVE","DRC",0.0]', '["PRIMITIVE","DRC",false]'])
+def test_native_primitive_display_does_not_treat_alternate_active_key_as_omission(native_sample, alias):
+    session, selection, _ = _add_native_records(
+        native_sample, saved=[_primitive(["PRIMITIVE", "DRC", 0], color="#ffffff")],
+        live=[record("PRIMITIVE", alias, color="#112233", ruleContext={"enabled": True})],
+    )
+    with pytest.raises(ContractError, match="Saved PRIMITIVE record differs"):
+        capture(session, selection)
+
+
+def test_native_primitive_display_cannot_ignore_second_export_drift(native_sample):
+    display = _primitive(["PRIMITIVE", "GRID"], color="#ffffff", display=True)
+    session, selection, cli = _add_native_records(native_sample, saved=[display], live=[display])
+    cli.value["source_after"] = cli.value["source_after"].replace("#ffffff", "#112233")
+    with pytest.raises(ContractError, match="Active PCB source changed during capture"):
+        capture(session, selection)
+
+
+def test_primitive_display_name_does_not_apply_to_other_record_type(native_sample):
+    row = record("RULE", '["PRIMITIVE","DRC",0]', color="#ffffff")
+    session, selection, _ = _add_native_records(native_sample, saved=[row])
+    with pytest.raises(ContractError, match="Saved RULE record differs"):
+        capture(session, selection)
+
+
+def test_display_projection_does_not_apply_to_other_serializer(native_sample):
+    key = ["PRIMITIVE", "GRID"]
+    session, selection, cli = _add_native_records(
+        native_sample, saved=[_primitive(key, color="#ffffff", display=True)],
+        live=[_primitive(key, color="#112233")],
+    )
+    # Restore META so failure is from the saved/live comparison, not parsing.
+    _, meta, *_ = cli.path.read_text(encoding="utf-8").splitlines()
+    for key in ("source", "source_after"):
+        head, _, tail = cli.value[key].partition("\n")
+        cli.value[key] = f"{head}\n{meta}\n{tail}"
+    cli.value["version"] = "4.1.129"
+    with pytest.raises(ContractError, match="Editor and selected PCB differ"):
+        capture(session, selection)
+
+
 def test_bad_native_compound_key_cannot_claim_layer_fill_evidence(sample):
     session, selection, cli = sample
     extra = "|\n" + records(record("LAYER_FILL", '["LAYER_FILL",1e-9999]', fill=[]))
@@ -529,9 +694,15 @@ def test_active_source_change_rejected(native_sample, old, new, code):
     ('"polyType":"BOARD_OUTLINE"', '"polyType":"OTHER"'),
     ('"permittivity":3.1', '"permittivity":3.2'),
     ('"padNet":"TX_P"', '"padNet":"STALE"'),
+    ('"strokeWidth":0', '"strokeWidth":1'),
 ])
 def test_same_export_but_unsaved_data_rejected(native_sample, old, new):
-    session, selection, cli = native_sample
+    key = ["PRIMITIVE", "GRID"]
+    session, selection, cli = _add_native_records(
+        native_sample,
+        saved=[_primitive(key, color="#f0f0f0", display=True)],
+        live=[_primitive(key, color="#0f0f0f", display=False)],
+    )
     for key in ("source", "source_after"):
         assert old in cli.value[key]
         cli.value[key] = cli.value[key].replace(old, new)
