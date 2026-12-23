@@ -2,6 +2,7 @@
 
 from io import BytesIO
 from math import isclose
+import re
 
 from ._project import decode, documents, reject, saved_state
 
@@ -28,6 +29,10 @@ _SERIALIZER_DEFAULTS = {
     "PAD": {"relativeAngle": (0, None), "attrsMap": ({},), "unusedInnerLayers": ([],)},
     "PAD_NET": {"propagationDelay": (0, None), "attrsMap": ({},)},
 }
+_COLORED_TOGGLES = frozenset({"BACKGROUND", "BOLDGRID", "COORDINATEAXIS", "CURSOR", "GRID", "SELECTBOX"})
+_OMITTED_OVERLAYS = frozenset({"BOARDSHAPE", "DRC", "PARTITION", "PROHIBITEDREGION"})
+_OMITTED_TOGGLES = frozenset({0, 48, 49, 50, 51})
+_DISPLAY_COLOR = re.compile(r"#[0-9A-Fa-f]{6}")
 
 
 def _number(value):
@@ -152,6 +157,43 @@ def _equivalent(kind, disk, live):
         ):
             disk["path"] = b
     return _same(disk, live)
+
+
+def _primitive_key(key):
+    try:
+        return decode(key)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _display_color(data, fields):
+    return (isinstance(data, dict) and data.keys() == fields
+            and isinstance(data["color"], str) and _DISPLAY_COLOR.fullmatch(data["color"]) is not None)
+
+
+def _saved_display_delta(key, data, live):
+    # Only 4.1.128 saved-to-active differences; not a general PRIMITIVE rule.
+    fields = {"color", "display"}
+    parts = _primitive_key(key)
+    match parts:
+        case ["PRIMITIVE", str(name)] if name in _COLORED_TOGGLES:
+            other = live.get(("PRIMITIVE", key))
+            allowed = all(_display_color(row, fields) and type(row["display"]) is bool for row in (data, other))
+        case ["PRIMITIVE", str(name), index] if type(index) is int and ("PRIMITIVE", key) not in live:
+            allowed = (
+                name in _OMITTED_OVERLAYS and index == 0 and _display_color(data, {"color"})
+                or name == "ALL" and index in _OMITTED_TOGGLES
+                and isinstance(data, dict) and data.keys() == fields
+                and data["color"] is None and type(data["display"]) is bool
+            )
+        case _:
+            return False
+    # A differently encoded copy of the same key is not an omission or a
+    # second independent record. Loose numeric equality here only rejects.
+    return allowed and not any(
+        kind == "PRIMITIVE" and other != key and _primitive_key(other) == parts
+        for kind, other in live
+    )
 
 
 def _extra_record(kind, key, data, live):
@@ -310,8 +352,11 @@ def verify_sources(result, board, pair):
         for (kind, key), data in saved.items():
             if kind == "META" and (kind, key) not in live:
                 continue
-            if (kind, key) not in live or not _equivalent(kind, data, live[kind, key]):
-                reject("SOURCE_CHANGED", f"Saved {kind} record differs from the active PCB", ids=(key,))
+            if (kind, key) in live and _equivalent(kind, data, live[kind, key]):
+                continue
+            if kind == "PRIMITIVE" and _saved_display_delta(key, data, live):
+                continue
+            reject("SOURCE_CHANGED", f"Saved {kind} record differs from the active PCB", ids=(key,))
         for kind, key in live.keys() - saved.keys():
             if not _extra_record(kind, key, live[kind, key], live):
                 reject("SOURCE_CHANGED", f"Unexpected active {kind} record", ids=(key,))
