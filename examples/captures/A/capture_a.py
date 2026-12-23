@@ -3,7 +3,7 @@
 import argparse
 import csv
 from dataclasses import replace
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 from hashlib import sha256
 import json
 from math import isfinite
@@ -41,6 +41,16 @@ SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 LENGTH_TO_MM = {"mil": Decimal("0.0254"), "mm": Decimal(1)}
 MAX_ERROR_MM = {key: Decimal("0.10") if key.endswith("LENGTH") else Decimal("0.01")
                 for key in ("P_LENGTH", "N_LENGTH", "P_WIDTH", "N_WIDTH", "GAP")}
+UNKNOWN_OBSERVATION = ("", "unknown", "未知")
+EDITOR_COLUMNS = {"id", "unit", "design_nominal", "editor_observed", "raw_value", "raw_unit", "read_from"}
+EDITOR_PAD = re.compile(
+    r"(J[12]\.[12])\s*\|\s*图元ID\s+([0-9a-f]{32})"
+    r"(?:\s*\|\s*属性面板ID栏\s+[0-9a-fA-F]{4})?"
+)
+SVG_FILL_KEYS = {"FILL_X_MIN", "FILL_X_MAX", "FILL_Y_MIN", "FILL_Y_MAX"}
+SVG_FILL_UNIT = "px(10mil)"
+SVG_FILL_SCALE_MM = Decimal("0.254")
+FILL_DISPLAY_HALF_STEP_MM = Decimal("0.00005")  # half a four-decimal display step, not G01
 
 # Activate only the public document in a newly created headless copy. All
 # subsequent data collection is through D01's fixed, read-only adapter.
@@ -327,8 +337,8 @@ def read_run(directory):
     return raw, measurements(raw, meta["saved_source"])
 
 
-def compare_form(fields, stream):
-    """Compare independent readings, never the design_nominal or raw_value columns."""
+def compare_form(fields, stream, *, editor_pad_ids=None):
+    """Compare observed values; original values can only add cross-checks."""
     # These four limits describe where to inspect, not observed copper or a
     # substitute for the operator's account of the rebuild and actual fill.
     band = {"CHECK_X_MIN": 4, "CHECK_X_MAX": 66, "CHECK_Y_MIN": 4, "CHECK_Y_MAX": 6}
@@ -336,21 +346,40 @@ def compare_form(fields, stream):
     units = {"ER": "ratio", "FILL_CONTINUITY": "state"}
     for suffix, unit in (("_NET", "net"), ("_PAD", "pad"), ("_LAYER", "layer"), ("_LINES", "count")):
         units.update({name: unit for name in expected if name.endswith(suffix)})
-    rows = csv.DictReader(stream)
+    editor = editor_pad_ids is not None
+    rows = csv.DictReader(stream, strict=editor)
     require(rows.fieldnames and len(set(rows.fieldnames)) == len(rows.fieldnames)
             and {"id", "unit", "editor_observed"} <= set(rows.fieldnames), "Invalid observation header")
+    if editor:
+        require(set(rows.fieldnames) == EDITOR_COLUMNS, "Invalid B01 observation header")
     seen, pending, conflicts, differences = set(), [], [], {}
-    readings, raw_mm = {}, {}
+    readings, raw_mm, fill_display_differences = {}, {}, {}
     for row in rows:
         key = row["id"]
         require(key in expected and key not in seen and None not in row, "Invalid or duplicate observation ID")
+        if editor:
+            require(None not in row.values(), f"Truncated observation row: {key}")
         seen.add(key)
         require(row["unit"] == units.get(key, "mm"), f"Wrong observation unit: {key}")
+        original = (row.get("raw_value") or "").strip()
+        raw_unit = (row.get("raw_unit") or "").strip()
+        has_original = original.lower() not in UNKNOWN_OBSERVATION
+        svg_fill = editor and key in SVG_FILL_KEYS
+        if svg_fill:
+            require(raw_unit == SVG_FILL_UNIT or not (has_original or raw_unit), f"Wrong raw unit: {key}")
+        elif editor:
+            require(raw_unit != SVG_FILL_UNIT, f"Wrong raw unit: {key}")
         observed = (row["editor_observed"] or "").strip()
-        if observed.lower() in ("", "unknown", "未知"):
+        if observed.lower() in UNKNOWN_OBSERVATION:
             pending.append(key)
             continue
         if isinstance(expected[key], str):
+            if editor and key.endswith("_PAD"):
+                match = EDITOR_PAD.fullmatch(observed)
+                endpoint = expected[key]
+                require(match and match.groups() == (endpoint, editor_pad_ids[endpoint]),
+                        f"Editor pad identity mismatch: {key}")
+                continue
             if observed != expected[key]:
                 conflicts.append(key)
             continue
@@ -360,20 +389,32 @@ def compare_form(fields, stream):
             raise ValueError(f"Invalid observation: {key}") from None
         require(reading.is_finite(), f"Invalid observation: {key}")
         readings[key] = reading
-        original = (row.get("raw_value") or "").strip()
-        raw_unit = (row.get("raw_unit") or "").strip()
-        if row["unit"] == "mm" and original.lower() not in ("", "unknown", "未知"):
-            require(raw_unit in LENGTH_TO_MM, f"Wrong raw unit: {key}")
+        if row["unit"] == "mm" and has_original:
+            require(svg_fill or raw_unit in LENGTH_TO_MM, f"Wrong raw unit: {key}")
             try:
                 value = Decimal(original)
             except InvalidOperation:
                 raise ValueError(f"Invalid raw observation: {key}") from None
             require(value.is_finite(), f"Invalid raw observation: {key}")
-            raw_mm[key] = value * LENGTH_TO_MM[raw_unit]
+            if svg_fill:
+                # Row IDs name board extrema, not SVG extrema. Board Ymin is
+                # SVG Ymax, and board Ymax is SVG Ymin (top-left SVG origin).
+                converted = value * SVG_FILL_SCALE_MM
+                if key.startswith("FILL_Y_"):
+                    converted = fields["BOARD_Y"] - converted
+                fill_delta = abs(reading - converted)
+                fill_display_differences[key] = str(fill_delta)
+                if fill_delta > FILL_DISPLAY_HALF_STEP_MM:
+                    conflicts.append(f"raw:{key}")
+            else:
+                raw_mm[key] = value * LENGTH_TO_MM[raw_unit]
+        elif svg_fill:
+            pending.append(key)
         delta = abs(reading - expected[key])
         differences[key] = str(delta)
         if ((key in MAX_ERROR_MM and delta > MAX_ERROR_MM[key])
-                or ((key.endswith("_LINES") or key in band) and delta != 0)):
+                or ((key.endswith("_LINES") or key in band) and delta != 0)
+                or (svg_fill and delta > FILL_DISPLAY_HALF_STEP_MM)):
             conflicts.append(key)
     # The form's normalized mm coordinates use the board axes. Preserve raw
     # signed differences independently; never swap ports or nets to fix a sign.
@@ -390,11 +431,15 @@ def compare_form(fields, stream):
             if delta <= 0:
                 conflicts.append(f"raw:{label}")
     pending.extend(set(expected) - seen)
-    return {
+    result = {
         "status": "MISMATCH" if conflicts else "INCOMPLETE" if pending else "REVIEW_REQUIRED",
         "missing": sorted(pending), "conflicts": sorted(conflicts),
         "absolute_deltas_in_form_units": differences, "signed_raw_differences_mm": signed,
     }
+    if editor:
+        result.update(reason="EDITOR_OBSERVATION_IS_NOT_INDEPENDENT",
+                      absolute_fill_display_raw_deltas_mm=fill_display_differences)
+    return result
 
 
 def live_capture(directory):
@@ -441,12 +486,18 @@ def live_capture(directory):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, exit_on_error=False)
     parser.add_argument("--live", action="store_true", help="open a new headless A copy")
     parser.add_argument("--out", type=Path, help="new live directory directly under ignored out/")
     parser.add_argument("--run", type=Path, help="offline capture directory; default: published example")
     parser.add_argument("--manual", type=Path, help="local B01 CSV with independently observed values")
-    args = parser.parse_args()
+    parser.add_argument("--editor-observation", type=Path, help="local B01 CSV with auxiliary editor observations")
+    try:
+        args = parser.parse_args()
+    except argparse.ArgumentError:
+        parser.error("Invalid arguments (see --help)")
+    require(args.editor_observation is None or (not args.live and args.manual is None),
+            "--editor-observation cannot be combined with --manual or --live")
     if not args.live:
         require(args.out is None, "Only --live accepts --out")
         raw, fields = read_run(args.run or CAPTURE_DIR)
@@ -456,8 +507,19 @@ def main():
         if args.manual:
             with args.manual.open("r", encoding="utf-8-sig", newline="") as stream:
                 report["manual_comparison"] = compare_form(fields, stream)
+        if args.editor_observation:
+            # Only the pinned A projection (or an equivalent verified replay)
+            # can define this local CSV's 4.1.128 identities and coordinates.
+            try:
+                with args.editor_observation.open("r", encoding="utf-8-sig", newline="") as stream:
+                    report["editor_observation_comparison"] = compare_form(
+                        fields, stream, editor_pad_ids={pad.endpoint: pad.id for pad in raw.pads},
+                    )
+            except (UnicodeError, csv.Error, DecimalException):
+                raise ValueError("Invalid editor observation CSV") from None
         print(json.dumps(report, indent=2, allow_nan=False, default=str))
-        if report["manual_comparison"]["status"] in ("INCOMPLETE", "MISMATCH"):
+        comparison = report.get("editor_observation_comparison", report["manual_comparison"])
+        if comparison["status"] in ("INCOMPLETE", "MISMATCH"):
             raise SystemExit(2)
         return
     require(args.out is not None and not args.run and not args.manual, "Use --live --out out/NEW_NAME")

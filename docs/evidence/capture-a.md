@@ -108,3 +108,15 @@ uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.p
 ```
 
 按 ID 对照 `editor_observed`，不从 `design_nominal` 或 `raw_value` 补缺。长度以 mm 比较，原始坐标的带符号差单独按 `raw_unit` 换算。对各腿 RX−TX 的 X 差、以及各端 P−N 的 Y 差，成对原始坐标若得到零或负差，即使归一化栏方向正确也列为 `raw:` 方向冲突；显示坐标系不同须由人工说明原点、轴向及换算依据，不自动翻转或交换端口。逐腿长度绝对差 ≤0.10 mm，两线宽和边距绝对差分别 ≤0.01 mm；其他物理量列出差值供复核，不自行设置验收容差。检查带四个边界是指定检查区域，连续性必须由复核者另证。缺项 `INCOMPLETE`、冲突 `MISMATCH` 均退出 2；完整且未发现自动冲突也只到 `REVIEW_REQUIRED`。还需核对独立环境、实际图元选择、原点与方向、实铺和材料证据。当前 `manual_status=PENDING`、`plane_coverage=UNKNOWN`。
+
+## 编辑器辅助记录的离线对照（不代替人工）
+
+若留存的是编辑器／自动工具辅助记录，而非独立读数，使用单独入口。仅对照上文固定公开 A、4.1.128 的归档；不启动编辑器，不更改或创建记录，与 `--manual`、`--live` 互斥：
+
+```powershell
+uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.py --editor-observation out/review/editor-observation-v1.csv
+```
+
+- 输入为 UTF-8（可含 BOM），沿用 B01 v1 七列与 44 个固定 ID。可缺行、留空或填 `unknown` / `未知`，但不会以原值、标称、API 或线端补缺。四个焊盘的 `editor_observed` 使用 `位号.引脚 | 图元ID <完整小写十六进制实例ID>`，可附 `| 属性面板ID栏 <四位十六进制短码>`。按固定采集的 P/N、TX/RX 逐项核对端点和完整实例 ID；短码只作注释，不用作匹配或补证。错绑拒绝整表。
+- 只有四个 `FILL_*` 边界行可使用 `px(10mil)`。这些行的 ID 表示**板坐标**的极值：`FILL_Y_MIN` 行的原值是 SVG 最大 Y，`FILL_Y_MAX` 行是 SVG 最小 Y。对这个版本和固定板例，候选换算为 `X_mm = X_svg × 0.254`、`Y_mm = 固定板高_mm − Y_svg × 0.254`，不从 CSV 的 `BOARD_Y` 推算，也不对其他坐标或叠层应用。同一行的显示值分别对照换算原值及保存缓存候选边界，绝对差超过 `0.00005 mm` 才列为对应冲突；这是四位小数显示的半步，不是比例标定或验收容差。检查带边界与实铺外缘仍分开。
+- 结果只在显式请求时另列 `editor_observation_comparison`，不回显输入路径、原始单元格或备注。缺项或冲突退出 2，坏格式、错绑或读取失败拒绝。即使 `REVIEW_REQUIRED`（退出 0），也只表示没有发现自动对照冲突；`manual_comparison` 始终为 `NOT_PROVIDED`，`plane_coverage` 仍为 `UNKNOWN`。不改变逐腿长度和逐段线宽／边距的 G01 阈值，不确认图元实际被选中，不确认编辑器观察记录的来源、实铺新鲜度、极性或连续性。D01/D04 输出、冻结证据、v1 契约及原 `--manual` 的裸端点、mm/mil 读表方式保持不变。

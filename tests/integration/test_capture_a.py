@@ -1,6 +1,7 @@
 """D02 offline regression on public A. No live editor calls or manual sign-off."""
 
 from copy import deepcopy
+import csv
 from dataclasses import replace
 from decimal import Decimal
 from hashlib import sha256
@@ -699,3 +700,184 @@ def test_inclusive_g01_limits_and_just_outside(public_a, key):
 def test_malformed_manual_rows_are_not_guessed(public_a, rows):
     with pytest.raises(ValueError):
         probe.compare_form(public_a[1], manual_form_test_double(rows))
+
+
+@pytest.fixture
+def editor_observation_test_double():
+    """Synthetic v1-shaped CSV rows, not data from a returned observation table."""
+    # These are literal test inputs, not a table generated from D02's fields.
+    values = {
+        "BOARD_X": "70", "BOARD_Y": "10", "SIGNAL_LAYER": "L1", "REFERENCE_LAYER": "L2",
+        "REFERENCE_NET": "GND", "P_NET": "TX_P", "N_NET": "TX_N",
+        "P_TX_PAD": "J1.1 | 图元ID adde17e6d6c14e1e311e8ffedef6a912 | 属性面板ID栏 c0de",
+        "P_RX_PAD": "J2.1 | 图元ID 67204d8b80ee1e29311e8ffedef6a912",
+        "N_TX_PAD": "J1.2 | 图元ID adde17e6d6c14e1e21de2cf833c6a51f | 属性面板ID栏 c0de",
+        "N_RX_PAD": "J2.2 | 图元ID 67204d8b80ee1e2921de2cf833c6a51f",
+        "P_TX_X": "5", "P_RX_X": "65", "N_TX_X": "5", "N_RX_X": "65",
+        "P_TX_Y": "5.127", "P_RX_Y": "5.127", "N_TX_Y": "4.873", "N_RX_Y": "4.873",
+        "P_LENGTH": "60", "N_LENGTH": "60", "P_WIDTH": "0.127", "N_WIDTH": "0.127",
+        "P_LINES": "1", "N_LINES": "1", "PAD_X": "0.5", "PAD_Y": "0.15",
+        "PITCH": "0.254", "GAP": "0.127", "PAIR_WIDTH": "0.381", "L1_COPPER": "0.03556",
+        "LOWER_DIELECTRIC": "0.10160", "L2_COPPER": "0.03556", "COAT": "0.02032", "ER": "3.4",
+        "FILL_X_MIN": "0.5635", "FILL_X_MAX": "69.4365", "FILL_Y_MIN": "0.5635", "FILL_Y_MAX": "9.4365",
+        "CHECK_X_MIN": "4", "CHECK_X_MAX": "66", "CHECK_Y_MIN": "4", "CHECK_Y_MAX": "6",
+        "FILL_CONTINUITY": "continuous",
+    }
+    units = {"LAYER": "layer", "NET": "net", "PAD": "pad", "LINES": "count",
+             "ER": "ratio", "CONTINUITY": "state"}
+    rows = {key: [units.get(key.split("_")[-1], "mm"), value, "", ""] for key, value in values.items()}
+    for key, raw_value in (
+        ("FILL_X_MIN", "2.21850394"), ("FILL_X_MAX", "273.37204724"),
+        ("FILL_Y_MIN", "37.15157480"), ("FILL_Y_MAX", "2.21850394"),
+    ):
+        rows[key][2:] = [raw_value, "px(10mil)"]
+    for key, original in (
+        ("P_TX_X", "196.9"), ("P_RX_X", "2559.1"), ("P_TX_Y", "201.9"), ("N_TX_Y", "191.9"),
+    ):
+        rows[key][2:] = [original, "mil"]
+    return rows
+
+
+def editor_csv_test_double(rows):
+    stream = StringIO()
+    writer = csv.writer(stream)
+    writer.writerow(("id", "unit", "design_nominal", "editor_observed", "raw_value", "raw_unit", "read_from"))
+    for key, (unit, observed, original, raw_unit) in rows.items():
+        writer.writerow((key, unit, "TEST_DOUBLE_NOMINAL", observed, original, raw_unit, "TEST_DOUBLE_PRIVATE_NOTE"))
+    stream.seek(0)
+    return stream
+
+
+def compare_editor_test_double(public_a, rows):
+    raw, fields = public_a
+    return probe.compare_form(fields, editor_csv_test_double(rows),
+                              editor_pad_ids={pad.endpoint: pad.id for pad in raw.pads})
+
+
+def test_editor_observation_checks_fixed_a_without_independent_credit(public_a, editor_observation_test_double):
+    result = compare_editor_test_double(public_a, editor_observation_test_double)
+    assert result["status"] == "REVIEW_REQUIRED"
+    assert result["reason"] == "EDITOR_OBSERVATION_IS_NOT_INDEPENDENT"
+    assert not result["missing"] and not result["conflicts"]
+    fill = result["absolute_fill_display_raw_deltas_mm"]
+    assert set(fill) == {"FILL_X_MIN", "FILL_X_MAX", "FILL_Y_MIN", "FILL_Y_MAX"}
+    assert all(Decimal(delta) < Decimal("0.00000001") for delta in fill.values())
+    assert Decimal(result["signed_raw_differences_mm"]["P_RX_X-P_TX_X"]) == Decimal("59.99988")
+
+
+@pytest.mark.parametrize("key,cell,value,error", [
+    ("P_TX_PAD", 1, "J1.1", "Editor pad identity mismatch: P_TX_PAD"),
+    ("P_TX_PAD", 1, "J1.1 | 图元ID adde17e6d6c14e1e21de2cf833c6a51f", "Editor pad identity mismatch: P_TX_PAD"),
+    ("P_RX_PAD", 1, "J1.1 | 图元ID adde17e6d6c14e1e311e8ffedef6a912", "Editor pad identity mismatch: P_RX_PAD"),
+    ("N_TX_PAD", 1, "J1.2 | 图元ID c0de", "Editor pad identity mismatch: N_TX_PAD"),
+    ("GAP", 3, "px(10mil)", "Wrong raw unit: GAP"),  # not legal even with no raw value
+    ("P_TX_PAD", 3, "px(10mil)", "Wrong raw unit: P_TX_PAD"),
+    ("FILL_Y_MIN", 3, "mil", "Wrong raw unit: FILL_Y_MIN"),
+    ("FILL_Y_MAX", 2, "NaN", "Invalid raw observation: FILL_Y_MAX"),
+])
+def test_editor_observation_rejects_misbound_pads_and_illegal_native_unit(
+    public_a, editor_observation_test_double, key, cell, value, error,
+):
+    editor_observation_test_double[key][cell] = value
+    with pytest.raises(ValueError, match=error):
+        compare_editor_test_double(public_a, editor_observation_test_double)
+
+
+def test_editor_observation_does_not_infer_missing_rows_or_display_readings(public_a, editor_observation_test_double):
+    rows = editor_observation_test_double
+    del rows["P_LINES"]
+    rows["P_TX_PAD"][1:3] = ["未知", rows["P_TX_PAD"][1]]
+    rows["FILL_X_MIN"][1] = ""
+    rows["FILL_Y_MAX"][2] = ""
+    rows["P_LENGTH"][1:] = ["", "60", "mm"]
+    result = compare_editor_test_double(public_a, rows)
+    assert result["status"] == "INCOMPLETE"
+    assert set(result["missing"]) == {"FILL_X_MIN", "FILL_Y_MAX", "P_TX_PAD", "P_LENGTH", "P_LINES"}
+    assert {"FILL_X_MIN", "P_LENGTH"}.isdisjoint(result["absolute_deltas_in_form_units"])
+    assert {"FILL_X_MIN", "FILL_Y_MAX"}.isdisjoint(result["absolute_fill_display_raw_deltas_mm"])
+
+
+def test_editor_observation_flags_reversed_svg_y_and_a_wrong_candidate_extent(public_a, editor_observation_test_double):
+    rows = editor_observation_test_double
+    rows["FILL_Y_MIN"][2], rows["FILL_Y_MAX"][2] = rows["FILL_Y_MAX"][2], rows["FILL_Y_MIN"][2]
+    rows["FILL_X_MIN"][1:3] = ["0.5080", "2"]  # display and SVG agree, but not the frozen A extent
+    result = compare_editor_test_double(public_a, rows)
+    assert result["status"] == "MISMATCH"
+    assert result["conflicts"] == ["FILL_X_MIN", "raw:FILL_Y_MAX", "raw:FILL_Y_MIN"]
+
+
+@pytest.mark.parametrize("extra", [Decimal(0), Decimal("0.00000001")])
+def test_editor_observation_fill_display_precision_and_g01_limits_are_distinct(
+    public_a, editor_observation_test_double, extra,
+):
+    _, fields = public_a
+    rows = editor_observation_test_double
+    # Synthetic display precision boundary; fixed native X source in this row.
+    rows["FILL_X_MIN"][1] = str(Decimal(rows["FILL_X_MIN"][2]) * Decimal("0.254") + Decimal("0.00005") + extra)
+    rows["P_LENGTH"][1] = str(fields["P_LENGTH"] + Decimal("0.10") + extra)
+    rows["N_WIDTH"][1] = str(fields["N_WIDTH"] - Decimal("0.01") - extra)
+    rows["GAP"][1] = str(fields["GAP"] + Decimal("0.01") + extra)
+    result = compare_editor_test_double(public_a, rows)
+    assert result["status"] == ("MISMATCH" if extra else "REVIEW_REQUIRED")
+    assert result["conflicts"] == (["FILL_X_MIN", "GAP", "N_WIDTH", "P_LENGTH", "raw:FILL_X_MIN"] if extra else [])
+
+
+def editor_test_command(*options):
+    return subprocess.run(
+        [sys.executable, "-I", "-B", A / "capture_a.py", *options], cwd=A,
+        capture_output=True, timeout=20,
+    )
+
+
+def test_explicit_editor_observation_only_is_read_only_and_separate(tmp_path, editor_observation_test_double):
+    path = tmp_path / "TEST_DOUBLE_PRIVATE_PATH.csv"
+    data = editor_csv_test_double(editor_observation_test_double).getvalue().encode("utf-8-sig")
+    path.write_bytes(data)
+    default = editor_test_command()
+    explicit = editor_test_command("--editor-observation", path)
+    assert default.returncode == explicit.returncode == 0 and not default.stderr and not explicit.stderr
+    report = json.loads(explicit.stdout)
+    comparison = report.pop("editor_observation_comparison")
+    assert report == json.loads(default.stdout)
+    assert report["manual_comparison"] == {"status": "NOT_PROVIDED"} and report["plane_coverage"] == "UNKNOWN"
+    assert comparison["status"] == "REVIEW_REQUIRED"
+    assert b"TEST_DOUBLE_" not in explicit.stdout and b"c0de" not in explicit.stdout
+    assert b"37.15157480" not in explicit.stdout and b"adde17e6d6c14e1e311e8ffedef6a912" not in explicit.stdout
+    assert path.read_bytes() == data and list(tmp_path.iterdir()) == [path]
+    legacy = editor_test_command("--manual", path)
+    assert legacy.returncode == 1 and b"Wrong raw unit: FILL_X_MIN" in legacy.stderr and not legacy.stdout
+    editor_observation_test_double["FILL_X_MIN"][1] = ""
+    path.write_bytes(editor_csv_test_double(editor_observation_test_double).getvalue().encode("utf-8"))
+    missing = editor_test_command("--editor-observation", path)
+    assert missing.returncode == 2 and json.loads(missing.stdout)["editor_observation_comparison"]["status"] == "INCOMPLETE"
+
+
+@pytest.mark.parametrize("failure", ["utf8", "field", "columns", "duplicates", "truncated", "csv", "io",
+                                     "manual", "live", "argument"])
+def test_editor_observation_cli_errors_are_redacted_and_do_not_fall_back(tmp_path, failure):
+    path = tmp_path / "TEST_DOUBLE_PRIVATE_PATH.csv"
+    unknown = "TEST_DOUBLE_ARBITRARY_TEXT"
+    header = "id,unit,design_nominal,editor_observed,raw_value,raw_unit,read_from\n"
+    bad_data = {
+        "utf8": b"\xff\xfe",
+        "field": (header + f"{unknown},mm,,3,,,\n").encode(),
+        "columns": f"id,unit,editor_observed,{unknown}\n".encode(),
+        "duplicates": (header + "P_WIDTH,mm,,0.127,,,\n" * 2).encode(),
+        "truncated": (header + "P_WIDTH,mm,,0.127,,\n").encode(),
+        "csv": (header + f'P_WIDTH,mm,,0.127,,,"{unknown}\n').encode(),
+    }
+    if failure in bad_data:
+        path.write_bytes(bad_data[failure])
+    args = ("--editor-observation", path)
+    if failure == "manual":
+        args += ("--manual", path, "--run", tmp_path / unknown)
+    elif failure == "live":
+        args += ("--live", "--out", tmp_path / unknown)
+    elif failure == "argument":
+        args += (unknown,)
+    result = editor_test_command(*args)
+    assert result.returncode == (2 if failure == "argument" else 1) and not result.stdout
+    assert b"TEST_DOUBLE_" not in result.stderr and b"Traceback" not in result.stderr
+    if failure in ("manual", "live"):
+        assert b"cannot be combined" in result.stderr
+    assert list(tmp_path.iterdir()) == ([path] if failure in bad_data else [])
