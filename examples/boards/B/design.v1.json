@@ -1,0 +1,79 @@
+{
+  "format": "B02.board-design.v1",
+  "source": {
+    "kind": "original-public-design",
+    "baseline": "B01/A nominal design",
+    "baseline_commit": "571cc3f2c61559a70a8125651961ddcf625d3c10",
+    "baseline_path": "examples/boards/A/README.md",
+    "native_files_included": false
+  },
+  "units": {"length": "nm", "nm_per_mil": 25400, "nm_per_mm": 1000000},
+  "board_family": "B02-board-B",
+  "axes": {"origin": "board-lower-left", "x_positive": "right", "y_positive": "up"},
+  "board_rect_nm": [0, 0, 70000000, 10000000],
+  "profile": {
+    "signal_layer": "L1",
+    "dielectric_layer": "D1",
+    "reference_layer": "L2",
+    "reference_net": "GND",
+    "signal_copper_nm": 35560,
+    "dielectric_nm": 101600,
+    "reference_copper_nm": 35560,
+    "coat_nm": 20320,
+    "er": 3.4,
+    "loss_model": "lossless-mismatch"
+  },
+  "reference": {
+    "pour_design_rect_nm": [500000, 500000, 69500000, 9500000],
+    "check_rect_nm": [4000000, 4000000, 66000000, 6000000],
+    "ground_pad_center_nm": [2000000, 2000000],
+    "continuous_on_check_rect": true
+  },
+  "pad_size_xy_nm": [500000, 150000],
+  "center_distance_nm": 254000,
+  "centerlines": {
+    "x_breakpoints_nm": [5000000, 25000000, 35000000, 65000000],
+    "p": {"y_nm": 5127000, "net": "TX_P", "from_pad": "J1.1", "to_pad": "J2.1"},
+    "n": {"y_nm": 4873000, "net": "TX_N", "from_pad": "J1.2", "to_pad": "J2.2"}
+  },
+  "segments": [
+    {"id": "s1", "p_design_id": "B-P-S1", "n_design_id": "B-N-S1", "locked": true},
+    {"id": "s2", "p_design_id": "B-P-S2", "n_design_id": "B-N-S2", "locked": false},
+    {"id": "s3", "p_design_id": "B-P-S3", "n_design_id": "B-N-S3", "locked": true}
+  ],
+  "defect": {"design_id": "B02-NECK-S2", "segment_id": "s2", "revision": "B0"},
+  "fixed_width_nm": 127000,
+  "fixed_gap_nm": 127000,
+  "revisions": {
+    "B0": {"s2_width_nm": 76200, "s2_gap_nm": 177800},
+    "Bwrong": {"s2_width_nm": 101600, "s2_gap_nm": 152400},
+    "B1": {"s2_width_nm": 127000, "s2_gap_nm": 127000}
+  },
+  "limits": {
+    "version": "1.0",
+    "segment_ids": ["s2"],
+    "width_nm": [76200, 101600, 127000],
+    "gap_nm": [127000, 152400, 177800],
+    "min_width_nm": 127000,
+    "max_width_nm": 152400,
+    "min_gap_nm": 127000,
+    "max_gap_nm": 177800,
+    "max_total_width_nm": 381000,
+    "target_ohm": 100,
+    "max_impedance_rel_error": 0.1,
+    "move_centerlines": false,
+    "max_candidates": 9
+  },
+  "expected": {
+    "defect_revision": "B0",
+    "defect_segment": "s2",
+    "b0_worst_impedance_rel_error_nonzero": true,
+    "b0_worst_impedance_rel_error_exceeds_limit": true,
+    "only_geometric_candidate": {"width_nm": 127000, "gap_nm": 127000},
+    "planned_repair_revision": "B1",
+    "wrong_revision": "Bwrong",
+    "wrong_revision_diff_status": "PLAN_MISMATCH",
+    "repair_min_predicted_improvement_fraction": 0.3,
+    "repair_min_actual_improvement_fraction": 0.3
+  }
+}
