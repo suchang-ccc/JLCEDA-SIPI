@@ -44,11 +44,8 @@ PUBLISHED_CAPTURE = {
 STABLE_STAGES = ("stable", "after_first", "after_second", "closed")
 A_REBUILT_FORMAT = "d02-a-rebuilt-capture/1"
 REBUILD_LIMITS = {INDEX: 64 * 1024, PCB: 1024 * 1024}
-# Byte hashes of the original cache-free B01 kit generated at B01, not a receipt.
-KIT_INITIAL = {
-    INDEX: "7c59854c0b5b04332e25d827b6d5aeaa2625df95518b26243ca65cc41e5d4142",
-    PCB: "1d0439afbef43449d7aba38545e8e0ef5eb898b434d8368a3ffd55a2d6fac745",
-}
+# Byte hash of the PCB in the original cache-free kit generated at B01, not a receipt.
+KIT_INITIAL_PCB = "1d0439afbef43449d7aba38545e8e0ef5eb898b434d8368a3ffd55a2d6fac745"
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 LENGTH_TO_MM = {"mil": Decimal("0.0254"), "mm": Decimal(1)}
 MAX_ERROR_MM = {key: Decimal("0.10") if key.endswith("LENGTH") else Decimal("0.01")
@@ -701,8 +698,8 @@ def live_rebuilt(directory, source, pins):
         phase = "source preflight"
         original = rebuilt_project_bytes(source)
         rebuilt_require(byte_hashes(original) == pins, "Rebuilt A source does not match the supplied pins")
-        rebuilt_require(all(pins[key] not in (PUBLISHED[key], KIT_INITIAL[key]) for key in REBUILD_LIMITS),
-                        "Do not mix published or initial B01 bytes into this rebuilt A capture")
+        rebuilt_require(pins[PCB] not in (PUBLISHED[PCB], KIT_INITIAL_PCB),
+                        "Rebuilt A PCB cannot be the published or initial B01 PCB")
         published = {key: public_file(f"{NAME}/{key}", value) for key, value in PUBLISHED.items()}
         reference, _ = rebuilt_fingerprint(published, b01)
         fingerprint = rebuilt_fingerprint(original, b01)

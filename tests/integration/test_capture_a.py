@@ -1036,7 +1036,7 @@ def public_a_api_result_test_double(index, raw, state):
         physical = live["LAYER_PHYS", json.dumps(["LAYER_PHYS", layer_id], separators=(",", ":"))]
         descriptor = live["LAYER", json.dumps(["LAYER", layer_id], separators=(",", ":"))]
         stack.append({"layerId": layer_id, "kind": kind, "layerType": descriptor["layerType"], **physical})
-    lines = [dict(to_document(line), layer=1) for line in raw.lines]
+    lines = [dict(line, layer=1) for line in to_document(raw)["lines"]]
     if state.get("wrong_width"):
         lines[0]["width"] += 0.25
     pads = [dict(id=pad.id, endpoint=pad.endpoint, net=pad.net, center=pad.center,
@@ -1062,8 +1062,11 @@ def rebuilt_source_pins(index):
     return probe.byte_hashes(probe.rebuilt_project_bytes(index))
 
 
-def test_rebuilt_capture_runs_strict_d01_twice_on_owned_copy(rebuilt_public_a_test_double, capsys):
+@pytest.mark.parametrize("index_unchanged", [False, True])
+def test_rebuilt_capture_runs_strict_d01_twice_on_owned_copy(rebuilt_public_a_test_double, capsys, index_unchanged):
     index, pcb, out, calls, state = rebuilt_public_a_test_double
+    if index_unchanged:
+        index.write_bytes(probe.public_file(f"{probe.NAME}/{probe.INDEX}", probe.PUBLISHED[probe.INDEX]))
     pins = rebuilt_source_pins(index)
     probe.live_rebuilt(out, index, pins)
     summary = json.loads(capsys.readouterr().out)
@@ -1104,8 +1107,7 @@ def test_rebuilt_capture_runs_strict_d01_twice_on_owned_copy(rebuilt_public_a_te
 @pytest.mark.parametrize("change,reason,opened", [
     ("bad_pin", "supplied pins", False),
     ("bad_shape", "native cache shape", False),
-    ("published_index", "Do not mix published or initial", False),
-    ("published_pcb", "Do not mix published or initial", False),
+    ("published_pcb", "published or initial B01 PCB", False),
     ("native_version", "native document version", False),
     ("hardlink", "unlinked local source", False),
     ("wrong_session", "isolated session ownership", True),
@@ -1133,9 +1135,8 @@ def test_rebuilt_capture_rejects_changed_or_ambiguous_evidence(
             pcb.write_bytes(pcb.read_bytes().replace(b'"version":"1"', b'"version":"2"', 1))
         elif change == "lossy_native":
             pcb.write_bytes(pcb.read_bytes().replace(b"273.37204724", b"273.37204724000000000001", 1))
-        elif change.startswith("published_"):
-            name = probe.INDEX if change.endswith("_index") else probe.PCB
-            (index.parent / name).write_bytes(probe.public_file(f"{probe.NAME}/{name}", probe.PUBLISHED[name]))
+        elif change == "published_pcb":
+            pcb.write_bytes(probe.public_file(f"{probe.NAME}/{probe.PCB}", probe.PUBLISHED[probe.PCB]))
         pins = rebuilt_source_pins(index)
     if change == "bad_pin":
         pins[probe.PCB] = "0" * 64

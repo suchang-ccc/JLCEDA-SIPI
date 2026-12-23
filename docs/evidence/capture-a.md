@@ -36,7 +36,7 @@ uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.p
   --rebuilt-pcb-sha256 $verifiedRebuiltPcbSha256 --out out/d02-rebuilt-new
 ```
 
-仅接收 `SIPI_A_Uniform/SIPI_A_Uniform.eprj3` 和同级 `pcb/SIPI_A_Uniform.epcb2` 两份普通本地文件（上限分别为 64 KiB 和 1 MiB）；不接受链接、多索引或多 PCB，不加载同目录的回执、其他文件或手工表。两份输入均不得混入发布版或起始包对应文件。以 B01 固定公开原件重算布局与缓存形状，核对 D01 看到的 PCB 逻辑记录，允许合法复建产生新的缓存区域 ID。
+仅接收 `SIPI_A_Uniform/SIPI_A_Uniform.eprj3` 和同级 `pcb/SIPI_A_Uniform.epcb2` 两份普通本地文件（上限分别为 64 KiB 和 1 MiB）；不接受链接、多索引或多 PCB，不加载同目录的回执、其他文件或手工表。复建 PCB 的字节不得是发布件或起始件；索引本身不必改写，但仍须匹配独立摘要并对应指定 PCB。以 B01 固定公开原件重算布局与缓存形状，核对 D01 看到的 PCB 逻辑记录，允许合法复建产生新的缓存区域 ID。
 
 仅复制两份核过的输入，再打开此前不存在、路径相符、CLI 所有的无界面会话，不保存、不重铺、不碰原会话。记录原件的前后摘要，另记工作副本未打开、稳定、两次读取后、关闭各阶段摘要。打开或激活时索引可刷新；稳定至关闭不许再变，PCB 在每个阶段均与外部输入摘要一致。通过 D01 按固定选择独立读取两次；两次 `RawBoard` 与附证分别按规范字节比较，并对同一份固定 PCB 字节复核附证、父覆铜、层/网络、逻辑修订及原生路径数字（不接受不可往返的十进制值）。完整投影与旧捕获对照，只有副本身份、派生摘要、重建逻辑修订及已证实绑定的缓存区域诊断 ID 可变；P/N、端口方向和图元不变。
 
