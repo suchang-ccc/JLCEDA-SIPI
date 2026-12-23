@@ -117,6 +117,6 @@ uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.p
 uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.py --editor-observation out/review/editor-observation-v1.csv
 ```
 
-- 输入为 UTF-8（可含 BOM），沿用 B01 v1 七列与 44 个固定 ID。可缺行、留空或填 `unknown` / `未知`，但不会以原值、标称、API 或线端补缺。四个焊盘的 `editor_observed` 使用 `位号.引脚 | 图元ID <完整小写十六进制实例ID>`，可附 `| 属性面板ID栏 <四位十六进制短码>`。按固定采集的 P/N、TX/RX 逐项核对端点和完整实例 ID；短码只作注释，不用作匹配或补证。错绑拒绝整表。
+- 只读本地未链接的普通文件；Windows 不接受 UNC、网络驱动器、设备路径或重解析点。辅助 CSV 的全文上限为 64 KiB（含 BOM 和空行），先按字节限长，再严格解码 UTF-8（可含 BOM），最后解析 B01 v1 七列与 44 个固定 ID。可缺行、留空或填 `unknown` / `未知`，但不会以原值、标称、API 或线端补缺。四个焊盘的 `editor_observed` 使用 `位号.引脚 | 图元ID <完整小写十六进制实例ID>`，可附 `| 属性面板ID栏 <四位十六进制短码>`。按固定采集的 P/N、TX/RX 逐项核对端点和完整实例 ID；短码只作注释，不用作匹配或补证。错绑拒绝整表。
 - 只有四个 `FILL_*` 边界行可使用 `px(10mil)`。这些行的 ID 表示**板坐标**的极值：`FILL_Y_MIN` 行的原值是 SVG 最大 Y，`FILL_Y_MAX` 行是 SVG 最小 Y。对这个版本和固定板例，候选换算为 `X_mm = X_svg × 0.254`、`Y_mm = 固定板高_mm − Y_svg × 0.254`，不从 CSV 的 `BOARD_Y` 推算，也不对其他坐标或叠层应用。同一行的显示值分别对照换算原值及保存缓存候选边界，绝对差超过 `0.00005 mm` 才列为对应冲突；这是四位小数显示的半步，不是比例标定或验收容差。检查带边界与实铺外缘仍分开。
 - 结果只在显式请求时另列 `editor_observation_comparison`，不回显输入路径、原始单元格或备注。缺项或冲突退出 2，坏格式、错绑或读取失败拒绝。即使 `REVIEW_REQUIRED`（退出 0），也只表示没有发现自动对照冲突；`manual_comparison` 始终为 `NOT_PROVIDED`，`plane_coverage` 仍为 `UNKNOWN`。不改变逐腿长度和逐段线宽／边距的 G01 阈值，不确认图元实际被选中，不确认编辑器观察记录的来源、实铺新鲜度、极性或连续性。D01/D04 输出、冻结证据、v1 契约及原 `--manual` 的裸端点、mm/mil 读表方式保持不变。

@@ -5,10 +5,13 @@ import csv
 from dataclasses import replace
 from decimal import Decimal, DecimalException, InvalidOperation
 from hashlib import sha256
+from io import StringIO
 import json
 from math import isfinite
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import time
 
@@ -43,6 +46,7 @@ MAX_ERROR_MM = {key: Decimal("0.10") if key.endswith("LENGTH") else Decimal("0.0
                 for key in ("P_LENGTH", "N_LENGTH", "P_WIDTH", "N_WIDTH", "GAP")}
 UNKNOWN_OBSERVATION = ("", "unknown", "未知")
 EDITOR_COLUMNS = {"id", "unit", "design_nominal", "editor_observed", "raw_value", "raw_unit", "read_from"}
+EDITOR_OBSERVATION_MAX_BYTES = 64 * 1024
 EDITOR_PAD = re.compile(
     r"(J[12]\.[12])\s*\|\s*图元ID\s+([0-9a-f]{32})"
     r"(?:\s*\|\s*属性面板ID栏\s+[0-9a-fA-F]{4})?"
@@ -442,6 +446,41 @@ def compare_form(fields, stream, *, editor_pad_ids=None):
     return result
 
 
+def read_editor_observation(path):
+    """Read one bounded, regular local file before decoding or parsing CSV."""
+    path_error = "Editor observation requires an unlinked local regular file"
+    require(".." not in path.parts and not (path.anchor and not path.is_absolute()), path_error)
+    path = path.absolute()
+    if os.name == "nt":
+        from ctypes import windll
+        from ntpath import isreserved
+
+        # Reject UNC, device and reserved paths before filesystem access.
+        require(re.fullmatch(r"[A-Za-z]:\\", path.anchor)
+                and not any(isreserved(part) for part in path.parts[1:]), path_error)
+        # Removable, fixed, optical and RAM disks are local; remote drives are not.
+        require(windll.kernel32.GetDriveTypeW(path.anchor) in (2, 3, 5, 6), path_error)
+    try:
+        for component in reversed((path, *path.parents)):
+            info = component.lstat()
+            require(not stat.S_ISLNK(info.st_mode) and not (
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ), path_error)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, path_error)
+        flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                 | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(os.open(path, flags), "rb", buffering=0) as stream:
+            opened = os.fstat(stream.fileno())
+            require(stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1
+                    and (opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino), path_error)
+            data = stream.read(EDITOR_OBSERVATION_MAX_BYTES + 1)
+    except OSError:
+        raise ValueError("Editor observation file could not be read") from None
+    require(len(data) <= EDITOR_OBSERVATION_MAX_BYTES, "Editor observation CSV exceeds 64 KiB")
+    require(len(data) == opened.st_size, "Editor observation file size changed during read")
+    return StringIO(data.decode("utf-8-sig"), newline="")
+
+
 def live_capture(directory):
     # Keep the isolated editor directory local; it may acquire private metadata.
     directory.mkdir(exist_ok=False)
@@ -511,7 +550,7 @@ def main():
             # Only the pinned A projection (or an equivalent verified replay)
             # can define this local CSV's 4.1.128 identities and coordinates.
             try:
-                with args.editor_observation.open("r", encoding="utf-8-sig", newline="") as stream:
+                with read_editor_observation(args.editor_observation) as stream:
                     report["editor_observation_comparison"] = compare_form(
                         fields, stream, editor_pad_ids={pad.endpoint: pad.id for pad in raw.pads},
                     )

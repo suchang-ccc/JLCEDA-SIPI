@@ -11,8 +11,10 @@ import json
 import os
 from pathlib import Path
 from shutil import copyfile
+import stat
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -850,6 +852,67 @@ def test_explicit_editor_observation_only_is_read_only_and_separate(tmp_path, ed
     path.write_bytes(editor_csv_test_double(editor_observation_test_double).getvalue().encode("utf-8"))
     missing = editor_test_command("--editor-observation", path)
     assert missing.returncode == 2 and json.loads(missing.stdout)["editor_observation_comparison"]["status"] == "INCOMPLETE"
+
+
+@pytest.mark.parametrize("size", [64 * 1024, 64 * 1024 + 1, 2 * 1024 * 1024])
+def test_editor_observation_byte_limit_counts_bom_unicode_and_blank_tail(
+    tmp_path, editor_observation_test_double, size,
+):
+    path = tmp_path / "TEST_DOUBLE_PRIVATE_PATH.csv"
+    data = editor_csv_test_double(editor_observation_test_double).getvalue().encode("utf-8-sig")
+    path.write_bytes(data + b"\n" * (size - len(data)))
+    result = editor_test_command("--editor-observation", path)
+    if size == 64 * 1024:
+        assert result.returncode == 0 and not result.stderr
+        assert json.loads(result.stdout)["editor_observation_comparison"]["status"] == "REVIEW_REQUIRED"
+    else:
+        assert result.returncode == 1 and not result.stdout
+        assert result.stderr.strip() == b"D02 stopped: Editor observation CSV exceeds 64 KiB"
+
+
+def test_editor_observation_file_type_checks_do_not_change_manual_io(tmp_path):
+    path = tmp_path / "TEST_DOUBLE_PRIVATE_PATH.csv"
+    path.write_bytes(b"id,unit,editor_observed\nP_WIDTH,mm,0.127\n" + b"\n" * (64 * 1024))
+    linked = tmp_path / "TEST_DOUBLE_PRIVATE_LINK.csv"
+    os.link(path, linked)
+    for rejected in (path, linked, tmp_path):
+        result = editor_test_command("--editor-observation", rejected)
+        assert result.returncode == 1 and not result.stdout
+        assert result.stderr.strip() == b"D02 stopped: Editor observation requires an unlinked local regular file"
+    legacy = editor_test_command("--manual", linked)
+    assert legacy.returncode == 2 and not legacy.stderr
+    assert json.loads(legacy.stdout)["manual_comparison"]["status"] == "INCOMPLETE"
+
+
+@pytest.mark.parametrize("mode,attributes", [(stat.S_IFLNK, 0),
+                                            (stat.S_IFDIR, stat.FILE_ATTRIBUTE_REPARSE_POINT)])
+def test_editor_observation_rejects_linked_ancestor_before_access(tmp_path, monkeypatch, mode, attributes):
+    path = tmp_path / "TEST_DOUBLE_NOT_ACCESSED.csv"
+    real_lstat = Path.lstat
+
+    def linked_parent_test_double(component):
+        if component == tmp_path:
+            return SimpleNamespace(st_mode=mode, st_file_attributes=attributes)
+        assert component != path, "child of linked directory was accessed"
+        return real_lstat(component)
+
+    monkeypatch.setattr(Path, "lstat", linked_parent_test_double)
+    with pytest.raises(ValueError, match="requires an unlinked local regular file"):
+        probe.read_editor_observation(path)
+
+
+def test_editor_observation_rejects_unsafe_path_before_access(tmp_path, monkeypatch):
+    def no_lstat_test_double(component):
+        pytest.fail("Invalid path was accessed")
+
+    monkeypatch.setattr(Path, "lstat", no_lstat_test_double)
+    rejected = [tmp_path / ".." / "TEST_DOUBLE_PRIVATE_PATH.csv"]
+    if os.name == "nt":
+        rejected += [Path(r"\\TEST_DOUBLE_HOST\share\file.csv"), Path(r"\\.\pipe\TEST_DOUBLE_PIPE"),
+                     tmp_path / "TEST_DOUBLE_PRIVATE_PATH.csv:stream", tmp_path / "NUL.csv"]
+    for path in rejected:
+        with pytest.raises(ValueError, match="requires an unlinked local regular file"):
+            probe.read_editor_observation(path)
 
 
 @pytest.mark.parametrize("failure", ["utf8", "field", "columns", "duplicates", "truncated", "csv", "io",
