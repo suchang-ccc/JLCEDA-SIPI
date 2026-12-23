@@ -22,7 +22,7 @@ node --test tests/adapters/read.test.mjs
 
 在这项保存件与活动源的比对中，`PRIMITIVE` 只有以下显示差异例外：
 
-- `["PRIMITIVE",名称]` 中 `BACKGROUND`、`BOLDGRID`、`COORDINATEAXIS`、`CURSOR`、`GRID`、`SELECTBOX` 两边均须有同一个键，且两边均只有 `color: "#RRGGBB"`（六位十六进制）和布尔 `display`。
+- `["PRIMITIVE",名称]` 中 `BACKGROUND`、`BOLDGRID`、`COORDINATEAXIS`、`CURSOR`、`GRID`、`SELECTBOX` 两边均须有同一个键。保存件须恰有 `color: "#RRGGBB"`（六位十六进制）和布尔 `display`；活动源须恰有这两个字段，或仅有该格式的 `color`。
 - `["PRIMITIVE",名称,0]` 中 `BOARDSHAPE`、`DRC`、`PARTITION`、`PROHIBITEDREGION` 只有 `color: "#RRGGBB"` 时允许活动源省略。`["PRIMITIVE","ALL",n]` 仅在 `n` 为整数 0、48、49、50 或 51，且字段恰为 `color: null` 与布尔 `display` 时允许活动源省略。
 
 活动源若有同一复合键的其他 JSON 拼写，不视为省略。白名单不覆盖夹带几何、规则或未知字段的记录；不作用于两次活动源的比对，也不改变保存件字节摘要或逻辑修订。`FakeCLI` 的离线测试覆盖这些边界，不表示新的现场采集或实铜证明。保存件含此类 `PRIMITIVE` 时，焊盘中心附证的独立原件解析仍会拒绝；本变更不扩大其支持范围。

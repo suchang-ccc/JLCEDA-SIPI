@@ -383,7 +383,13 @@ def _primitive(key, **fields):
     return record("PRIMITIVE", json.dumps(key, separators=(",", ":")), **fields)
 
 
-def test_native_primitive_display_differences_preserve_saved_identity_and_api_projection(native_sample):
+@pytest.mark.parametrize("active_has_display", [
+    pytest.param(True, id="active-rgb-and-display"),
+    pytest.param(False, id="active-rgb-only"),
+])
+def test_native_primitive_display_differences_preserve_saved_identity_and_api_projection(
+    native_sample, active_has_display,
+):
     original_session, selection, cli = native_sample
     original = capture(original_session, selection)
     names = ("BACKGROUND", "BOLDGRID", "COORDINATEAXIS", "CURSOR", "GRID", "SELECTBOX")
@@ -393,7 +399,10 @@ def test_native_primitive_display_differences_preserve_saved_identity_and_api_pr
         for name in ("BOARDSHAPE", "DRC", "PARTITION", "PROHIBITEDREGION")
     ]
     saved += [_primitive(["PRIMITIVE", "ALL", n], color=None, display=True) for n in (0, 48, 49, 50, 51)]
-    live = [_primitive(["PRIMITIVE", name], color="#fedcba", display=False) for name in names]
+    active_fields = {"color": "#fedcba"}
+    if active_has_display:
+        active_fields["display"] = False
+    live = [_primitive(["PRIMITIVE", name], **active_fields) for name in names]
     # Keep the existing unrelated active-only PRIMITIVE treatment.
     live.append(_primitive(["PRIMITIVE", "EDITOR_INITIALIZED_CONFIG", 1], color="#111111"))
     session, _, _ = _add_native_records(native_sample, saved=saved, live=live)
@@ -442,7 +451,13 @@ def test_native_indexed_primitive_display_only_allows_omission(native_sample, ke
     pytest.param(["PRIMITIVE", "ALL", 51], {"color": None, "display": True},
                  {"color": "#112233", "display": False}, id="mixed-payload"),
     pytest.param(["PRIMITIVE", "GRID"], {"color": "#ffffff", "display": True},
-                 {"color": "#112233"}, id="missing-field"),
+                 {"display": False}, id="missing-color"),
+    pytest.param(["PRIMITIVE", "GRID"], {"color": "#ffffff"},
+                 {"color": "#112233"}, id="missing-saved-display"),
+    pytest.param(["PRIMITIVE", "GRID"], {"color": "#ffffff", "display": True},
+                 {"color": "#112233", "lock": False}, id="color-only-with-unknown-field"),
+    pytest.param(["PRIMITIVE", "GRID"], {"color": "#ffffff", "display": True},
+                 {"color": None}, id="color-only-with-null"),
     pytest.param(["PRIMITIVE", "DRC", 0], {"color": "red"},
                  None, id="named-color"),
     pytest.param(["PRIMITIVE", "DRC", 0], {"color": "#11223344"},
@@ -462,7 +477,7 @@ def test_native_indexed_primitive_display_only_allows_omission(native_sample, ke
     pytest.param(["PRIMITIVE", "ALL", 0, 0], {"color": None, "display": True},
                  None, id="extra-key-element"),
     pytest.param(["PRIMITIVE", "grid"], {"color": "#ffffff", "display": True},
-                 {"color": "#112233", "display": False}, id="unknown-name"),
+                 {"color": "#112233"}, id="unknown-name"),
     pytest.param(["RULE", "DRC", 0], {"color": "#ffffff"},
                  None, id="wrong-key-tag"),
     pytest.param('["PRIMITIVE","DRC",0', {"color": "#ffffff"},
@@ -503,8 +518,10 @@ def test_primitive_display_name_does_not_apply_to_other_record_type(native_sampl
 
 
 def test_display_projection_does_not_apply_to_other_serializer(native_sample):
+    key = ["PRIMITIVE", "GRID"]
     session, selection, cli = _add_native_records(
-        native_sample, saved=[_primitive(["PRIMITIVE", "ALL", 48], color=None, display=False)],
+        native_sample, saved=[_primitive(key, color="#ffffff", display=True)],
+        live=[_primitive(key, color="#112233")],
     )
     # Restore META so failure is from the saved/live comparison, not parsing.
     _, meta, *_ = cli.path.read_text(encoding="utf-8").splitlines()

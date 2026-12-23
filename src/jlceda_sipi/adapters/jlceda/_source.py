@@ -178,7 +178,11 @@ def _saved_display_delta(key, data, live):
     match parts:
         case ["PRIMITIVE", str(name)] if name in _COLORED_TOGGLES:
             other = live.get(("PRIMITIVE", key))
-            allowed = all(_display_color(row, fields) and type(row["display"]) is bool for row in (data, other))
+            allowed = (
+                _display_color(data, fields) and type(data["display"]) is bool
+                and (_display_color(other, {"color"})
+                     or (_display_color(other, fields) and type(other["display"]) is bool))
+            )
         case ["PRIMITIVE", str(name), index] if type(index) is int and ("PRIMITIVE", key) not in live:
             allowed = (
                 name in _OMITTED_OVERLAYS and index == 0 and _display_color(data, {"color"})
