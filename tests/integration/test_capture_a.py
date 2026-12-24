@@ -1642,3 +1642,292 @@ def test_verify_rebuilt_requires_the_verified_instance(sealed_rebuilt_archive_te
     with pytest.raises(probe.RebuiltCaptureError, match="did not verify the supplied rebuilt A witness"):
         probe.verify_rebuilt(directory, manifest_pin, pins)
     assert not capsys.readouterr().out
+
+
+def native_form_test_double(rows):
+    stream = StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(("id", "unit", "design_nominal", "editor_observed", "raw_value", "raw_unit", "read_from"))
+    for key, (unit, observed, original, raw_unit) in rows.items():
+        writer.writerow((key, unit, "", observed, original, raw_unit, "TEST_DOUBLE_PRIVATE_NOTE"))
+    return stream.getvalue().encode("utf-8-sig")
+
+
+def seal_observation_test_double(root, pins):
+    manifest = root / probe.OBSERVATION_SEAL
+    payloads = sorted(path for path in root.rglob("*") if path.is_file() and path != manifest)
+    contents = [
+        "B01 OBSERVATION SEAL",
+        "observer_id: TEST_DOUBLE",
+        "sealed_at_local: 2000-01-01T00:00:00+00:00",
+        f"sealed_regular_files_count: {len(payloads)}",
+        "", probe.SEALED_FILES_HEADER,
+        *(f"{sha(path.read_bytes())}  {path.relative_to(root).as_posix()}" for path in payloads),
+        "", probe.SEALED_SOURCES_HEADER,
+        *(f"{pin}  {probe.NAME}/{name}" for name, pin in pins.items()),
+        "", "END OF SEAL",
+    ]
+    data = ("\r\n".join(contents) + "\r\n").encode()
+    manifest.write_bytes(data)
+    return sha(data)
+
+
+@pytest.fixture
+def sealed_native_observation_test_double(
+    tmp_path, sealed_rebuilt_archive_test_double, editor_observation_test_double, public_a,
+):
+    """Fabricated operator records for the public A fixture, not field evidence."""
+    archive, manifest_pin, pins, calls = sealed_rebuilt_archive_test_double
+    root = tmp_path / "TEST_DOUBLE_OBSERVATION_DIRECTORY"
+    reading_dir = root / probe.OBSERVATION_READINGS
+    reading_dir.mkdir(parents=True)
+    raw = public_a[0]
+    witness = json.loads((archive / "copper-witness.json").read_bytes())
+    pour, = witness["pours"]
+    flags = [{"id": r["id"], "fill": r["fill"], "lineWidth": r["strokeWidth"]} for r in pour["regions"]]
+
+    def reading(role, value):
+        (reading_dir / (role + ".json")).write_text(
+            json.dumps({"session_id": "TEST_DOUBLE_OBSERVER", "value": value}), encoding="utf-8",
+        )
+
+    def selected(role, ident, primitive_type, layer, **extra):
+        reading("06-selection-" + role, {
+            "selected": True, "requestedId": ident, "selectionIds": [ident],
+            "selectedParameters": [dict(globalIndex=ident, pcbItemPrimitiveType=primitive_type,
+                                        layerId=layer, **extra)],
+        })
+
+    for pad in raw.pads:
+        selected(pad.endpoint.replace(".", "-"), pad.id, "Pad", 1, net=pad.net,
+                 num=pad.endpoint.split(".")[1], center=dict(zip("xy", pad.center)))
+    for line in raw.lines:
+        selected(line.net[-1] + "-line", line.id, "Track", 1, net=line.net, width=5,
+                 start=dict(zip("xy", (round(v, 1) for v in line.start))),
+                 end=dict(zip("xy", (round(v, 1) for v in line.end))))
+    selected("board-outline", "a2258925a361fcac", "Polygon", 11,
+             pathString=[[0, 0, "L", 0, 393.7008, 2755.9055, 393.7008, 2755.9055, 0, 0, 0]])
+    reading("08-after-save-verification", {
+        "current": {"uuid": probe.UUID, "documentType": 3}, "pouredCount": 1, "fillCount": 5,
+        "pouredId": pour["id"], "getCopperRegionId": pour["id"], "pourId": pour["parent_id"],
+        "borderNet": "GND", "layer": 2, "fillRecordFlags": flags,
+    })
+    reading("09-poured-after-save", {
+        "poured": [{"id": pour["id"], "pourPrimitiveId": pour["parent_id"], "layer": 2,
+                    "fills": [dict(flag, strictSource=r["path"])
+                              for flag, r in zip(flags, pour["regions"], strict=True)]}],
+    })
+    rows = {}
+    for key, (unit, observed, _, _) in editor_observation_test_double.items():
+        base_units = {"layer": "label", "net": "label"}
+        if unit == "pad":
+            endpoint, _, rest = observed.partition(" | 图元ID ")
+            rows[key] = [unit, endpoint, rest.split()[0], "primitive_id"]
+        else:
+            rows[key] = [unit, observed, observed, base_units.get(unit, unit)]
+    for key, original in (
+        ("FILL_X_MIN", "2.21850394"), ("FILL_X_MAX", "273.37204724"),
+        ("FILL_Y_MIN", "2.21850394"), ("FILL_Y_MAX", "37.15157480"),
+    ):
+        rows[key][2:] = [original, "editor_internal_px_10mil"]
+    for key, original in (("BOARD_X", "2755.9055"), ("BOARD_Y", "393.7008"),
+                          ("L1_COPPER", "1.4"), ("LOWER_DIELECTRIC", "4"),
+                          ("L2_COPPER", "1.4"), ("COAT", "0.8")):
+        rows[key][2:] = [original, "mil"]
+    (root / probe.OBSERVATION_FORM).write_bytes(native_form_test_double(rows))
+    unused = root / "TEST_DOUBLE_NOT_A_REQUIRED_ROLE.py"
+    unused.write_text("raise AssertionError('not a required role')\n", encoding="utf-8")
+    seal_pin = seal_observation_test_double(root, pins)
+    return SimpleNamespace(archive=archive, manifest_pin=manifest_pin, pins=pins, calls=calls, root=root,
+                           reading_dir=reading_dir, rows=rows, seal_pin=seal_pin, unused=unused)
+
+
+def native_observation_options(sample, *, seal_pin=None):
+    return [*rebuilt_archive_options(sample.archive, sample.manifest_pin, sample.pins),
+            "--rebuilt-observation-dir", str(sample.root),
+            "--observation-seal-sha256", sample.seal_pin if seal_pin is None else seal_pin]
+
+
+def test_verify_rebuilt_native_observation_separates_observer_claims_from_capture(
+    sealed_native_observation_test_double, monkeypatch, capsys,
+):
+    sample = sealed_native_observation_test_double
+    paths = [p for root in (sample.root, sample.archive) for p in root.rglob("*") if p.is_file()]
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths}
+    proc = rebuilt_archive_command(native_observation_options(sample))
+    assert proc.returncode == 0 and not proc.stderr and b"TEST_DOUBLE" not in proc.stdout
+    report = json.loads(proc.stdout)
+    assert report["status"] == "ARCHIVE_VERIFIED" and report["manual_status"] == "PENDING"
+    assert report["manual_comparison"] == {"status": "NOT_PROVIDED"} and report["plane_coverage"] == "UNKNOWN"
+    assert {report[key] for key in ("scale", "axes", "polarity", "freshness")} == {"UNVERIFIED"}
+    comparison = report["rebuilt_observation_comparison"]
+    assert comparison["status"] == "REVIEW_REQUIRED" and comparison["reason"] == "EDITOR_OBSERVATION_IS_NOT_INDEPENDENT"
+    assert not comparison["conflicts"] and not comparison["missing"]
+    assert comparison["fill_continuity"] == "NOT_EVALUATED"
+    assert comparison["return_band_basis"] == "SPECIFIED_SCOPE_NOT_A_MEASUREMENT"
+    assert all(key not in comparison["absolute_deltas_in_form_units"] for key in (
+        "CHECK_X_MIN", "FILL_CONTINUITY",
+    ))
+    assert Decimal(comparison["absolute_deltas_in_form_units"]["P_TX_Y"]) == Decimal(".00126")
+    assert Decimal(comparison["absolute_deltas_in_form_units"]["GAP"]) == 0
+
+    opened = []
+    read = probe.bounded_local_bytes
+
+    def only_role_files(path, limit, label):
+        assert path in before and path != sample.unused
+        opened.append(path)
+        return read(path, limit, label)
+
+    count = len(sample.calls)
+    monkeypatch.setattr(probe, "bounded_local_bytes", only_role_files)
+    monkeypatch.setattr(sys, "argv", ["capture_a.py", *native_observation_options(sample)])
+    probe.main()
+    assert json.loads(capsys.readouterr().out) == report and len(sample.calls) == count
+    assert len(opened) == len(set(opened)) == len(paths) - 1
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths} == before
+
+
+@pytest.mark.parametrize("case,error", [
+    ("bad-pin", "seal does not match the independent pin"),
+    ("bad-source", "not for the same saved index and PCB"),
+    ("modified-form", "observation file digest mismatch"),
+    ("missing-role", "Missing sealed rebuilt observation role"),
+    ("duplicate-role", "Duplicate rebuilt observation seal role"),
+    ("traversal", "Invalid rebuilt observation seal entry"),
+    ("invalid-utf8", "Invalid rebuilt observation evidence"),
+])
+def test_verify_rebuilt_native_observation_rejects_bad_custody(sealed_native_observation_test_double, case, error):
+    sample = sealed_native_observation_test_double
+    seal_pin = sample.seal_pin
+    if case == "bad-pin":
+        seal_pin = "a" * 64
+    elif case == "bad-source":
+        seal_pin = seal_observation_test_double(sample.root, {**sample.pins, probe.PCB: "b" * 64})
+    elif case == "modified-form":
+        path = sample.root / probe.OBSERVATION_FORM
+        path.write_bytes(path.read_bytes() + b"\n")
+    elif case == "missing-role":
+        (sample.reading_dir / "06-selection-P-line.json").unlink()
+        seal_pin = seal_observation_test_double(sample.root, sample.pins)
+    else:
+        path = sample.root / probe.OBSERVATION_SEAL
+        data = path.read_bytes()
+        if case == "duplicate-role":
+            entry = next(line for line in data.splitlines() if line.endswith(probe.OBSERVATION_FORM.encode()))
+            data = data.replace(entry, entry + b"\r\n" + entry[:66] + entry[66:].upper(), 1)
+        elif case == "traversal":
+            data = data.replace(probe.OBSERVATION_FORM.encode(), b"../outside.csv", 1)
+        else:
+            data = b"\xff" + data
+        path.write_bytes(data)
+        seal_pin = sha(data)
+    assert_archive_rejection(rebuilt_archive_command(native_observation_options(sample, seal_pin=seal_pin)), error)
+
+
+@pytest.mark.parametrize("case,error", [
+    ("pcb", "does not match the selected saved PCB"),
+    ("session", "Mixed rebuilt observation sessions"),
+    ("region-order", "native copper differs"),
+    ("region-flag", "native copper differs"),
+    ("decimal-tail", "native copper differs"),
+    ("decimal-kind", "native copper differs"),
+    ("selected-pad", "selection identity mismatch"),
+    ("line-direction", "directed line readings mismatch"),
+    ("outline", "board outline differs"),
+])
+def test_verify_rebuilt_native_observation_rejects_resealed_editor_readings(
+    sealed_native_observation_test_double, case, error,
+):
+    sample = sealed_native_observation_test_double
+    roles = {"pcb": "08-after-save-verification", "region-flag": "08-after-save-verification",
+             "selected-pad": "06-selection-J1-1", "line-direction": "06-selection-P-line",
+             "outline": "06-selection-board-outline"}
+    path = sample.reading_dir / (roles.get(case, "09-poured-after-save") + ".json")
+    data = json.loads(path.read_bytes())
+    value = data["value"]
+    if case == "pcb":
+        value["current"]["uuid"] = "TEST_DOUBLE_WRONG_PCB"
+    elif case == "session":
+        data["session_id"] = "TEST_DOUBLE_OTHER_SESSION"
+    elif case == "region-order":
+        value["poured"][0]["fills"].reverse()
+    elif case == "region-flag":
+        value["fillRecordFlags"][0]["fill"] = 1
+    elif case == "selected-pad":
+        value["selectedParameters"][0]["globalIndex"] = "TEST_DOUBLE_WRONG_PAD"
+    elif case == "line-direction":
+        item = value["selectedParameters"][0]
+        item["start"], item["end"] = item["end"], item["start"]
+    elif case == "outline":
+        value["selectedParameters"][0]["pathString"][0] = [0, 0, "L", 0, 3, 5, 3, 5, 0, 0, 0]
+    elif case == "decimal-kind":
+        value["poured"][0]["fills"][0]["lineWidth"] = 0.0
+    else:
+        payload = value["poured"][0]["fills"][0]["strictSource"][0][0]
+        data = json.dumps(data).replace(str(payload), str(payload) + "0000000000001", 1)
+    path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+    seal_pin = seal_observation_test_double(sample.root, sample.pins)
+    assert_archive_rejection(rebuilt_archive_command(native_observation_options(sample, seal_pin=seal_pin)), error)
+
+
+@pytest.mark.parametrize("key,index,value,status", [
+    ("P_LENGTH", 1, "", "INCOMPLETE"),
+    ("P_TX_PAD", 2, "c0de", "pad identity mismatch"),
+    ("FILL_Y_MIN", 3, "px(10mil)", "Unsupported rebuilt observation raw unit"),
+    ("FILL_Y_MIN", 2, "37.15157480", "MISMATCH"),
+    ("FILL_CONTINUITY", 1, "discontinuous", "MISMATCH"),
+    ("P_WIDTH", 1, "0.140", "MISMATCH"),
+    ("P_WIDTH", 1, "NaN", "Invalid rebuilt observation decimal"),
+    ("N_RX_Y", 2, "0.1", "MISMATCH"),
+])
+def test_verify_rebuilt_native_observation_form_failure(
+    sealed_native_observation_test_double, key, index, value, status,
+):
+    sample = sealed_native_observation_test_double
+    sample.rows[key][index] = value
+    (sample.root / probe.OBSERVATION_FORM).write_bytes(native_form_test_double(sample.rows))
+    seal_pin = seal_observation_test_double(sample.root, sample.pins)
+    result = rebuilt_archive_command(native_observation_options(sample, seal_pin=seal_pin))
+    if status in ("INCOMPLETE", "MISMATCH"):
+        assert result.returncode == 2 and not result.stderr
+        report = json.loads(result.stdout)
+        checked = report["rebuilt_observation_comparison"]
+        assert checked["status"] == status
+        assert checked["missing" if status == "INCOMPLETE" else "conflicts"] == [key]
+        assert report["plane_coverage"] == "UNKNOWN" and report["manual_status"] == "PENDING"
+    else:
+        assert_archive_rejection(result, status)
+
+
+@pytest.mark.parametrize("options", [
+    ["--rebuilt-observation-dir", "TEST_DOUBLE_DIRECTORY"],
+    ["--observation-seal-sha256", "a" * 64],
+    ["--rebuilt-observation-dir", "TEST_DOUBLE_DIRECTORY", "--observation-seal-sha256", "a" * 64, "--live"],
+    ["--rebuilt-observation-dir", "TEST_DOUBLE_DIRECTORY", "--observation-seal-sha256", "X" * 64,
+     "--verify-rebuilt", "TEST_DOUBLE_ARCHIVE"],
+])
+def test_native_observation_mode_requires_both_paired_options_with_offline_verification(options):
+    assert_archive_rejection(rebuilt_archive_command(options), "Use both observation options with --verify-rebuilt")
+
+
+@pytest.mark.parametrize("key,value,status", [
+    ("P_LENGTH", "60.09999999976", "REVIEW_REQUIRED"),
+    ("P_LENGTH", "60.09999999977", "MISMATCH"),
+    ("P_WIDTH", ".137", "REVIEW_REQUIRED"),
+    ("P_WIDTH", ".13700000001", "MISMATCH"),
+    ("GAP", ".117", "REVIEW_REQUIRED"),
+    ("GAP", ".11699999999", "MISMATCH"),
+])
+def test_native_observation_preserves_inclusive_g01_thresholds(
+    sealed_native_observation_test_double, public_a, key, value, status,
+):
+    sample = sealed_native_observation_test_double
+    fields = public_a[1]
+    pad_ids = {key: row[2] for key, row in sample.rows.items() if key.endswith("_PAD")}
+    extents = {key: Decimal(row[2]) for key, row in sample.rows.items() if key in probe.SVG_FILL_KEYS}
+    sample.rows[key][1:3] = [value, value]
+    result = probe.compare_rebuilt_form(native_form_test_double(sample.rows).decode("utf-8-sig"),
+                                       fields, pad_ids, extents)
+    assert result["status"] == status
+    assert result["conflicts"] == ([key] if status == "MISMATCH" else [])

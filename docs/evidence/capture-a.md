@@ -48,7 +48,7 @@ uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.p
 
 ### 封存复建双采目录的离线复核
 
-将原样保存的双采目录带到有已合入 B01 验证器、严格 D01 附证 API 和固定 B01 Git 对象的本地仓库。`--verify-rebuilt` 接收目录，不解包 ZIP、不找原工程、不调用编辑器或联网、不写数据。三个摘要都必须由维护者从被验证目录以外已独立保管的记录取得：完成时另行封存的 `capture-rebuilt.json` 字节摘要，以及采集前核验的原件索引和 PCB 摘要。不能从待核目录自取摘要或让重算的摘要替换此前的记录。该入口与 `--live`、`--live-rebuilt`、`--run`、`--rebuild-project`、`--out` 和人工／编辑器读数对照互斥。
+将原样保存的双采目录带到有已合入 B01 验证器、严格 D01 附证 API 和固定 B01 Git 对象的本地仓库。`--verify-rebuilt` 接收目录，不解包 ZIP、不找原工程、不调用编辑器或联网、不写数据。三个摘要都必须由维护者从被验证目录以外已独立保管的记录取得：完成时另行封存的 `capture-rebuilt.json` 字节摘要，以及采集前核验的原件索引和 PCB 摘要。不能从待核目录自取摘要或让重算的摘要替换此前的记录。该入口与 `--live`、`--live-rebuilt`、`--run`、`--rebuild-project`、`--out`、`--manual` 和旧 `--editor-observation` 互斥。
 
 ```powershell
 uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.py `
@@ -63,6 +63,23 @@ uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.p
 原始采集和附证先核文件字节摘要，按契约解码，再要求它们逐字节等于 `--live-rebuilt` 的规范写法（UTF-8、两空格缩进、最后一个 LF）。仅凭解码值相等会漏过小数尾数在转为浮点时的舍入；此入口也拒绝数值等价但拼法不同的文件，属于封存格式要求，不代表数值不同。另核 `RawBoard` 规范摘要、两边的 `input_sha256`、固定选择与完整投影（两线、四焊盘、P/N、TX→RX、层和身份）；在完整投影匹配后，仅针对已知的 A/4.1.128 序列化与重新核验的 PCB 逻辑修订复算 `input_sha256`，不将此配方用于其他归档或版本。以独立固定的 PCB 字节摘要和封存清单绑定的派生 `RawBoard` 摘要，强制使用 D01 的 `require_exact_numbers=True` 对照 `copper-witness/1` 的原生记录、父覆铜、层、网络和诊断；不更改任何铜投影。
 
 `ARCHIVE_VERIFIED` 仅表示绑定检查完成；只输出固定、脱敏 JSON，比例 `scale`、轴向 `axes`、极性 `polarity`、新鲜度 `freshness` 都仍为 `UNVERIFIED`，人工 `PENDING`、铜覆盖 `UNKNOWN`。失败只输出固定诊断至 stderr，无成功状态或 stdout。封存哈希不证明生产者动作、两次独立读取实际发生或其环境独立，也不把 B01 的人工声明、截图、边框、缓存或哈希当作实铜。D04 仍不能消除 `UNKNOWN_PLANE`；G01/G06 仍待独立验收。本入口的自动验证用的是基于固定公开 A 的具名合成传输和归档，不是另一环境实测。
+
+### 同一保存件的封存编辑器观察对照
+
+若还持有 4.1.128 的复建观察目录，可以在上述**三个采集摘要**之外，显式传入目录和另行保管的 `review-evidence/observation-seal.txt` **字节**摘要：
+
+```powershell
+uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.py `
+  --verify-rebuilt $sealedCaptureDirectory --capture-sha256 $independentCaptureManifestSha256 `
+  --rebuilt-index-sha256 $verifiedRebuiltIndexSha256 --rebuilt-pcb-sha256 $verifiedRebuiltPcbSha256 `
+  --rebuilt-observation-dir $sealedObservationDirectory --observation-seal-sha256 $independentObservationSealSha256
+```
+
+两项观察选项必须成对给出。原采集先按三锁验真；观察清单只接 `B01 OBSERVATION SEAL` 文本的 `[SEALED FILES]` 和关联原件段，原件两摘要必须与三锁中的原索引及 PCB 相同，布局／形状相同并不能跨版本使用。工具只核对所用角色，不验整个回件包、不读取或执行附带脚本和图片：同目录的 `manual-observation-v1.csv`，以及 `review-evidence/readings/` 下的 `08-after-save-verification.json`、`09-poured-after-save.json`、`06-selection-board-outline.json`、两线 `06-selection-{P,N}-line.json`、四个端点的 `06-selection-J{1,2}-{1,2}.json`。各角色都从观察封存清单锁字节，必须是普通本地无链接文件，封存清单不超过 32 KiB，其余每项不超过 64 KiB。封存锁不证明作者、观察时间或现场动作。
+
+原表不改写，`design_nominal` 须留空。焊盘栏以 `editor_observed` 的端点和 `raw_value` 的完整 `primitive_id` 分别校验，并核对同一观察会话的选中记录、P/N、层和 TX→RX；不接受面板短 ID。核对同版 PCB UUID、L2/GND 父覆铜及所有有序原生区域的 ID、类型、描边和完整路径（含 ARC、数值类型与小数精度）。该原表的覆铜范围只接受 `editor_internal_px_10mil`：固定 A 比较假设为右正 X、上正 Y、`0.254 mm/原生单位`，与旧 `px(10mil)` SVG 的向下 Y 分开，不作轴向或极性标定。焊盘读取只在该版已知的 0.1 mil 显示网格上比较；外缘显示舍入与 G01 长度、线宽、边距门槛分开。回流矩形是指定范围，连续性是观察者填写项，不由本程序证实。
+
+不传新选项时，`--verify-rebuilt` 原输出不变。传入后，`rebuilt_observation_comparison` 无程序可见冲突也仅为 `REVIEW_REQUIRED`（退出 0）；读数缺项 `INCOMPLETE` 或读数冲突 `MISMATCH` 时退出 2。坏结构、摘要或身份不符退出 1，无 stdout、无回退。只输出固定状态、字段标识和差值，不回显原始表、绝对路径或会话。`manual_comparison=NOT_PROVIDED`、`manual_status=PENDING`、`plane_coverage=UNKNOWN`，比例／轴向／极性／新鲜度仍为 `UNVERIFIED`。这是同版编辑器辅助观察，不是独立人工读数、有效实铜证据或签核；不生成快照，不改变 D04/K04/K05 或 K02 v1 契约。项目测试只使用具名合成观察替身，实际回件保留在本机。
 
 ## 实采结果
 

@@ -73,6 +73,15 @@ SVG_FILL_KEYS = {"FILL_X_MIN", "FILL_X_MAX", "FILL_Y_MIN", "FILL_Y_MAX"}
 SVG_FILL_UNIT = "px(10mil)"
 SVG_FILL_SCALE_MM = Decimal("0.254")
 FILL_DISPLAY_HALF_STEP_MM = Decimal("0.00005")  # half a four-decimal display step, not G01
+NATIVE_FILL_UNIT = "editor_internal_px_10mil"
+NATIVE_FILL_SCALE_MM = Decimal("0.254")  # fixed A/4.1.128 comparison hypothesis, not a calibration
+OBSERVATION_FORM = "manual-observation-v1.csv"
+OBSERVATION_SEAL = "review-evidence/observation-seal.txt"
+OBSERVATION_READINGS = "review-evidence/readings"
+SEALED_FILES_HEADER = "[SEALED FILES]"
+SEALED_SOURCES_HEADER = "[ASSOCIATED PROJECT FILES - hashes fixed at seal time; raw project not handed back]"
+SEAL_ENTRY = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*)")
+OBSERVED_DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)")
 
 # Activate only the public document in a newly created headless copy. All
 # subsequent data collection is through D01's fixed, read-only adapter.
@@ -230,6 +239,11 @@ def measurements(raw, saved):
     """Public A only. Report wire/stack readings separately from the unverified cache."""
     require(raw.kind == "jlceda-cli" and raw.editor_version == "4.1.128" and raw.revision == REVISION,
             "Unsupported capture source or A revision")
+    return a_measurements(raw, saved)
+
+
+def a_measurements(raw, saved):
+    """Projection for a caller that has already verified a fixed A capture."""
     require((raw.x_positive, raw.y_positive) == ("right", "up"), "Unexpected A axes")
     require(len(raw.lines) == 2 and len(raw.pads) == 4 and not raw.vias and not raw.arcs, "Unexpected A routing")
     require([(layer.id, layer.kind) for layer in raw.layers] == [
@@ -852,7 +866,7 @@ def rebuilt_archive_metadata(meta, pins):
                     "Inconsistent rebuilt A source stages or index change flag")
 
 
-def verify_rebuilt(directory, manifest_pin, pins):
+def read_verified_rebuilt(directory, manifest_pin, pins):
     """Check only sealed archive bytes and the fixed public A baseline; never invoke the editor."""
     phase = "manifest bytes"
     try:
@@ -926,16 +940,273 @@ def verify_rebuilt(directory, manifest_pin, pins):
         rebuilt_projection(raw, verified, pinned, selection, revision)
         rebuilt_require(a_input_digest(raw, revision=revision) == raw.input_sha256,
                         "Rebuilt A fixed projection input digest mismatch")
+        return raw, verified, project_bytes[PCB]
     except RebuiltCaptureError:
         raise
     except (ContractError, OSError, subprocess.SubprocessError, ValueError, TypeError,
             AttributeError, KeyError, IndexError, ArithmeticError, RecursionError):
         raise RebuiltCaptureError(f"Rebuilt A verification stopped at {phase}; no fallback") from None
-    print(json.dumps({
+
+
+def observation_seal(directory, seal_pin, pins):
+    data = bounded_local_bytes(directory / OBSERVATION_SEAL, 32 * 1024, "Rebuilt observation seal")
+    rebuilt_require(sha256(data).hexdigest() == seal_pin,
+                    "Rebuilt observation seal does not match the independent pin")
+    lines = data.decode("utf-8-sig").splitlines()
+    rebuilt_require(lines and lines[0] == "B01 OBSERVATION SEAL" and lines[-1] == "END OF SEAL"
+                    and lines.count(SEALED_FILES_HEADER) == lines.count(SEALED_SOURCES_HEADER) == 1,
+                    "Invalid rebuilt observation seal structure")
+    start, end = lines.index(SEALED_FILES_HEADER), lines.index(SEALED_SOURCES_HEADER)
+    rebuilt_require(start < end, "Invalid rebuilt observation seal sections")
+
+    def entries(block):
+        mapped = {}
+        aliases = set()
+        for line in filter(None, block):
+            match = SEAL_ENTRY.fullmatch(line)
+            rebuilt_require(match is not None, "Invalid rebuilt observation seal entry")
+            digest_value, role = match.groups()
+            folded = role.casefold()
+            rebuilt_require(folded not in aliases, "Duplicate rebuilt observation seal role")
+            aliases.add(folded)
+            mapped[role] = digest_value
+        return mapped
+
+    files = entries(lines[start + 1:end])
+    sources = entries(lines[end + 1:-1])
+    header = [line for line in lines[1:start] if line.startswith("sealed_regular_files_count:")]
+    rebuilt_require(header == [f"sealed_regular_files_count: {len(files)}"]
+                    and 0 < len(files) <= REBUILT_ARCHIVE_MAX_ENTRIES
+                    and OBSERVATION_SEAL.casefold() not in {role.casefold() for role in files},
+                    "Invalid rebuilt observation sealed file inventory")
+    rebuilt_require(sources == {f"{NAME}/{name}": value for name, value in pins.items()}
+                    and not ({role.casefold() for role in files} & {role.casefold() for role in sources}),
+                    "Rebuilt observation seal is not for the same saved index and PCB")
+    return files
+
+
+def exact_observed_native(observed, native):
+    """Compare saved number types and exact decimal values before any unit conversion."""
+    if type(native) is tuple:
+        return (type(observed) is list and len(observed) == len(native)
+                and all(exact_observed_native(a, b) for a, b in zip(observed, native)))
+    if type(native) is float:
+        expected = Decimal(str(native))
+        return type(observed) is Decimal and observed == expected and observed.is_signed() == expected.is_signed()
+    return type(observed) is type(native) and observed == native
+
+
+def rebuilt_observation_fields(raw, witness, pcb_bytes, reading):
+    """Bind the sealed operator-side selections and all native regions to this capture."""
+    after = reading("08-after-save-verification")
+    session, saved = after["session_id"], after["value"]
+    current = saved["current"]
+    pour, = witness.pours
+    rebuilt_require(type(session) is str and session.strip()
+                    and type(current["documentType"]) is int and current["documentType"] == 3
+                    and current["uuid"] == witness.pcb_uuid == UUID
+                    and type(saved["layer"]) is int and str(saved["layer"]) == pour.layer
+                    and (saved["pouredId"], saved["pourId"], saved["borderNet"]) ==
+                    (pour.id, pour.parent_id, pour.net)
+                    and saved["getCopperRegionId"] == pour.id
+                    and type(saved["pouredCount"]) is int and saved["pouredCount"] == 1
+                    and type(saved["fillCount"]) is int and saved["fillCount"] == len(pour.regions),
+                    "Rebuilt observation does not match the selected saved PCB and reference layer")
+
+    def same_session(role):
+        sample = reading(role)
+        rebuilt_require(sample["session_id"] == session, "Mixed rebuilt observation sessions")
+        return sample["value"]
+
+    active, = same_session("09-poured-after-save")["poured"]
+    records = active["fills"]
+    def same_flags(record, region):
+        return (record["id"] == region.id and record["fill"] is region.fill
+                and exact_observed_native(record["lineWidth"], region.strokeWidth))
+
+    flags = saved["fillRecordFlags"]
+    rebuilt_require((active["id"], active["pourPrimitiveId"]) == (pour.id, pour.parent_id)
+                    and type(active["layer"]) is int and str(active["layer"]) == pour.layer
+                    and type(records) is type(flags) is list and len(records) == len(flags) == len(pour.regions)
+                    and all(same_flags(record, region) and same_flags(flag, region)
+                            and exact_observed_native(record["strictSource"], region.path)
+                            for record, flag, region in zip(records, flags, pour.regions)),
+                    "Rebuilt observation native copper differs from the saved capture")
+
+    def selection(role, ident, kind, layer):
+        captured = same_session("06-selection-" + role)
+        item, = captured["selectedParameters"]
+        rebuilt_require(captured["selected"] is True and captured["selectionIds"] == [ident]
+                        and captured["requestedId"] == item["globalIndex"] == ident
+                        and item["pcbItemPrimitiveType"] == kind and type(item["layerId"]) is int
+                        and str(item["layerId"]) == layer, "Rebuilt observation selection identity mismatch")
+        return item
+
+    pads = {}
+    lines = {line.net: line for line in raw.lines}
+    by_endpoint = {pad.endpoint: pad for pad in raw.pads}
+    for name, leg in (("P", raw.selection.pair.p), ("N", raw.selection.pair.n)):
+        track = lines[leg.net]
+        item = selection(name + "-line", track.id, "Track", track.layer)
+        rebuilt_require(raw.coordinates_unit == "mil" and item["net"] == track.net
+                        and item["width"] == Decimal(str(track.width))
+                        and all(item[side][axis] == round(Decimal(str(value)), 1)
+                                for side, point in (("start", track.start), ("end", track.end))
+                                for axis, value in zip(("x", "y"), point)),
+                        "Rebuilt observation directed line readings mismatch")
+        for port, endpoint in (("TX", leg.from_pad), ("RX", leg.to_pad)):
+            pad = by_endpoint[endpoint]
+            item = selection(endpoint.replace(".", "-"), pad.id, "Pad", pad.layers[0])
+            rebuilt_require(item["net"] == pad.net and item["num"] == endpoint.split(".")[1]
+                            and tuple(item["center"][key] for key in ("x", "y"))
+                            == tuple(Decimal(str(v)) for v in pad.center),
+                            "Rebuilt observation pad coordinates or network mismatch")
+            pads[f"{name}_{port}_PAD"] = pad.id
+
+    states = {}
+    documents(BytesIO(pcb_bytes), "Rebuilt observation PCB", state_records=states)
+    (outline_id, outline), = ((key, item) for (kind, key), item in states[UUID].items()
+                              if kind == "POLY" and item.get("polyType") == "BOARD_OUTLINE")
+    outline_item = selection("board-outline", outline_id, "Polygon", str(outline["layerId"]))
+    observed_outline, = outline_item["pathString"]
+    bounds = rectangle(outline["path"])
+    rebuilt_require(rectangle(observed_outline) == [round(Decimal(str(v)), 4) for v in bounds],
+                    "Rebuilt observation board outline differs from the saved PCB")
+    solid, = (part for part in pour.regions if part.fill)
+    rebuilt_require(solid.strokeWidth == 0, "Rebuilt observation requires the fixed A solid path")
+    exterior = rectangle(list(solid.path[0]))
+    fields = a_measurements(raw, {
+        "pour_parent_id": pour.parent_id, "board_outline_mil": bounds, "cache_exterior_native": exterior,
+        "candidate_mm_per_cache_unit": float(NATIVE_FILL_SCALE_MM), "openings": len(solid.path) - 1,
+        "excluded_strokes": len(pour.regions) - 1,
+    })
+    native_extents = dict(zip(("FILL_X_MIN", "FILL_Y_MIN", "FILL_X_MAX", "FILL_Y_MAX"), exterior, strict=True))
+    return fields, pads, native_extents
+
+
+def compare_rebuilt_form(text, fields, pads, native_extents):
+    """Only this A observation format; not --manual or the legacy y-down SVG form."""
+    scope = {"CHECK_X_MIN": 4, "CHECK_X_MAX": 66, "CHECK_Y_MIN": 4, "CHECK_Y_MAX": 6}
+    expected = {**fields, **scope, "FILL_CONTINUITY": "continuous"}
+    units = {"ER": "ratio", "FILL_CONTINUITY": "state"}
+    for suffix, unit in (("_NET", "net"), ("_PAD", "pad"), ("_LAYER", "layer"), ("_LINES", "count")):
+        units.update({key: unit for key in expected if key.endswith(suffix)})
+    rows = csv.DictReader(StringIO(text, newline=""), strict=True)
+    rebuilt_require(rows.fieldnames is not None and len(rows.fieldnames) == len(EDITOR_COLUMNS)
+                    and set(rows.fieldnames) == EDITOR_COLUMNS, "Invalid rebuilt observation CSV header")
+    seen, missing, mismatch, deltas = set(), set(), set(), {}
+
+    def number(value):
+        rebuilt_require(len(value) <= 64 and OBSERVED_DECIMAL.fullmatch(value),
+                        "Invalid rebuilt observation decimal")
+        return Decimal(value)
+
+    for row in rows:
+        key = row["id"]
+        rebuilt_require(key in expected and key not in seen and None not in row and None not in row.values()
+                        and row["unit"] == units.get(key, "mm") and not row["design_nominal"].strip(),
+                        "Invalid rebuilt observation CSV row")
+        seen.add(key)
+        observed, original, raw_unit = (row[k].strip() for k in ("editor_observed", "raw_value", "raw_unit"))
+        unit = row["unit"]
+        if key in pads:
+            raw_units = {"primitive_id"}
+        elif key in native_extents:
+            raw_units = {NATIVE_FILL_UNIT}
+        elif unit in ("layer", "net"):
+            raw_units = {"label"}
+        elif key.startswith("BOARD_"):
+            raw_units = {"mil"}
+        else:
+            raw_units = set(LENGTH_TO_MM) if unit == "mm" else {unit}
+        rebuilt_require(not raw_unit or raw_unit in raw_units, "Unsupported rebuilt observation raw unit")
+        if (observed.lower() in UNKNOWN_OBSERVATION or original.lower() in UNKNOWN_OBSERVATION
+                or not raw_unit or not row["read_from"].strip()):
+            missing.add(key)
+            continue
+        target = expected[key]
+        if key in pads:
+            rebuilt_require(observed == target and original == pads[key],
+                            "Rebuilt observation CSV pad identity mismatch")
+        elif isinstance(target, str):
+            if observed != target or original != target:
+                mismatch.add(key)
+        else:
+            value, native = number(observed), number(original)
+            delta = abs(value - target)
+            if key not in scope:
+                deltas[key] = str(delta)
+            if key in native_extents:
+                # Round the original displayed path coordinate, not the CSV's
+                # mm reading, to the native precision used by this observation profile.
+                exact = Decimal(str(native_extents[key]))
+                agrees = (native in (exact, round(exact, 8)) and delta <= FILL_DISPLAY_HALF_STEP_MM
+                          and abs(value - native * NATIVE_FILL_SCALE_MM) <= FILL_DISPLAY_HALF_STEP_MM)
+            elif key.startswith("BOARD_"):
+                agrees = (native == round(target / LENGTH_TO_MM["mil"], 4)
+                          and delta <= FILL_DISPLAY_HALF_STEP_MM
+                          and abs(value - native * LENGTH_TO_MM["mil"]) <= FILL_DISPLAY_HALF_STEP_MM)
+            else:
+                converted = native * LENGTH_TO_MM[raw_unit] if unit == "mm" else native
+                if key.startswith(("P_TX_", "P_RX_", "N_TX_", "N_RX_")) or key in ("PAD_X", "PAD_Y"):
+                    # The fixed A projection exposes only a 0.1 mil grid for pads.
+                    step = LENGTH_TO_MM["mil"]
+                    agrees = (round(value / step, 1) == target / step
+                              and round(converted / step, 1) == target / step)
+                else:
+                    agrees = value == converted and delta <= MAX_ERROR_MM.get(key, Decimal(0))
+            if not agrees:
+                mismatch.add(key)
+    missing.update(expected.keys() - seen)
+    return {
+        "status": "MISMATCH" if mismatch else "INCOMPLETE" if missing else "REVIEW_REQUIRED",
+        "reason": "EDITOR_OBSERVATION_IS_NOT_INDEPENDENT",
+        "missing": sorted(missing), "conflicts": sorted(mismatch), "absolute_deltas_in_form_units": deltas,
+        "fill_extents_basis": "A_NATIVE_X_RIGHT_Y_UP_CANDIDATE_ONLY",
+        "return_band_basis": "SPECIFIED_SCOPE_NOT_A_MEASUREMENT", "fill_continuity": "NOT_EVALUATED",
+    }
+
+
+def review_rebuilt_observation(directory, seal_pin, pins, raw, witness, pcb_bytes):
+    """Consume only bounded, hash-checked roles; no arbitrary seal-listed file is read."""
+    try:
+        files = observation_seal(directory, seal_pin, pins)
+
+        def read(role, limit):
+            rebuilt_require(role in files, "Missing sealed rebuilt observation role")
+            data = bounded_local_bytes(directory / role, limit, "Rebuilt observation evidence")
+            rebuilt_require(sha256(data).hexdigest() == files[role], "Rebuilt observation file digest mismatch")
+            return data.decode("utf-8-sig")
+
+        def reading(name):
+            return decode(read(f"{OBSERVATION_READINGS}/{name}.json", 64 * 1024), exact_decimals=True)
+
+        text = read(OBSERVATION_FORM, EDITOR_OBSERVATION_MAX_BYTES)
+        fields, pads, native_extents = rebuilt_observation_fields(raw, witness, pcb_bytes, reading)
+        return compare_rebuilt_form(text, fields, pads, native_extents)
+    except RebuiltCaptureError:
+        raise
+    except (ContractError, OSError, csv.Error, ValueError, KeyError,
+            TypeError, IndexError, AttributeError, ArithmeticError, RecursionError):
+        raise RebuiltCaptureError("Invalid rebuilt observation evidence; no fallback") from None
+
+
+def verify_rebuilt(directory, manifest_pin, pins, *, observation=None):
+    raw, witness, pcb_bytes = read_verified_rebuilt(directory, manifest_pin, pins)
+    report = {
         "status": "ARCHIVE_VERIFIED", "format": A_REBUILT_FORMAT,
         "manual_status": "PENDING", "plane_coverage": "UNKNOWN",
         "scale": "UNVERIFIED", "axes": "UNVERIFIED", "polarity": "UNVERIFIED", "freshness": "UNVERIFIED",
-    }))
+    }
+    if observation is None:
+        print(json.dumps(report))
+        return
+    observation_dir, seal_pin = observation
+    comparison = review_rebuilt_observation(observation_dir, seal_pin, pins, raw, witness, pcb_bytes)
+    report.update(manual_comparison={"status": "NOT_PROVIDED"}, rebuilt_observation_comparison=comparison)
+    print(json.dumps(report, allow_nan=False))
+    if comparison["status"] != "REVIEW_REQUIRED":
+        raise SystemExit(2)
 
 
 def main():
@@ -952,10 +1223,19 @@ def main():
     parser.add_argument("--run", type=Path, help="offline capture directory; default: published example")
     parser.add_argument("--manual", type=Path, help="local B01 CSV with independently observed values")
     parser.add_argument("--editor-observation", type=Path, help="local B01 CSV with auxiliary editor observations")
+    parser.add_argument("--rebuilt-observation-dir", type=Path,
+                        help="sealed auxiliary observation directory for --verify-rebuilt")
+    parser.add_argument("--observation-seal-sha256", help="independently retained observation-seal.txt SHA-256")
     try:
         args = parser.parse_args()
     except argparse.ArgumentError:
         parser.error("Invalid arguments (see --help)")
+    observation = None
+    if args.rebuilt_observation_dir is not None or args.observation_seal_sha256 is not None:
+        rebuilt_require(args.verify_rebuilt is not None and args.rebuilt_observation_dir is not None
+                        and SHA256_HEX.fullmatch(args.observation_seal_sha256 or ""),
+                        "Use both observation options with --verify-rebuilt and an independent lowercase SHA-256")
+        observation = (args.rebuilt_observation_dir, args.observation_seal_sha256)
     if args.verify_rebuilt is not None:
         rebuilt_require(all(value is not None for value in (
             args.capture_sha256, args.rebuilt_index_sha256, args.rebuilt_pcb_sha256,
@@ -963,7 +1243,7 @@ def main():
             args.rebuild_project, args.out, args.run, args.manual, args.editor_observation,
         )), "Use --verify-rebuilt with the three independent SHA-256 pins only")
         verify_rebuilt(args.verify_rebuilt, args.capture_sha256,
-                       {INDEX: args.rebuilt_index_sha256, PCB: args.rebuilt_pcb_sha256})
+                       {INDEX: args.rebuilt_index_sha256, PCB: args.rebuilt_pcb_sha256}, observation=observation)
         return
     require(args.capture_sha256 is None, "--capture-sha256 requires --verify-rebuilt")
     rebuild_options = (args.rebuild_project, args.rebuilt_index_sha256, args.rebuilt_pcb_sha256)
