@@ -1,4 +1,4 @@
-"""D02: replay public A offline, or opt into a new headless, read-only fixture copy."""
+"""D02: replay public A, verify a sealed rebuild offline, or opt into a headless fixture copy."""
 
 import argparse
 import csv
@@ -44,6 +44,17 @@ PUBLISHED_CAPTURE = {
 STABLE_STAGES = ("stable", "after_first", "after_second", "closed")
 A_REBUILT_FORMAT = "d02-a-rebuilt-capture/1"
 REBUILD_LIMITS = {INDEX: 64 * 1024, PCB: 1024 * 1024}
+REBUILT_MANIFEST = "capture-rebuilt.json"
+REBUILT_ARCHIVE_LIMITS = {
+    REBUILT_MANIFEST: 64 * 1024, "raw.json": 256 * 1024, "copper-witness.json": 256 * 1024,
+}
+REBUILT_ARCHIVE_MAX_ENTRIES = 256  # per inspected directory, including ignored entries
+REBUILT_META_FIELDS = {
+    "format", "fixture_commit", "pcb_uuid", "relative_pcb", "selection_sha256", "editor_version",
+    "revision", "input_sha256", "raw_sha256", "raw_file_sha256", "witness_file_sha256",
+    "original_sha256", "source_sha256", "index_changed_on_activation", "layout_sha256", "fill_sha256",
+    "pour_parent", "equal_reads", "strict_native_numbers", "manual_status", "plane_coverage",
+}
 # Byte hash of the PCB in the original cache-free kit generated at B01, not a receipt.
 KIT_INITIAL_PCB = "1d0439afbef43449d7aba38545e8e0ef5eb898b434d8368a3ffd55a2d6fac745"
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
@@ -284,9 +295,9 @@ def measurements(raw, saved):
     return fields
 
 
-def a_input_digest(raw):
-    """Reconstruct the D01 projection *only* for this A sample on EDA 4.1.128."""
-    require((raw.kind, raw.editor_version, raw.revision) == ("jlceda-cli", "4.1.128", REVISION),
+def a_input_digest(raw, *, revision=REVISION):
+    """Reconstruct only fixed A's 4.1.128 projection, with its verified logical revision."""
+    require((raw.kind, raw.editor_version, raw.revision) == ("jlceda-cli", "4.1.128", revision),
             "Unsupported capture source or A revision")
     document = to_document(raw)
     del document["input_sha256"]
@@ -791,14 +802,152 @@ def live_rebuilt(directory, source, pins):
     raise RebuiltCaptureError(f"Rebuilt A stopped at {phase}; no fallback") from None
 
 
+def rebuilt_archive_roles(directory, required, *, unique_suffix=None, conflicting=()):
+    """Use the actual directory spellings, even on a case-insensitive filesystem."""
+    error = "Invalid or ambiguous rebuilt A archive roles"
+    path, info = check_local_path(directory, error)
+    rebuilt_require(stat.S_ISDIR(info.st_mode), error)
+    names = []
+    with os.scandir(path) as entries:
+        for entry in entries:
+            rebuilt_require(len(names) < REBUILT_ARCHIVE_MAX_ENTRIES, error)
+            names.append(entry.name)
+    for name in required:
+        rebuilt_require([entry for entry in names if entry.casefold() == name.casefold()] == [name], error)
+    rebuilt_require(not any(name.casefold() in conflicting for name in names), error)
+    if unique_suffix is not None:
+        candidates = [name for name in names if name.casefold().endswith(unique_suffix)]
+        rebuilt_require(candidates == [required[0]], error)
+
+
+def rebuilt_archive_metadata(meta, pins):
+    def is_hash(value):
+        return type(value) is str and SHA256_HEX.fullmatch(value) is not None
+
+    rebuilt_require(type(meta) is dict and set(meta) == REBUILT_META_FIELDS,
+                    "Invalid rebuilt A manifest fields")
+    rebuilt_require(
+        (meta["format"], meta["fixture_commit"], meta["pcb_uuid"], meta["relative_pcb"],
+         meta["selection_sha256"], meta["editor_version"], meta["manual_status"], meta["plane_coverage"])
+        == (A_REBUILT_FORMAT, B01, UUID, PCB, SELECTION_HASH, "4.1.128", "PENDING", "UNKNOWN")
+        and meta["strict_native_numbers"] is True and type(meta["equal_reads"]) is int
+        and meta["equal_reads"] == 2
+        and all(is_hash(meta[key]) for key in ("revision", "input_sha256", "raw_sha256", "raw_file_sha256",
+                                             "witness_file_sha256", "layout_sha256", "fill_sha256")),
+        "Invalid rebuilt A manifest identity or state",
+    )
+    original, stages = meta["original_sha256"], meta["source_sha256"]
+    rebuilt_require(type(original) is dict and tuple(original) == ("before", "after")
+                    and original == {"before": pins, "after": pins},
+                    "Recorded rebuilt A originals do not match the independent pins")
+    rebuilt_require(type(stages) is dict and tuple(stages) == ("unopened", *STABLE_STAGES)
+                    and all(type(stage) is dict and set(stage) == set(pins)
+                            and all(is_hash(value) for value in stage.values()) for stage in stages.values()),
+                    "Invalid rebuilt A source stages")
+    stable = stages["stable"]
+    rebuilt_require(stages["unopened"] == pins
+                    and all(stage[PCB] == pins[PCB] for stage in stages.values())
+                    and all(stages[key] == stable for key in STABLE_STAGES[1:])
+                    and meta["index_changed_on_activation"] is (stable[INDEX] != pins[INDEX]),
+                    "Inconsistent rebuilt A source stages or index change flag")
+
+
+def verify_rebuilt(directory, manifest_pin, pins):
+    """Check only sealed archive bytes and the fixed public A baseline; never invoke the editor."""
+    phase = "manifest bytes"
+    try:
+        rebuilt_require(set(pins) == set(REBUILD_LIMITS)
+                        and all(type(value) is str and SHA256_HEX.fullmatch(value)
+                                for value in (manifest_pin, *pins.values())),
+                        "Provide three independent 64-character lowercase SHA-256 pins")
+        rebuilt_require(pins[PCB] not in (PUBLISHED[PCB], KIT_INITIAL_PCB),
+                        "Rebuilt A PCB cannot be the published or initial B01 PCB")
+        sealed = bounded_local_bytes(directory / REBUILT_MANIFEST, REBUILT_ARCHIVE_LIMITS[REBUILT_MANIFEST],
+                                     "Rebuilt A manifest")
+        rebuilt_require(sha256(sealed).hexdigest() == manifest_pin,
+                        "Rebuilt A manifest does not match the independent pin")
+        phase = "manifest structure"
+        meta = decode(sealed.decode("utf-8"))
+        rebuilt_archive_metadata(meta, pins)
+
+        phase = "archive files"
+        rebuilt_archive_roles(directory, (*REBUILT_ARCHIVE_LIMITS, NAME),
+                              conflicting=(".capture-rebuilt.tmp", "capture.json"))
+        project = directory / NAME
+        rebuilt_archive_roles(project, (INDEX, "pcb"), unique_suffix=".eprj3")
+        rebuilt_archive_roles(project / "pcb", (Path(PCB).name,), unique_suffix=".epcb2")
+        project_bytes = {name: bounded_local_bytes(project / name, limit, "Rebuilt A working source")
+                         for name, limit in REBUILD_LIMITS.items()}
+        rebuilt_require(byte_hashes(project_bytes) == meta["source_sha256"]["closed"],
+                        "Rebuilt A working copy does not match the recorded closed source")
+        raw_bytes = bounded_local_bytes(directory / "raw.json", REBUILT_ARCHIVE_LIMITS["raw.json"],
+                                        "Rebuilt A RawBoard")
+        witness_bytes = bounded_local_bytes(directory / "copper-witness.json",
+                                            REBUILT_ARCHIVE_LIMITS["copper-witness.json"], "Rebuilt A copper witness")
+        rebuilt_require(sha256(raw_bytes).hexdigest() == meta["raw_file_sha256"]
+                        and sha256(witness_bytes).hexdigest() == meta["witness_file_sha256"],
+                        "Rebuilt A capture file digest mismatch")
+
+        phase = "fixed B01 reference and D01 dependencies"
+        b01, _, verify_source, copper = rebuilt_dependencies()
+        published = {key: public_file(f"{NAME}/{key}", value, offline=True) for key, value in PUBLISHED.items()}
+        reference, _ = rebuilt_fingerprint(published, b01)
+        pinned, _ = read_run(CAPTURE_DIR)
+        selection = loads(Selection, public_file("selection.v1.json", SELECTION_HASH, offline=True))
+        rebuilt_require(selection == pinned.selection, "Fixed B01 selection disagrees with the frozen capture")
+        phase = "working PCB fingerprint"
+        candidate, revision = rebuilt_fingerprint(project_bytes, b01)
+        require_rebuilt_match(candidate, reference)
+        rebuilt_require(all(meta[key] == candidate[key] for key in ("layout_sha256", "fill_sha256")),
+                        "Rebuilt A fingerprint does not match its manifest")
+
+        phase = "RawBoard and copper witness content"
+        raw = loads(RawBoard, raw_bytes)
+        witness = copper.loads(witness_bytes)
+        # Only the live writer's exact JSON serialization is admitted. In
+        # particular, loads() alone could round a modified decimal token to the
+        # original float before the native-source verifier ever sees it.
+        rebuilt_require(raw_bytes == (dumps(raw) + "\n").encode("utf-8")
+                        and witness_bytes == (copper.dumps(witness) + "\n").encode("utf-8"),
+                        "Rebuilt A capture files are not in the writer's exact serialization")
+        raw_sha = copper.raw_sha256(raw)
+        rebuilt_require(raw.revision == revision == meta["revision"]
+                        and (raw.editor_version, raw.input_sha256, raw_sha)
+                        == (meta["editor_version"], meta["input_sha256"], meta["raw_sha256"]),
+                        "Rebuilt A RawBoard digest or revision mismatch")
+        pour, = witness.pours
+        rebuilt_require(meta["pour_parent"] == {"id": pour.parent_id, "layer": pour.layer, "net": pour.net},
+                        "Rebuilt A witness parent does not match its manifest")
+
+        phase = "strict D01 witness verification"
+        verified = verify_source(project_bytes[PCB], raw, pcb_uuid=UUID, pcb_sha256=pins[PCB], raw_sha256=raw_sha,
+                                 expected=witness, require_exact_numbers=True)
+        rebuilt_require(verified is witness, "Strict D01 did not verify the supplied rebuilt A witness")
+        rebuilt_projection(raw, verified, pinned, selection, revision)
+        rebuilt_require(a_input_digest(raw, revision=revision) == raw.input_sha256,
+                        "Rebuilt A fixed projection input digest mismatch")
+    except RebuiltCaptureError:
+        raise
+    except (ContractError, OSError, subprocess.SubprocessError, ValueError, TypeError,
+            AttributeError, KeyError, IndexError, ArithmeticError, RecursionError):
+        raise RebuiltCaptureError(f"Rebuilt A verification stopped at {phase}; no fallback") from None
+    print(json.dumps({
+        "status": "ARCHIVE_VERIFIED", "format": A_REBUILT_FORMAT,
+        "manual_status": "PENDING", "plane_coverage": "UNKNOWN",
+        "scale": "UNVERIFIED", "axes": "UNVERIFIED", "polarity": "UNVERIFIED", "freshness": "UNVERIFIED",
+    }))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, exit_on_error=False)
     live = parser.add_mutually_exclusive_group()
     live.add_argument("--live", action="store_true", help="open a new headless A copy")
     live.add_argument("--live-rebuilt", action="store_true", help="capture a new headless copy of the pinned B01 rebuild")
+    live.add_argument("--verify-rebuilt", type=Path, help="verify a sealed rebuilt A capture directory offline")
     parser.add_argument("--rebuild-project", type=Path, help="explicit local rebuilt B01 .eprj3")
     parser.add_argument("--rebuilt-index-sha256", help="independently verified rebuilt index SHA-256")
     parser.add_argument("--rebuilt-pcb-sha256", help="independently verified rebuilt PCB SHA-256")
+    parser.add_argument("--capture-sha256", help="independent capture-rebuilt.json SHA-256 for --verify-rebuilt")
     parser.add_argument("--out", type=Path, help="new live directory directly under ignored out/")
     parser.add_argument("--run", type=Path, help="offline capture directory; default: published example")
     parser.add_argument("--manual", type=Path, help="local B01 CSV with independently observed values")
@@ -807,6 +956,16 @@ def main():
         args = parser.parse_args()
     except argparse.ArgumentError:
         parser.error("Invalid arguments (see --help)")
+    if args.verify_rebuilt is not None:
+        rebuilt_require(all(value is not None for value in (
+            args.capture_sha256, args.rebuilt_index_sha256, args.rebuilt_pcb_sha256,
+        )) and all(value is None for value in (
+            args.rebuild_project, args.out, args.run, args.manual, args.editor_observation,
+        )), "Use --verify-rebuilt with the three independent SHA-256 pins only")
+        verify_rebuilt(args.verify_rebuilt, args.capture_sha256,
+                       {INDEX: args.rebuilt_index_sha256, PCB: args.rebuilt_pcb_sha256})
+        return
+    require(args.capture_sha256 is None, "--capture-sha256 requires --verify-rebuilt")
     rebuild_options = (args.rebuild_project, args.rebuilt_index_sha256, args.rebuilt_pcb_sha256)
     if args.live_rebuilt:
         rebuilt_require(all(value is not None for value in rebuild_options) and args.out is not None

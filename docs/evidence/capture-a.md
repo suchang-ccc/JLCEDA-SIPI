@@ -46,6 +46,24 @@ uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.p
 
 `CAPTURE_RECORDED` 仅表示指定副本采集、双读和保存证据校验完成，既不能证明实际重铺操作或环境的独立性，也不接受缓存、边框或哈希为实铜证据；仍是 `manual_status=PENDING`、`plane_coverage=UNKNOWN`。不生成求解快照、不取消 `UNKNOWN_PLANE`、不签 G01/G06。自动测试只使用公开固定源和明确命名的传输替身，联合测试需包含已合入 B01 和严格 D01；替身结果不是现场验收。
 
+### 封存复建双采目录的离线复核
+
+将原样保存的双采目录带到有已合入 B01 验证器、严格 D01 附证 API 和固定 B01 Git 对象的本地仓库。`--verify-rebuilt` 接收目录，不解包 ZIP、不找原工程、不调用编辑器或联网、不写数据。三个摘要都必须由维护者从被验证目录以外已独立保管的记录取得：完成时另行封存的 `capture-rebuilt.json` 字节摘要，以及采集前核验的原件索引和 PCB 摘要。不能从待核目录自取摘要或让重算的摘要替换此前的记录。该入口与 `--live`、`--live-rebuilt`、`--run`、`--rebuild-project`、`--out` 和人工／编辑器读数对照互斥。
+
+```powershell
+uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.py `
+  --verify-rebuilt $sealedCaptureDirectory --capture-sha256 $independentCaptureManifestSha256 `
+  --rebuilt-index-sha256 $verifiedRebuiltIndexSha256 --rebuilt-pcb-sha256 $verifiedRebuiltPcbSha256
+```
+
+只读五个固定角色：根目录 `capture-rebuilt.json`（≤64 KiB）、`raw.json` 及 `copper-witness.json`（各 ≤256 KiB），以及 `SIPI_A_Uniform/` 内的同名 `.eprj3`（≤64 KiB）和 `pcb/` 内的同名 `.epcb2`（≤1 MiB）。要求角色名称逐字匹配、唯一索引及唯一 PCB、无链接的本地普通文件（拒绝硬链接；Windows 也拒绝网络驱动器、UNC、设备路径和重解析点）；含临时清单 `.capture-rebuilt.tmp` 或旧模式清单 `capture.json` 的目录拒绝。每个检查目录最多枚举 256 个条目，不读取其他文件内容。
+
+先匹配独立清单摘要，再解析 `d02-a-rebuilt-capture/1` 的字段、类型与阶段顺序。核对记载的原件前后及副本未打开摘要与外部原件摘要一致、稳定至两读后与关闭的摘要完全相同、PCB 全程与原件相同、索引刷新标志与记录相符。用归档内实际工作副本字节重算关闭时摘要；若索引刷新过，实际只有关闭时的索引字节可重算，先前索引只检查其记载摘要是否与外部摘要一致。用 B01 固定公开对象核对复建布局和原生缓存形状指纹，再从 PCB 重算 D01 逻辑修订。
+
+原始采集和附证先核文件字节摘要，按契约解码，再要求它们逐字节等于 `--live-rebuilt` 的规范写法（UTF-8、两空格缩进、最后一个 LF）。仅凭解码值相等会漏过小数尾数在转为浮点时的舍入；此入口也拒绝数值等价但拼法不同的文件，属于封存格式要求，不代表数值不同。另核 `RawBoard` 规范摘要、两边的 `input_sha256`、固定选择与完整投影（两线、四焊盘、P/N、TX→RX、层和身份）；在完整投影匹配后，仅针对已知的 A/4.1.128 序列化与重新核验的 PCB 逻辑修订复算 `input_sha256`，不将此配方用于其他归档或版本。以独立固定的 PCB 字节摘要和封存清单绑定的派生 `RawBoard` 摘要，强制使用 D01 的 `require_exact_numbers=True` 对照 `copper-witness/1` 的原生记录、父覆铜、层、网络和诊断；不更改任何铜投影。
+
+`ARCHIVE_VERIFIED` 仅表示绑定检查完成；只输出固定、脱敏 JSON，比例 `scale`、轴向 `axes`、极性 `polarity`、新鲜度 `freshness` 都仍为 `UNVERIFIED`，人工 `PENDING`、铜覆盖 `UNKNOWN`。失败只输出固定诊断至 stderr，无成功状态或 stdout。封存哈希不证明生产者动作、两次独立读取实际发生或其环境独立，也不把 B01 的人工声明、截图、边框、缓存或哈希当作实铜。D04 仍不能消除 `UNKNOWN_PLANE`；G01/G06 仍待独立验收。本入口的自动验证用的是基于固定公开 A 的具名合成传输和归档，不是另一环境实测。
+
 ## 实采结果
 
 | 检查项 | 本机观测 / 计算 | 证据与限制 |

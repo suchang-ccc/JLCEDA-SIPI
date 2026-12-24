@@ -1005,7 +1005,8 @@ def rebuilt_public_a_test_double(tmp_path, monkeypatch):
             if "--code" in args:
                 assert args[args.index("--code") + 1] == probe.SELECT_A
                 assert sorted(path.name for path in copied.parent.iterdir()) == [probe.INDEX, "pcb"]
-                copied.write_bytes(copied.read_bytes() + b"\n")
+                if not state.get("unchanged_index_on_activation"):
+                    copied.write_bytes(copied.read_bytes() + b"\n")
                 if state.get("mutate_pcb_on_open"):
                     board = copied.parent / probe.PCB
                     board.write_bytes(board.read_bytes() + b"\n")
@@ -1035,11 +1036,16 @@ def public_a_api_result_test_double(index, raw, state):
                else "TEST_DOUBLE_PROJECT_ID")
     identity = [project, probe.UUID, "TEST_DOUBLE_TAB"]
     stack = []
+
+    def js_number(value):
+        return int(value) if type(value) is float and value.is_integer() else value
+
     for layer_id, kind in ((5, "other"), (1, "copper"), (361, "dielectric"), (2, "copper"), (6, "other")):
         physical = live["LAYER_PHYS", json.dumps(["LAYER_PHYS", layer_id], separators=(",", ":"))]
         descriptor = live["LAYER", json.dumps(["LAYER", layer_id], separators=(",", ":"))]
-        stack.append({"layerId": layer_id, "kind": kind, "layerType": descriptor["layerType"], **physical})
-    lines = [dict(line, layer=1) for line in to_document(raw)["lines"]]
+        stack.append({"layerId": layer_id, "kind": kind, "layerType": descriptor["layerType"],
+                      **{key: js_number(value) for key, value in physical.items()}})
+    lines = [dict(line, layer=1, width=js_number(line["width"])) for line in to_document(raw)["lines"]]
     if state.get("wrong_width"):
         lines[0]["width"] += 0.25
     pads = [dict(id=pad.id, endpoint=pad.endpoint, net=pad.net, center=pad.center,
@@ -1254,3 +1260,385 @@ def test_rebuilt_options_do_not_dispatch_into_old_modes(args, text):
     result = editor_test_command(*args)
     assert result.returncode != 0 and not result.stdout
     assert text.encode() in result.stderr and b"TEST_DOUBLE" not in result.stderr
+
+
+def sha(data):
+    return sha256(data).hexdigest()
+
+
+@pytest.fixture
+def sealed_rebuilt_archive_test_double(rebuilt_public_a_test_double, capsys):
+    """A synthetic archive; pin its originals before running the writer."""
+    index, _, out, calls, _ = rebuilt_public_a_test_double
+    pins = rebuilt_source_pins(index)
+    probe.live_rebuilt(out, index, pins)
+    assert json.loads(capsys.readouterr().out)["status"] == "CAPTURE_RECORDED"
+    manifest_pin = sha((out / probe.REBUILT_MANIFEST).read_bytes())
+    # Only the portable archive remains at the expected paths; the verification
+    # must not follow, read or require any of the original input files.
+    index.parent.rename(index.parent.with_name("TEST_DOUBLE_ORIGINALS_MOVED"))
+    portable = out.with_name("TEST_DOUBLE_ARCHIVE_RELOCATED")
+    out.rename(portable)
+    return portable, manifest_pin, pins, calls
+
+
+def rebuilt_archive_options(directory, manifest_pin, pins):
+    return ["--verify-rebuilt", str(directory), "--capture-sha256", manifest_pin,
+            "--rebuilt-index-sha256", pins[probe.INDEX], "--rebuilt-pcb-sha256", pins[probe.PCB]]
+
+
+run_rebuilt_archive_child = subprocess.run
+
+
+def rebuilt_archive_command(options):
+    return run_rebuilt_archive_child(
+        [sys.executable, "-I", "-B", A / "capture_a.py", *options],
+        cwd=A, capture_output=True, timeout=20,
+    )
+
+
+def assert_archive_rejection(result, phrase):
+    assert result.returncode != 0 and not result.stdout
+    assert phrase.encode() in result.stderr
+    assert b"ARCHIVE_VERIFIED" not in result.stderr
+    assert b"TEST_DOUBLE" not in result.stderr and b"Traceback" not in result.stderr
+
+
+def test_verify_rebuilt_cli_checks_portable_archive_without_editor_or_writes(
+    sealed_rebuilt_archive_test_double, monkeypatch, capsys,
+):
+    directory, manifest_pin, pins, calls = sealed_rebuilt_archive_test_double
+    # A non-role leaf (such as an editor-created file) is never read.
+    leaf = directory / "TEST_DOUBLE_UNUSED_PRIVATE_NOTE"
+    leaf.write_bytes(b"TEST_DOUBLE_MUST_NOT_BE_READ")
+    before = {path: (path.stat().st_mtime_ns, path.read_bytes())
+              for path in directory.rglob("*") if path.is_file()}
+    options = rebuilt_archive_options(directory, manifest_pin, pins)
+    summary = {"status": "ARCHIVE_VERIFIED", "format": probe.A_REBUILT_FORMAT,
+               "manual_status": "PENDING", "plane_coverage": "UNKNOWN",
+               "scale": "UNVERIFIED", "axes": "UNVERIFIED", "polarity": "UNVERIFIED", "freshness": "UNVERIFIED"}
+    result = rebuilt_archive_command(options)
+    assert result.returncode == 0 and not result.stderr
+    assert json.loads(result.stdout) == summary
+
+    # The in-process CLI also uses a strict subprocess allowlist, and observes
+    # no lceda-pro calls after the synthetic recording.
+    call_count = len(calls)
+    runner = subprocess.run
+
+    def offline_subprocess(argv, **kwargs):
+        assert argv[:3] == ["git", "--no-lazy-fetch", "show"]
+        assert argv[3].startswith(f"{probe.B01}:examples/boards/A/")
+        return runner(argv, **kwargs)
+
+    def limited_reader(path, limit, label):
+        assert path.is_relative_to(directory) and path != leaf
+        return original_reader(path, limit, label)
+
+    original_reader = probe.bounded_local_bytes
+    monkeypatch.setattr(probe, "bounded_local_bytes", limited_reader)
+    monkeypatch.setattr(subprocess, "run", offline_subprocess)
+    monkeypatch.setattr(sys, "argv", ["capture_a.py", *options])
+    probe.main()
+    assert json.loads(capsys.readouterr().out) == summary and len(calls) == call_count
+    assert {path: (path.stat().st_mtime_ns, path.read_bytes())
+            for path in directory.rglob("*") if path.is_file()} == before
+    assert_archive_rejection(rebuilt_archive_command(["--run", str(directory)]), "D02 stopped")
+
+
+def test_verify_rebuilt_accepts_an_unchanged_index(rebuilt_public_a_test_double, capsys):
+    index, _, directory, _, state = rebuilt_public_a_test_double
+    state["unchanged_index_on_activation"] = True
+    pins = rebuilt_source_pins(index)
+    probe.live_rebuilt(directory, index, pins)
+    capsys.readouterr()
+    sealed = (directory / probe.REBUILT_MANIFEST).read_bytes()
+    assert json.loads(sealed)["index_changed_on_activation"] is False
+    probe.verify_rebuilt(directory, sha(sealed), pins)
+    assert json.loads(capsys.readouterr().out)["status"] == "ARCHIVE_VERIFIED"
+
+
+def test_verify_rebuilt_rejects_a_same_named_file_from_a_second_valid_archive(
+    rebuilt_public_a_test_double, capsys,
+):
+    index, pcb, out, _, _ = rebuilt_public_a_test_double
+    pins_1 = rebuilt_source_pins(index)
+    probe.live_rebuilt(out, index, pins_1)
+    first = out.rename(out.with_name("TEST_DOUBLE_FIRST_SEALED_ARCHIVE"))
+    seal_1 = sha((first / probe.REBUILT_MANIFEST).read_bytes())
+    pcb.write_bytes(pcb.read_bytes().replace(NEW_REGION.encode(), b"fedcba9876543210", 1))
+    pins_2 = rebuilt_source_pins(index)
+    assert pins_1 != pins_2
+    probe.live_rebuilt(out, index, pins_2)
+    second = out.rename(out.with_name("TEST_DOUBLE_SECOND_SEALED_ARCHIVE"))
+    seal_2 = sha((second / probe.REBUILT_MANIFEST).read_bytes())
+    capsys.readouterr()
+    probe.verify_rebuilt(first, seal_1, pins_1)
+    probe.verify_rebuilt(second, seal_2, pins_2)
+    assert [json.loads(line)["status"] for line in capsys.readouterr().out.splitlines()] == ["ARCHIVE_VERIFIED"] * 2
+
+    filename = "copper-witness.json"
+    (first / filename).write_bytes((second / filename).read_bytes())
+    with pytest.raises(probe.RebuiltCaptureError, match="capture file digest mismatch"):
+        probe.verify_rebuilt(first, seal_1, pins_1)
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("option", ["--run", "--manual", "--editor-observation", "--out", "--rebuild-project",
+                                    "--live", "--live-rebuilt", "--missing-pin", "--bad-pin"])
+def test_verify_rebuilt_cli_rejects_mixed_modes_or_missing_pins_before_reads(option, tmp_path):
+    directory = tmp_path / "TEST_DOUBLE_MISSING_ARCHIVE"
+    pins = {probe.INDEX: "a" * 64, probe.PCB: "b" * 64}
+    args = rebuilt_archive_options(directory, "c" * 64, pins)
+    if option in ("--live", "--live-rebuilt"):
+        args.append(option)
+        phrase = "Invalid arguments"
+    elif option == "--missing-pin":
+        del args[-2:]
+        phrase = "three independent"
+    elif option == "--bad-pin":
+        args[-1] = "TEST_DOUBLE_INVALID_PIN"
+        phrase = "lowercase SHA-256"
+    else:
+        args.extend((option, "TEST_DOUBLE_UNTRUSTED_PATH"))
+        phrase = "three independent"
+    assert_archive_rejection(rebuilt_archive_command(args), phrase)
+    assert not directory.exists()
+
+
+@pytest.mark.parametrize("pin", ["manifest", "index", "pcb"])
+def test_verify_rebuilt_cli_rejects_an_independent_pin_mismatch(sealed_rebuilt_archive_test_double, pin):
+    directory, manifest_pin, pins, _ = sealed_rebuilt_archive_test_double
+    bad = "0" * 64
+    if pin == "manifest":
+        manifest_pin = bad
+    else:
+        pins[{"index": probe.INDEX, "pcb": probe.PCB}[pin]] = bad
+    assert_archive_rejection(rebuilt_archive_command(rebuilt_archive_options(directory, manifest_pin, pins)),
+                             "independent pin")
+
+
+def test_verify_rebuilt_hashes_manifest_before_decode_or_other_reads(tmp_path, monkeypatch):
+    manifest = tmp_path / probe.REBUILT_MANIFEST
+    manifest.write_bytes(b"not JSON or a legitimate archive")
+    read = probe.bounded_local_bytes
+
+    def manifest_only(path, limit, label):
+        assert path == manifest
+        return read(path, limit, label)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A manifest without a matching pin must not reach decoding, directory scan or dependencies")
+
+    monkeypatch.setattr(probe, "bounded_local_bytes", manifest_only)
+    monkeypatch.setattr(probe, "decode", forbidden)
+    monkeypatch.setattr(probe, "rebuilt_archive_roles", forbidden)
+    monkeypatch.setattr(probe, "rebuilt_dependencies", forbidden)
+    with pytest.raises(probe.RebuiltCaptureError, match="manifest does not match the independent pin"):
+        probe.verify_rebuilt(tmp_path, "a" * 64, {probe.INDEX: "b" * 64, probe.PCB: "c" * 64})
+
+
+@pytest.mark.parametrize("mutation", [
+    "extra_field", "omit_field", "duplicate_field", "format", "source_role", "uuid", "selection",
+    "manual", "coverage", "reads_boolean", "reads_float", "strict_integer", "before", "after",
+    "source_role_extra", "source_type", "missing_stage", "stage_order", "unopened", "after_first",
+    "after_second", "closed", "pcb_all_stable", "flag_integer", "flag_false", "revision",
+    "input_sha256", "raw_sha256", "layout", "fill", "parent",
+])
+def test_verify_rebuilt_semantics_of_a_test_double_manifest(
+    sealed_rebuilt_archive_test_double, capsys, mutation,
+):
+    directory, _, pins, _ = sealed_rebuilt_archive_test_double
+    path = directory / probe.REBUILT_MANIFEST
+    meta = json.loads(path.read_bytes())
+    stages = meta["source_sha256"]
+    wrong_hash = "0" * 64
+    plain = {
+        "extra_field": ("extra", True), "format": ("format", "d02-a-rebuilt-capture/2"),
+        "source_role": ("relative_pcb", "TEST_DOUBLE_FOREIGN_PCB"), "uuid": ("pcb_uuid", "bad"),
+        "selection": ("selection_sha256", wrong_hash), "manual": ("manual_status", "ACCEPTED"),
+        "coverage": ("plane_coverage", "CONTINUOUS"), "reads_boolean": ("equal_reads", True),
+        "reads_float": ("equal_reads", 2.0), "strict_integer": ("strict_native_numbers", 1),
+        "source_type": ("source_sha256", []), "flag_integer": ("index_changed_on_activation", 1),
+        "flag_false": ("index_changed_on_activation", False), "revision": ("revision", wrong_hash),
+        "input_sha256": ("input_sha256", wrong_hash), "raw_sha256": ("raw_sha256", wrong_hash),
+        "layout": ("layout_sha256", wrong_hash), "fill": ("fill_sha256", wrong_hash),
+    }
+    if mutation in plain:
+        key, val = plain[mutation]
+        meta[key] = val
+    elif mutation == "omit_field":
+        del meta["witness_file_sha256"]
+    elif mutation in ("before", "after"):
+        meta["original_sha256"][mutation][probe.INDEX] = wrong_hash
+    elif mutation == "source_role_extra":
+        stages["closed"]["decoy"] = wrong_hash
+    elif mutation == "missing_stage":
+        del stages["after_second"]
+    elif mutation == "stage_order":
+        stages["after_first"] = stages.pop("after_first")
+    elif mutation in ("unopened", "after_first", "after_second", "closed"):
+        stages[mutation][probe.INDEX] = wrong_hash
+    elif mutation == "pcb_all_stable":
+        for stage in probe.STABLE_STAGES:
+            stages[stage][probe.PCB] = wrong_hash
+    elif mutation == "parent":
+        meta["pour_parent"]["layer"] = 2
+    encoded = json.dumps(meta).encode()
+    if mutation == "duplicate_field":
+        encoded = encoded.replace(b'{"format":', b'{"format":"duplicate","format":', 1)
+    path.write_bytes(encoded)
+    # Intentionally pin the malformed test manifest here, independent of the
+    # actual fixture seal, to exercise the semantic gates behind the byte hash.
+    with pytest.raises(probe.RebuiltCaptureError) as rejected:
+        probe.verify_rebuilt(directory, sha(encoded), pins)
+    assert "TEST_DOUBLE" not in str(rejected.value)
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mutate", [
+    "same_name_index", "same_name_pcb", "two_indexes", "two_pcbs", "missing_raw", "missing_witness",
+    "bad_witness_digest", "hardlinked_witness", "non_regular_raw", "oversize_manifest", "oversize_witness",
+    "temporary_marker", "legacy_marker",
+])
+def test_verify_rebuilt_checks_roles_bounds_and_byte_digests(sealed_rebuilt_archive_test_double, capsys, mutate):
+    directory, manifest_pin, pins, _ = sealed_rebuilt_archive_test_double
+    index = directory / probe.NAME / probe.INDEX
+    pcb = directory / probe.NAME / probe.PCB
+    raw, witness = (directory / name for name in ("raw.json", "copper-witness.json"))
+    if mutate in ("same_name_index", "same_name_pcb"):
+        path = index if mutate == "same_name_index" else pcb
+        path.write_bytes(path.read_bytes() + b"\n")
+    elif mutate == "two_indexes":
+        index.with_name("TEST_DOUBLE_DUPLICATE.EPRJ3").write_bytes(index.read_bytes())
+    elif mutate == "two_pcbs":
+        pcb.with_name("TEST_DOUBLE_DUPLICATE.epcb2").write_bytes(pcb.read_bytes())
+    elif mutate == "missing_raw":
+        raw.unlink()
+    elif mutate == "missing_witness":
+        witness.unlink()
+    elif mutate == "bad_witness_digest":
+        witness.write_bytes(witness.read_bytes() + b"\n")
+    elif mutate == "hardlinked_witness":
+        os.link(witness, witness.with_name("TEST_DOUBLE_HARD_LINK"))
+    elif mutate == "non_regular_raw":
+        raw.unlink()
+        raw.mkdir()
+    elif mutate in ("temporary_marker", "legacy_marker"):
+        marker = ".capture-rebuilt.tmp" if mutate == "temporary_marker" else "capture.json"
+        (directory / marker).write_bytes(b"TEST_DOUBLE_CONFLICTING_ROLE")
+    else:
+        name = probe.REBUILT_MANIFEST if mutate == "oversize_manifest" else witness.name
+        (directory / name).write_bytes(b"x" * (probe.REBUILT_ARCHIVE_LIMITS[name] + 1))
+    with pytest.raises(probe.RebuiltCaptureError) as rejected:
+        probe.verify_rebuilt(directory, manifest_pin, pins)
+    assert "TEST_DOUBLE" not in str(rejected.value)
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mutate,phase", [
+    ("malformed_witness", "RawBoard and copper witness"),
+    ("missing_witness_binding", "RawBoard and copper witness"),
+    ("foreign_pcb_binding", "strict D01 witness verification"),
+    ("hidden_precision", "exact serialization"),
+    ("equivalent_spelling", "exact serialization"),
+    ("raw_hidden_precision", "exact serialization"),
+    ("reversed_ports", "capture identity mismatch"),
+    ("line_geometry", "projection differs"),
+    ("changed_consistent_input_sha", "fixed projection input digest mismatch"),
+])
+def test_verify_rebuilt_rejects_resealed_or_cross_archive_capture_content(
+    sealed_rebuilt_archive_test_double, capsys, mutate, phase,
+):
+    directory, original_pin, pins, _ = sealed_rebuilt_archive_test_double
+    manifest = directory / probe.REBUILT_MANIFEST
+    raw_path, witness_path = (directory / name for name in ("raw.json", "copper-witness.json"))
+    meta = json.loads(manifest.read_bytes())
+    raw_bytes, witness_bytes = (path.read_bytes() for path in (raw_path, witness_path))
+    _, _, _, copper = probe.rebuilt_dependencies()
+    raw = loads(RawBoard, raw_bytes)
+    witness = copper.loads(witness_bytes)
+    if mutate == "malformed_witness":
+        witness_bytes += b"TEST_DOUBLE_MALFORMED"
+    elif mutate == "missing_witness_binding":
+        document = json.loads(witness_bytes)
+        del document["raw_sha256"]
+        witness_bytes = json.dumps(document).encode()
+    elif mutate == "foreign_pcb_binding":
+        witness_bytes = (copper.dumps(replace(witness, pcb_sha256="0" * 64)) + "\n").encode()
+    elif mutate in ("hidden_precision", "equivalent_spelling"):
+        added = b"00000000000001" if mutate == "hidden_precision" else b"0"
+        assert b"273.37204724" in witness_bytes
+        witness_bytes = witness_bytes.replace(b"273.37204724", b"273.37204724" + added, 1)
+        assert copper.loads(witness_bytes) == witness  # K02 alone loses the spelling/extra decimal.
+    elif mutate == "raw_hidden_precision":
+        assert b"196.9" in raw_bytes
+        raw_bytes = raw_bytes.replace(b"196.9", b"196.900000000000000001", 1)
+        assert loads(RawBoard, raw_bytes) == raw
+    else:
+        if mutate == "reversed_ports":
+            pair = raw.selection.pair
+            raw = replace(raw, selection=replace(raw.selection, pair=replace(
+                pair, p=replace(pair.p, from_pad=pair.p.to_pad, to_pad=pair.p.from_pad),
+                n=replace(pair.n, from_pad=pair.n.to_pad, to_pad=pair.n.from_pad),
+            )))
+        elif mutate == "line_geometry":
+            line, *rest = raw.lines
+            raw = replace(raw, lines=(replace(line, width=line.width + 0.125), *rest))
+        else:
+            raw = replace(raw, input_sha256="0" * 64)
+        if mutate != "changed_consistent_input_sha":
+            raw = replace(raw, input_sha256=probe.a_input_digest(raw, revision=raw.revision))
+        raw_sha = copper.raw_sha256(raw)
+        meta.update(input_sha256=raw.input_sha256, raw_sha256=raw_sha)
+        raw_bytes = (dumps(raw) + "\n").encode()
+        witness_bytes = (copper.dumps(replace(witness, raw_sha256=raw_sha, input_sha256=raw.input_sha256))
+                         + "\n").encode()
+    raw_path.write_bytes(raw_bytes)
+    witness_path.write_bytes(witness_bytes)
+    meta.update(raw_file_sha256=sha(raw_bytes), witness_file_sha256=sha(witness_bytes))
+    manifest_bytes = (json.dumps(meta, indent=2) + "\n").encode()
+    manifest.write_bytes(manifest_bytes)
+
+    options = rebuilt_archive_options(directory, original_pin, pins)
+    if mutate == "hidden_precision":
+        assert_archive_rejection(rebuilt_archive_command(options), "manifest does not match the independent pin")
+        assert_archive_rejection(rebuilt_archive_command(rebuilt_archive_options(directory, sha(manifest_bytes), pins)),
+                                 phase)
+    else:
+        with pytest.raises(probe.RebuiltCaptureError, match="manifest does not match the independent pin"):
+            probe.verify_rebuilt(directory, original_pin, pins)
+        with pytest.raises(probe.RebuiltCaptureError, match=phase):
+            probe.verify_rebuilt(directory, sha(manifest_bytes), pins)
+    assert not capsys.readouterr().out
+
+
+def test_verify_rebuilt_does_not_fall_back_when_strict_dependency_is_missing(
+    sealed_rebuilt_archive_test_double, monkeypatch, capsys,
+):
+    from jlceda_sipi.adapters import jlceda
+
+    directory, manifest_pin, pins, _ = sealed_rebuilt_archive_test_double
+    monkeypatch.delattr(jlceda, "verify_copper_source")
+    with pytest.raises(probe.RebuiltCaptureError, match="merged B01 verifier and strict D01 copper API"):
+        probe.verify_rebuilt(directory, manifest_pin, pins)
+    assert not capsys.readouterr().out
+
+
+def test_verify_rebuilt_requires_the_verified_instance(sealed_rebuilt_archive_test_double, monkeypatch, capsys):
+    from jlceda_sipi.adapters import jlceda
+
+    directory, manifest_pin, pins, _ = sealed_rebuilt_archive_test_double
+    verify = jlceda.verify_copper_source
+
+    def substituted_test_verifier(
+        content, raw, *, pcb_uuid, pcb_sha256, raw_sha256, expected, require_exact_numbers,
+    ):
+        assert require_exact_numbers is True
+        return replace(verify(content, raw, pcb_uuid=pcb_uuid, pcb_sha256=pcb_sha256, raw_sha256=raw_sha256,
+                              expected=expected, require_exact_numbers=require_exact_numbers))
+
+    monkeypatch.setattr(jlceda, "verify_copper_source", substituted_test_verifier)
+    with pytest.raises(probe.RebuiltCaptureError, match="did not verify the supplied rebuilt A witness"):
+        probe.verify_rebuilt(directory, manifest_pin, pins)
+    assert not capsys.readouterr().out
