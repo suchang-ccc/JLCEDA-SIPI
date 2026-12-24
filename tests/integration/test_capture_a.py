@@ -1700,11 +1700,13 @@ def sealed_native_observation_test_double(
 
     for pad in raw.pads:
         selected(pad.endpoint.replace(".", "-"), pad.id, "Pad", 1, net=pad.net,
-                 num=pad.endpoint.split(".")[1], center=dict(zip("xy", pad.center)))
+                 num=pad.endpoint.split(".")[1], center=dict(zip("xy", pad.center)), parentId=pad.id[:16])
     for line in raw.lines:
+        start = tuple(round(v, 1) for v in line.start)
+        end = tuple(round(v, 1) for v in line.end)
         selected(line.net[-1] + "-line", line.id, "Track", 1, net=line.net, width=5,
-                 start=dict(zip("xy", (round(v, 1) for v in line.start))),
-                 end=dict(zip("xy", (round(v, 1) for v in line.end))))
+                 start=dict(zip("xy", start)), end=dict(zip("xy", end)),
+                 startX=start[0], startY=start[1], endX=end[0], endY=end[1])
     selected("board-outline", "a2258925a361fcac", "Polygon", 11,
              pathString=[[0, 0, "L", 0, 393.7008, 2755.9055, 393.7008, 2755.9055, 0, 0, 0]])
     reading("08-after-save-verification", {
@@ -1833,16 +1835,20 @@ def test_verify_rebuilt_native_observation_rejects_bad_custody(sealed_native_obs
     ("decimal-tail", "native copper differs"),
     ("decimal-kind", "native copper differs"),
     ("selected-pad", "selection identity mismatch"),
+    ("pad-parent", "pad parent identity mismatch"),
     ("line-direction", "directed line readings mismatch"),
+    ("line-alias", "directed line readings mismatch"),
     ("outline", "board outline differs"),
+    ("outline-bool", "board outline coordinates"),
 ])
 def test_verify_rebuilt_native_observation_rejects_resealed_editor_readings(
     sealed_native_observation_test_double, case, error,
 ):
     sample = sealed_native_observation_test_double
     roles = {"pcb": "08-after-save-verification", "region-flag": "08-after-save-verification",
-             "selected-pad": "06-selection-J1-1", "line-direction": "06-selection-P-line",
-             "outline": "06-selection-board-outline"}
+             "selected-pad": "06-selection-J1-1", "pad-parent": "06-selection-J1-1",
+             "line-direction": "06-selection-P-line", "line-alias": "06-selection-P-line",
+             "outline": "06-selection-board-outline", "outline-bool": "06-selection-board-outline"}
     path = sample.reading_dir / (roles.get(case, "09-poured-after-save") + ".json")
     data = json.loads(path.read_bytes())
     value = data["value"]
@@ -1856,11 +1862,17 @@ def test_verify_rebuilt_native_observation_rejects_resealed_editor_readings(
         value["fillRecordFlags"][0]["fill"] = 1
     elif case == "selected-pad":
         value["selectedParameters"][0]["globalIndex"] = "TEST_DOUBLE_WRONG_PAD"
+    elif case == "pad-parent":
+        value["selectedParameters"][0]["parentId"] = "TEST_DOUBLE_WRONG_COMPONENT"
     elif case == "line-direction":
         item = value["selectedParameters"][0]
         item["start"], item["end"] = item["end"], item["start"]
+    elif case == "line-alias":
+        value["selectedParameters"][0]["startX"] = 12.345
     elif case == "outline":
         value["selectedParameters"][0]["pathString"][0] = [0, 0, "L", 0, 3, 5, 3, 5, 0, 0, 0]
+    elif case == "outline-bool":
+        value["selectedParameters"][0]["pathString"][0][0] = False
     elif case == "decimal-kind":
         value["poured"][0]["fills"][0]["lineWidth"] = 0.0
     else:
@@ -1931,3 +1943,24 @@ def test_native_observation_preserves_inclusive_g01_thresholds(
                                        fields, pad_ids, extents)
     assert result["status"] == status
     assert result["conflicts"] == ([key] if status == "MISMATCH" else [])
+
+
+@pytest.mark.parametrize("unit,raw_value,status", [
+    ("mm", "0.1370000000000000000000000000000000", "REVIEW_REQUIRED"),
+    ("mm", "0.1370000000000000000000000000000001", "MISMATCH"),
+    ("mil", "5.0000000000000000000000000000000001", "MISMATCH"),
+])
+def test_native_observation_does_not_round_away_conflicting_raw_digits(
+    sealed_native_observation_test_double, unit, raw_value, status,
+):
+    sample = sealed_native_observation_test_double
+    sample.rows["P_WIDTH"][1:] = ["0.137" if unit == "mm" else "0.127", raw_value, unit]
+    (sample.root / probe.OBSERVATION_FORM).write_bytes(native_form_test_double(sample.rows))
+    seal_pin = seal_observation_test_double(sample.root, sample.pins)
+    proc = rebuilt_archive_command(native_observation_options(sample, seal_pin=seal_pin))
+    assert proc.returncode == (2 if status == "MISMATCH" else 0) and not proc.stderr
+    report = json.loads(proc.stdout)
+    comparison = report["rebuilt_observation_comparison"]
+    assert comparison["status"] == status
+    assert comparison["conflicts"] == (["P_WIDTH"] if status == "MISMATCH" else [])
+    assert report["manual_status"] == "PENDING" and report["plane_coverage"] == "UNKNOWN"

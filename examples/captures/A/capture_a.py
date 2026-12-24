@@ -3,7 +3,7 @@
 import argparse
 import csv
 from dataclasses import replace
-from decimal import Decimal, DecimalException, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation, localcontext
 from hashlib import sha256
 from inspect import Parameter, signature
 from io import BytesIO, StringIO
@@ -82,6 +82,7 @@ SEALED_FILES_HEADER = "[SEALED FILES]"
 SEALED_SOURCES_HEADER = "[ASSOCIATED PROJECT FILES - hashes fixed at seal time; raw project not handed back]"
 SEAL_ENTRY = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*)")
 OBSERVED_DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)")
+OBSERVED_DECIMAL_MAX_CHARS = 64
 
 # Activate only the public document in a newly created headless copy. All
 # subsequent data collection is through D01's fixed, read-only adapter.
@@ -1020,6 +1021,7 @@ def rebuilt_observation_fields(raw, witness, pcb_bytes, reading):
 
     active, = same_session("09-poured-after-save")["poured"]
     records = active["fills"]
+
     def same_flags(record, region):
         return (record["id"] == region.id and record["fill"] is region.fill
                 and exact_observed_native(record["lineWidth"], region.strokeWidth))
@@ -1042,6 +1044,9 @@ def rebuilt_observation_fields(raw, witness, pcb_bytes, reading):
                         and str(item["layerId"]) == layer, "Rebuilt observation selection identity mismatch")
         return item
 
+    def reading_matches(value, expected):
+        return type(value) in (int, Decimal) and value == expected
+
     pads = {}
     lines = {line.net: line for line in raw.lines}
     by_endpoint = {pad.endpoint: pad for pad in raw.pads}
@@ -1049,17 +1054,25 @@ def rebuilt_observation_fields(raw, witness, pcb_bytes, reading):
         track = lines[leg.net]
         item = selection(name + "-line", track.id, "Track", track.layer)
         rebuilt_require(raw.coordinates_unit == "mil" and item["net"] == track.net
-                        and item["width"] == Decimal(str(track.width))
-                        and all(item[side][axis] == round(Decimal(str(value)), 1)
-                                for side, point in (("start", track.start), ("end", track.end))
-                                for axis, value in zip(("x", "y"), point)),
+                        and reading_matches(item["width"], Decimal(str(track.width))),
                         "Rebuilt observation directed line readings mismatch")
+        for side, point in (("start", track.start), ("end", track.end)):
+            for axis, value in zip(("x", "y"), point, strict=True):
+                target = round(Decimal(str(value)), 1)
+                alias = side + axis.upper()
+                rebuilt_require(reading_matches(item[side][axis], target)
+                                and (alias not in item or reading_matches(item[alias], target)),
+                                "Rebuilt observation directed line readings mismatch")
         for port, endpoint in (("TX", leg.from_pad), ("RX", leg.to_pad)):
             pad = by_endpoint[endpoint]
             item = selection(endpoint.replace(".", "-"), pad.id, "Pad", pad.layers[0])
+            # This fixed A/4.1.128 instance ID concatenates the 16-character
+            # component ID with the 16-character footprint pad ID.
+            rebuilt_require(re.fullmatch(r"[0-9a-f]{32}", pad.id) and item.get("parentId") == pad.id[:16],
+                            "Rebuilt observation pad parent identity mismatch")
             rebuilt_require(item["net"] == pad.net and item["num"] == endpoint.split(".")[1]
-                            and tuple(item["center"][key] for key in ("x", "y"))
-                            == tuple(Decimal(str(v)) for v in pad.center),
+                            and all(reading_matches(item["center"][axis], Decimal(str(v)))
+                                    for axis, v in zip(("x", "y"), pad.center, strict=True)),
                             "Rebuilt observation pad coordinates or network mismatch")
             pads[f"{name}_{port}_PAD"] = pad.id
 
@@ -1069,6 +1082,9 @@ def rebuilt_observation_fields(raw, witness, pcb_bytes, reading):
                               if kind == "POLY" and item.get("polyType") == "BOARD_OUTLINE")
     outline_item = selection("board-outline", outline_id, "Polygon", str(outline["layerId"]))
     observed_outline, = outline_item["pathString"]
+    rebuilt_require(type(observed_outline) is list and len(observed_outline) == 11
+                    and all(type(v) in (int, Decimal) for v in observed_outline[:2] + observed_outline[3:]),
+                    "Invalid rebuilt observation board outline coordinates")
     bounds = rectangle(outline["path"])
     rebuilt_require(rectangle(observed_outline) == [round(Decimal(str(v)), 4) for v in bounds],
                     "Rebuilt observation board outline differs from the saved PCB")
@@ -1084,6 +1100,33 @@ def rebuilt_observation_fields(raw, witness, pcb_bytes, reading):
     return fields, pads, native_extents
 
 
+def rebuilt_number_delta(key, unit, value, native, raw_unit, target, native_extents):
+    # Cover the entire span of two bounded decimal literals plus the unit
+    # factor. The default context can erase a raw digit past the G01 limit.
+    with localcontext(prec=2 * OBSERVED_DECIMAL_MAX_CHARS + 8):
+        delta = abs(value - target)
+        if key in native_extents:
+            # Round the original displayed path coordinate, not the CSV's
+            # mm reading, to the native precision used by this observation profile.
+            exact = Decimal(str(native_extents[key]))
+            agrees = (native in (exact, round(exact, 8)) and delta <= FILL_DISPLAY_HALF_STEP_MM
+                      and abs(value - native * NATIVE_FILL_SCALE_MM) <= FILL_DISPLAY_HALF_STEP_MM)
+        elif key.startswith("BOARD_"):
+            agrees = (native == round(target / LENGTH_TO_MM["mil"], 4)
+                      and delta <= FILL_DISPLAY_HALF_STEP_MM
+                      and abs(value - native * LENGTH_TO_MM["mil"]) <= FILL_DISPLAY_HALF_STEP_MM)
+        else:
+            converted = native * LENGTH_TO_MM[raw_unit] if unit == "mm" else native
+            if key.startswith(("P_TX_", "P_RX_", "N_TX_", "N_RX_")) or key in ("PAD_X", "PAD_Y"):
+                # The fixed A projection exposes only a 0.1 mil grid for pads.
+                step = LENGTH_TO_MM["mil"]
+                agrees = (round(value / step, 1) == target / step
+                          and round(converted / step, 1) == target / step)
+            else:
+                agrees = value == converted and delta <= MAX_ERROR_MM.get(key, Decimal(0))
+    return delta, agrees
+
+
 def compare_rebuilt_form(text, fields, pads, native_extents):
     """Only this A observation format; not --manual or the legacy y-down SVG form."""
     scope = {"CHECK_X_MIN": 4, "CHECK_X_MAX": 66, "CHECK_Y_MIN": 4, "CHECK_Y_MAX": 6}
@@ -1097,7 +1140,7 @@ def compare_rebuilt_form(text, fields, pads, native_extents):
     seen, missing, mismatch, deltas = set(), set(), set(), {}
 
     def number(value):
-        rebuilt_require(len(value) <= 64 and OBSERVED_DECIMAL.fullmatch(value),
+        rebuilt_require(len(value) <= OBSERVED_DECIMAL_MAX_CHARS and OBSERVED_DECIMAL.fullmatch(value),
                         "Invalid rebuilt observation decimal")
         return Decimal(value)
 
@@ -1133,28 +1176,9 @@ def compare_rebuilt_form(text, fields, pads, native_extents):
                 mismatch.add(key)
         else:
             value, native = number(observed), number(original)
-            delta = abs(value - target)
+            delta, agrees = rebuilt_number_delta(key, unit, value, native, raw_unit, target, native_extents)
             if key not in scope:
                 deltas[key] = str(delta)
-            if key in native_extents:
-                # Round the original displayed path coordinate, not the CSV's
-                # mm reading, to the native precision used by this observation profile.
-                exact = Decimal(str(native_extents[key]))
-                agrees = (native in (exact, round(exact, 8)) and delta <= FILL_DISPLAY_HALF_STEP_MM
-                          and abs(value - native * NATIVE_FILL_SCALE_MM) <= FILL_DISPLAY_HALF_STEP_MM)
-            elif key.startswith("BOARD_"):
-                agrees = (native == round(target / LENGTH_TO_MM["mil"], 4)
-                          and delta <= FILL_DISPLAY_HALF_STEP_MM
-                          and abs(value - native * LENGTH_TO_MM["mil"]) <= FILL_DISPLAY_HALF_STEP_MM)
-            else:
-                converted = native * LENGTH_TO_MM[raw_unit] if unit == "mm" else native
-                if key.startswith(("P_TX_", "P_RX_", "N_TX_", "N_RX_")) or key in ("PAD_X", "PAD_Y"):
-                    # The fixed A projection exposes only a 0.1 mil grid for pads.
-                    step = LENGTH_TO_MM["mil"]
-                    agrees = (round(value / step, 1) == target / step
-                              and round(converted / step, 1) == target / step)
-                else:
-                    agrees = value == converted and delta <= MAX_ERROR_MM.get(key, Decimal(0))
             if not agrees:
                 mismatch.add(key)
     missing.update(expected.keys() - seen)
