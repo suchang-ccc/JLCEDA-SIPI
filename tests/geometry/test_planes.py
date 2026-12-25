@@ -9,8 +9,9 @@ import sys
 import pytest
 
 from jlceda_sipi.contracts import (
-    Diagnostic, Diagnostics, Pair, Polygon, PortLeg, RawBoard, RawLayer, RawLine, RawPad,
-    RawPour, Selection, Snapshot, Stage, dumps, loads, to_document, validate_business,
+    Diagnostic, Diagnostics, Pair, Polygon, PortLeg, RawArc, RawBoard, RawLayer, RawLine,
+    RawPad, RawPour, RawVia, Selection, Snapshot, Stage, dumps, loads, to_document,
+    validate_business,
 )
 from jlceda_sipi.geometry import normalize
 
@@ -571,6 +572,8 @@ def test_capture_warning_cannot_hide_a_reference_conflict_by_pointing_elsewhere(
     ("/pours/1", ("pour-remote",)),
     ("/pours/1/fill_status", ("remote", "pour-remote")),
     ("/layers/0/id", ("remote",)),
+    ("/layers/0/id", ("top",)),
+    ("/layers/0", ("top", "remote")),
 ])
 @pytest.mark.parametrize("candidate", [False, True])
 @needs_geometry
@@ -580,6 +583,78 @@ def test_capture_warning_consistently_scoped_to_another_layer_is_not_a_local_blo
     snap = _snapshot(_run(raw, return_band_m=_DECLARED_RECTANGLE, **options))
     assert snap.segments[0].plane == ("user-confirmed" if candidate else "verified")
     assert snap.pair == raw.selection.pair
+
+
+@pytest.mark.parametrize(("path", "key", "remote_change"), [
+    pytest.param("/layers/0/id", "ref", {"parent_id": "ref"}, id="layer-vs-foreign-parent"),
+    pytest.param("/layers/0/id", "ref", {"id": "ref"}, id="layer-vs-foreign-pour"),
+    pytest.param("/layers/0/id", "d", {"parent_id": "d"}, id="dielectric-vs-foreign-parent"),
+    pytest.param("/pours", "ref", {"parent_id": "ref"}, id="collection-collision"),
+    pytest.param("/pours/1/fill_status", "ref", {"parent_id": "ref"}, id="pour-row-collision"),
+    pytest.param("/layers/0/id", '["LAYER_FILL","ref"]',
+                 {"parent_id": '["LAYER_FILL","ref"]'}, id="contradictory-native-parent"),
+    pytest.param("/pours", "remote", {"parent_id": '["LAYER_FILL","ref"]'},
+                 id="pour-id-with-contradictory-parent"),
+    pytest.param("/pours/1/fill_status", "remote", {"parent_id": '["LAYER_FILL","top"'},
+                 id="pour-id-with-malformed-parent"),
+    pytest.param("/pours", "top", {}, id="bare-layer-id-cannot-locate-a-pour"),
+])
+@pytest.mark.parametrize("candidate", [False, True])
+@needs_geometry
+def test_capture_warning_requires_unambiguous_layer_and_pour_identity(path, key, remote_change, candidate):
+    raw = _board_with_capture_warning(path, (key,), candidate=candidate)
+    local, remote = raw.pours
+    raw = loads(RawBoard, dumps(replace(raw, pours=(local, replace(remote, **remote_change)))))
+    options = {"confirmed_planes": _attest(raw)} if candidate else {}
+    result = _run(raw, return_band_m=_DECLARED_RECTANGLE, **options)
+    _issue(result, "UNKNOWN_PLANE", ids=("copper", key))
+    assert raw.diagnostics.items[0] in result.items
+    assert len([i for i in result.items if i.code == "UNKNOWN_PLANE" and i.blocking]) == 2
+    if candidate:
+        _issue(result, "INVALID_PLANE_CONFIRMATION")
+
+
+@needs_geometry
+def test_capture_warning_can_use_another_layer_id_without_any_pour_on_that_layer():
+    raw = _board_with_capture_warning("/layers/0/id", ("top",))
+    raw = loads(RawBoard, dumps(replace(raw, pours=raw.pours[:1])))
+    assert _snapshot(_run(raw)).segments[0].plane == "verified"
+
+
+@needs_geometry
+def test_capture_warning_same_layer_alias_does_not_create_cross_layer_ambiguity():
+    raw = _board_with_capture_warning("/layers/0/id", ("top", "remote"))
+    local, remote = raw.pours
+    raw = loads(RawBoard, dumps(replace(raw, pours=(local, replace(remote, parent_id="top")))))
+    assert _snapshot(_run(raw)).segments[0].plane == "verified"
+
+
+@pytest.mark.parametrize(("group", "alias"), [
+    ("pads", RawPad("alias", "X.1", "GND", ("ref",), (0, 2))),
+    ("lines", RawLine("alias", "GND", "ref", (0, 2), (3, 2), 0.2, False)),
+    ("arcs", RawArc("alias", "GND", "ref", (0, 2), (2, 2), (1, 2),
+                   clockwise=False, width=0.2, locked=False)),
+    ("vias", RawVia("alias", "GND", "top", "ref", (0, 2), drill=0.1, diameter=0.2, locked=False)),
+])
+@needs_geometry
+def test_capture_warning_parent_alias_cannot_hide_a_primitive_on_the_reference(group, alias):
+    raw = _board_with_capture_warning("/pours/1/fill_status", (alias.id,))
+    local, remote = raw.pours
+    raw = loads(RawBoard, dumps(replace(raw, pours=(local, replace(remote, parent_id=alias.id)),
+                                       **{group: (*getattr(raw, group), alias)})))
+    _issue(_run(raw), "UNKNOWN_PLANE", ids=("copper", alias.id))
+
+
+@needs_geometry
+def test_capture_warning_layer_id_on_one_stripline_reference_does_not_block_the_other():
+    raw = _stripline()
+    warning = Diagnostic(Stage.CAPTURE, "UNKNOWN_FRESHNESS", "/layers/0/id",
+                         "Synthetic upper layer warning", False, ("11",))
+    raw = loads(RawBoard, dumps(replace(raw, diagnostics=Diagnostics((warning,)))))
+    result = _run(raw)
+    _issue(result, "UNKNOWN_PLANE", ids=("upper", "11"))
+    assert warning in result.items
+    assert len([i for i in result.items if i.blocking]) == 1
 
 
 @pytest.mark.parametrize("code", [

@@ -86,15 +86,17 @@ def _kind(pour):
     return "POURED"
 
 
-def _other_layer_warning(raw, issue, layer, owners):
+def _other_layer_warning(raw, issue, layer, owners, pour_ids):
     """Exclude a copper warning only when its IDs and location agree on the scope."""
     ids = issue.primitive_ids
-    # A region absent from v1 RawPour, an ambiguous ID, or no ID does not
-    # establish that this warning concerns only a different physical layer.
-    if not ids or any(owners.get(key) in (None, layer) for key in ids):
+    # No ID, an unrecognized ID, or conflicting owners cannot prove scope.
+    owner = owners.get(ids[0]) if ids else None
+    if owner is None or owner == layer or any(owners.get(key) != owner for key in ids):
         return False
     if issue.path == "/pours":
-        return True  # D01 collection-level diagnostics are scoped by ID.
+        # A bare layer ID is valid for /layers/<index> but does not locate a
+        # native region or parent in D01's collection-level pour warnings.
+        return all(key in pour_ids for key in ids)
 
     # Check a row-level pointer as independent evidence. Never interpret a
     # negative, noncanonical or unbounded index as a Python array subscript.
@@ -110,17 +112,17 @@ def _other_layer_warning(raw, issue, layer, owners):
         return False
     row = rows[index]
     if group == "pours":
-        return row.layer != layer and all(key in (row.id, row.parent_id) for key in ids)
-    return row.kind == "copper" and row.id != layer and all(owners[key] == row.id for key in ids)
+        return row.layer == owner and all(key in (row.id, row.parent_id) for key in ids)
+    return row.kind == "copper" and row.id == owner and all(key == owner or key in pour_ids for key in ids)
 
 
-def _capture_conflicts(raw, layer, owners):
+def _capture_conflicts(raw, layer, owners, pour_ids):
     """Return IDs, or () for an unscoped warning; None means no conflict."""
     conflicts = []
     found = False
     for issue in raw.diagnostics.items:
         if (issue.stage == Stage.CAPTURE and issue.code in _UNRESOLVED_CAPTURE
-                and not _other_layer_warning(raw, issue, layer, owners)):
+                and not _other_layer_warning(raw, issue, layer, owners, pour_ids)):
             found = True
             conflicts.extend(issue.primitive_ids)
     return tuple(dict.fromkeys(conflicts)) if found else None
@@ -139,28 +141,49 @@ def _prepare_plane(raw, layer_index, net, confirmation, raw_sha256, axes, shp, i
     layer = raw.layers[layer_index].id
     rows = []
     parent_scopes = defaultdict(set)
-    owners = {}
+    # v1 layer IDs, primitive IDs and parent IDs need not be disjoint. Only
+    # /layers rows and valid pours can support a scope; other primitives can
+    # contradict it. None records a conflict permanently, regardless of order.
+    owners = {row.id: row.id for row in raw.layers}
+    pour_ids = set()
+
+    def record_owner(key, owner):
+        if owners.setdefault(key, owner) != owner:
+            owners[key] = None
+
+    for group in (raw.lines, raw.arcs):
+        for item in group:
+            record_owner(item.id, item.layer)
+    for pad in raw.pads:
+        record_owner(pad.id, pad.layers[0] if len(pad.layers) == 1 else None)
+    for via in raw.vias:
+        record_owner(via.id, None)  # A spanning via cannot attest to a single layer.
+
     for i, pour in enumerate(raw.pours):
         parent_scopes[pour.parent_id].add((pour.layer, pour.net))
-        for key in (pour.id, pour.parent_id):
-            if owners.setdefault(key, pour.layer) != pour.layer:
-                owners[key] = None  # not uniquely attributable to one layer
-        if pour.layer != layer:
-            continue
         try:
             kind = _kind(pour)
         except ValueError as exc:
-            issues.append(_issue("INVALID_LAYER_FILL", f"/pours/{i}/parent_id", str(exc),
-                                 pour.id, pour.parent_id))
+            # Even outside the current reference, a bad native identity
+            # cannot be used to dismiss a relevant capture warning.
+            record_owner(pour.id, None)
+            record_owner(pour.parent_id, None)
+            if pour.layer == layer:
+                issues.append(_issue("INVALID_LAYER_FILL", f"/pours/{i}/parent_id", str(exc),
+                                     pour.id, pour.parent_id))
             continue
-        rows.append(_Fill(i, pour, kind))
+        for key in (pour.id, pour.parent_id):
+            record_owner(key, pour.layer)
+            pour_ids.add(key)
+        if pour.layer == layer:
+            rows.append(_Fill(i, pour, kind))
     for row in rows:
         if row.kind == "POURED" and len(parent_scopes[row.pour.parent_id]) != 1:
             issues.append(_issue("AMBIGUOUS_FILL_PARENT", row.path + "/parent_id",
                                  "The same POURED parent is associated with different layers or nets",
                                  row.pour.id, row.pour.parent_id))
 
-    capture_ids = _capture_conflicts(raw, layer, owners)
+    capture_ids = _capture_conflicts(raw, layer, owners, pour_ids)
     observed = tuple(row for row in rows if row.pour.net == net and row.pour.fill_status == "known")
     unresolved = tuple(row for row in rows if row.pour.fill_status == "unknown" or not row.pour.fills)
     confirmed = None
