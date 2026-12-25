@@ -614,6 +614,58 @@ def test_capture_warning_requires_unambiguous_layer_and_pour_identity(path, key,
         _issue(result, "INVALID_PLANE_CONFIRMATION")
 
 
+@pytest.mark.parametrize(("path", "key"), [
+    pytest.param("/pours", '["LAYER_FILL","ref"]', id="native-reference-key"),
+    pytest.param("/layers/0/id", '["LAYER_FILL","ref"]', id="layer-path-vs-native-key"),
+    pytest.param("/pours/1/fill_status", '["LAYER_FILL","ref"]', id="row-path-vs-native-key"),
+    pytest.param("/pours", '["LAYER_FILL","top"]', id="ordinary-row-is-not-native-parent"),
+    pytest.param("/pours", '["LAYER_FILL","top"', id="malformed-native-key"),
+    pytest.param("/pours", r'["LAYER_F\u0049LL","top"', id="escaped-malformed-native-key"),
+    pytest.param("/pours", '["LAYER_FILL",true]', id="non-layer-native-key"),
+])
+@pytest.mark.parametrize("candidate", [False, True])
+@needs_geometry
+def test_capture_warning_native_layer_key_cannot_be_shadowed_by_ordinary_pour_id(path, key, candidate):
+    raw = _board_with_capture_warning(path, (key,), code="UNKNOWN_PLANE", candidate=candidate)
+    local, remote = raw.pours
+    raw = loads(RawBoard, dumps(replace(raw, pours=(local, replace(remote, id=key)))))
+    options = {"confirmed_planes": _attest(raw)} if candidate else {}
+    result = _run(raw, return_band_m=_DECLARED_RECTANGLE, **options)
+    _issue(result, "UNKNOWN_PLANE", ids=("copper", key))
+    assert raw.diagnostics.items[0] in result.items
+    if candidate:
+        _issue(result, "INVALID_PLANE_CONFIRMATION")
+
+
+@pytest.mark.parametrize("candidate", [False, True])
+@needs_geometry
+def test_capture_warning_native_key_bound_to_another_layer_parent_is_local_to_that_layer(candidate):
+    key = '["LAYER_FILL","top"]'
+    raw = _board_with_capture_warning("/pours", (key,), code="UNKNOWN_PLANE", candidate=candidate)
+    local, remote = raw.pours
+    raw = loads(RawBoard, dumps(replace(raw, pours=(local, replace(remote, parent_id=key)))))
+    options = {"confirmed_planes": _attest(raw)} if candidate else {}
+    snapshot = _snapshot(_run(raw, return_band_m=_DECLARED_RECTANGLE, **options))
+    assert snapshot.segments[0].plane == ("user-confirmed" if candidate else "verified")
+
+
+@needs_geometry
+def test_capture_warning_native_key_without_its_own_row_still_blocks_stripline_with_an_alias():
+    key = '["LAYER_FILL",13]'
+    raw = _stripline()
+    upper, lower = raw.pours
+    warning = Diagnostic(Stage.CAPTURE, "UNKNOWN_PLANE", "/pours",
+                         "Inner layer polarity and freshness unverified", False, (key,))
+    raw = replace(raw, pours=(upper, replace(lower, parent_id="independent-positive-lower")),
+                  diagnostics=Diagnostics((warning,)))
+    alias = _pour(key, layer="12", net="PWR")
+    for specimen in (raw, replace(raw, pours=(*raw.pours, alias))):
+        result = _run(loads(RawBoard, dumps(specimen)))
+        _issue(result, "UNKNOWN_PLANE", ids=("upper", key))
+        _issue(result, "UNKNOWN_PLANE", ids=("lower", key))
+        assert warning in result.items
+
+
 @needs_geometry
 def test_capture_warning_can_use_another_layer_id_without_any_pour_on_that_layer():
     raw = _board_with_capture_warning("/layers/0/id", ("top",))

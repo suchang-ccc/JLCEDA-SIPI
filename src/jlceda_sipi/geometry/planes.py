@@ -69,30 +69,58 @@ class _Plane:
         return f"{self.layer}:{self.net}"
 
 
+def _layer_fill_layer(key):
+    """Get the layer encoded by a native key, or None for an ordinary ID."""
+    text = key.lstrip()
+    if not text.startswith("["):
+        return None
+    try:
+        fields = json.loads(text)
+    except (ValueError, RecursionError):
+        # Check the tag even if a later token is broken, including a JSON-
+        # escaped spelling. If the first token cannot be read, the array-like
+        # key is also not safe to use to exclude a warning.
+        try:
+            tag, _ = json.JSONDecoder().raw_decode(text[1:].lstrip())
+        except (ValueError, RecursionError):
+            raise ValueError("Unreadable array identity") from None
+        if tag == "LAYER_FILL":
+            raise ValueError("Malformed LAYER_FILL identity") from None
+        return None
+    if not fields or fields[0] != "LAYER_FILL":
+        return None
+    if len(fields) != 2 or type(fields[1]) not in (int, str):
+        raise ValueError("Malformed LAYER_FILL identity")
+    return str(fields[1])
+
+
 def _kind(pour):
     # D01 preserves the native ["LAYER_FILL", <layer>] key as parent_id.
     # This distinguishes provenance only: the tag never proves fill polarity.
-    try:
-        parent = json.loads(pour.parent_id) if pour.parent_id.lstrip().startswith("[") else None
-    except (ValueError, RecursionError):
-        parent = None
-        if pour.parent_id.lstrip().removeprefix("[").lstrip().startswith('"LAYER_FILL"'):
-            raise ValueError("Malformed LAYER_FILL parent identity") from None
-    if isinstance(parent, list) and parent and parent[0] == "LAYER_FILL":
-        if (len(parent) != 2 or type(parent[1]) not in (int, str)
-                or str(parent[1]) != pour.layer):
-            raise ValueError("LAYER_FILL parent does not identify this physical layer")
-        return "LAYER_FILL"
-    return "POURED"
+    layer = _layer_fill_layer(pour.parent_id)
+    if layer is None:
+        return "POURED"
+    if layer != pour.layer:
+        raise ValueError("LAYER_FILL parent does not identify this physical layer")
+    return "LAYER_FILL"
 
 
-def _other_layer_warning(raw, issue, layer, owners, pour_ids):
+def _other_layer_warning(raw, issue, layer, owners, pour_ids, native_parents):
     """Exclude a copper warning only when its IDs and location agree on the scope."""
     ids = issue.primitive_ids
     # No ID, an unrecognized ID, or conflicting owners cannot prove scope.
     owner = owners.get(ids[0]) if ids else None
     if owner is None or owner == layer or any(owners.get(key) != owner for key in ids):
         return False
+    # D01 may report a native layer key even when it produces no RawPour.
+    # A row ID (or another alias) with that spelling is not a native parent.
+    for key in ids:
+        try:
+            encoded_layer = _layer_fill_layer(key)
+        except ValueError:
+            return False
+        if encoded_layer is not None and (encoded_layer != owner or key not in native_parents):
+            return False
     if issue.path == "/pours":
         # A bare layer ID is valid for /layers/<index> but does not locate a
         # native region or parent in D01's collection-level pour warnings.
@@ -116,13 +144,13 @@ def _other_layer_warning(raw, issue, layer, owners, pour_ids):
     return row.kind == "copper" and row.id == owner and all(key == owner or key in pour_ids for key in ids)
 
 
-def _capture_conflicts(raw, layer, owners, pour_ids):
+def _capture_conflicts(raw, layer, owners, pour_ids, native_parents):
     """Return IDs, or () for an unscoped warning; None means no conflict."""
     conflicts = []
     found = False
     for issue in raw.diagnostics.items:
         if (issue.stage == Stage.CAPTURE and issue.code in _UNRESOLVED_CAPTURE
-                and not _other_layer_warning(raw, issue, layer, owners, pour_ids)):
+                and not _other_layer_warning(raw, issue, layer, owners, pour_ids, native_parents)):
             found = True
             conflicts.extend(issue.primitive_ids)
     return tuple(dict.fromkeys(conflicts)) if found else None
@@ -146,6 +174,7 @@ def _prepare_plane(raw, layer_index, net, confirmation, raw_sha256, axes, shp, i
     # contradict it. None records a conflict permanently, regardless of order.
     owners = {row.id: row.id for row in raw.layers}
     pour_ids = set()
+    native_parents = set()
 
     def record_owner(key, owner):
         if owners.setdefault(key, owner) != owner:
@@ -175,6 +204,8 @@ def _prepare_plane(raw, layer_index, net, confirmation, raw_sha256, axes, shp, i
         for key in (pour.id, pour.parent_id):
             record_owner(key, pour.layer)
             pour_ids.add(key)
+        if kind == "LAYER_FILL":
+            native_parents.add(pour.parent_id)
         if pour.layer == layer:
             rows.append(_Fill(i, pour, kind))
     for row in rows:
@@ -183,7 +214,7 @@ def _prepare_plane(raw, layer_index, net, confirmation, raw_sha256, axes, shp, i
                                  "The same POURED parent is associated with different layers or nets",
                                  row.pour.id, row.pour.parent_id))
 
-    capture_ids = _capture_conflicts(raw, layer, owners, pour_ids)
+    capture_ids = _capture_conflicts(raw, layer, owners, pour_ids, native_parents)
     observed = tuple(row for row in rows if row.pour.net == net and row.pour.fill_status == "known")
     unresolved = tuple(row for row in rows if row.pour.fill_status == "unknown" or not row.pour.fills)
     confirmed = None
