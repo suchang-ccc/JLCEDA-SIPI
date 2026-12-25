@@ -1644,12 +1644,13 @@ def test_verify_rebuilt_requires_the_verified_instance(sealed_rebuilt_archive_te
     assert not capsys.readouterr().out
 
 
-def native_form_test_double(rows):
+def native_form_test_double(rows, *, without_source=()):
     stream = StringIO(newline="")
     writer = csv.writer(stream)
     writer.writerow(("id", "unit", "design_nominal", "editor_observed", "raw_value", "raw_unit", "read_from"))
     for key, (unit, observed, original, raw_unit) in rows.items():
-        writer.writerow((key, unit, "", observed, original, raw_unit, "TEST_DOUBLE_PRIVATE_NOTE"))
+        writer.writerow((key, unit, "", observed, original, raw_unit,
+                         "" if key in without_source else "TEST_DOUBLE_PRIVATE_NOTE"))
     return stream.getvalue().encode("utf-8-sig")
 
 
@@ -1910,6 +1911,60 @@ def test_verify_rebuilt_native_observation_form_failure(
         assert report["plane_coverage"] == "UNKNOWN" and report["manual_status"] == "PENDING"
     else:
         assert_archive_rejection(result, status)
+
+
+@pytest.mark.parametrize("key,observed,raw,raw_unit,has_source,status", [
+    ("FILL_CONTINUITY", "discontinuous", "", "state", True, "MISMATCH"),
+    ("FILL_CONTINUITY", "未知", "discontinuous", "state", True, "MISMATCH"),
+    ("FILL_CONTINUITY", "discontinuous", "discontinuous", "state", False, "MISMATCH"),
+    ("P_WIDTH", "0.140", "", "mm", True, "MISMATCH"),
+    ("P_WIDTH", "", "0.1370000000000000000000000000000001", "mm", True, "MISMATCH"),
+    ("P_WIDTH", "0.128", "0.127", "mm", False, "MISMATCH"),
+    ("P_WIDTH", "0.140", "5", "", True, "MISMATCH"),
+    ("P_WIDTH", "0.127", "5", "", True, "INCOMPLETE"),
+    ("P_WIDTH", "", "0.137", "mm", True, "INCOMPLETE"),
+    ("N_RX_Y", "3.5", "", "mm", True, "MISMATCH"),
+    ("FILL_Y_MIN", "9.4365", "", "editor_internal_px_10mil", True, "MISMATCH"),
+    ("FILL_Y_MIN", "", "37.15157480", "editor_internal_px_10mil", True, "MISMATCH"),
+    ("BOARD_X", "", "3000", "mil", True, "MISMATCH"),
+    ("CHECK_X_MIN", "", "3", "mm", True, "MISMATCH"),
+])
+def test_native_observation_checks_known_values_on_incomplete_rows(
+    sealed_native_observation_test_double, key, observed, raw, raw_unit, has_source, status,
+):
+    sample = sealed_native_observation_test_double
+    sample.rows[key][1:] = [observed, raw, raw_unit]
+    csv_bytes = native_form_test_double(sample.rows, without_source=() if has_source else (key,))
+    (sample.root / probe.OBSERVATION_FORM).write_bytes(csv_bytes)
+    seal_pin = seal_observation_test_double(sample.root, sample.pins)
+    proc = rebuilt_archive_command(native_observation_options(sample, seal_pin=seal_pin))
+    assert proc.returncode == 2 and not proc.stderr and b"TEST_DOUBLE" not in proc.stdout
+    report = json.loads(proc.stdout)
+    comparison = report["rebuilt_observation_comparison"]
+    assert comparison["status"] == status and comparison["missing"] == [key]
+    assert comparison["conflicts"] == ([key] if status == "MISMATCH" else [])
+    if not observed or key == "FILL_CONTINUITY" or key.startswith("CHECK_"):
+        assert key not in comparison["absolute_deltas_in_form_units"]
+    assert report["manual_status"] == "PENDING" and report["plane_coverage"] == "UNKNOWN"
+    assert comparison["fill_continuity"] == "NOT_EVALUATED"
+
+
+@pytest.mark.parametrize("key,observed,raw,raw_unit,error", [
+    ("P_TX_PAD", "J2.1", "", "primitive_id", "pad identity mismatch"),
+    ("P_TX_PAD", "unknown", "c0de", "primitive_id", "pad identity mismatch"),
+    ("P_WIDTH", "NaN", "", "mm", "Invalid rebuilt observation decimal"),
+    ("P_WIDTH", "", "Infinity", "", "Invalid rebuilt observation decimal"),
+])
+def test_native_observation_rejects_malformed_provided_cells_in_partial_rows(
+    sealed_native_observation_test_double, key, observed, raw, raw_unit, error,
+):
+    sample = sealed_native_observation_test_double
+    sample.rows[key][1:] = [observed, raw, raw_unit]
+    (sample.root / probe.OBSERVATION_FORM).write_bytes(native_form_test_double(sample.rows))
+    seal_pin = seal_observation_test_double(sample.root, sample.pins)
+    proc = rebuilt_archive_command(native_observation_options(sample, seal_pin=seal_pin))
+    assert proc.returncode == 1
+    assert_archive_rejection(proc, error)
 
 
 @pytest.mark.parametrize("options", [

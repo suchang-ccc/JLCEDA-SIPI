@@ -1101,29 +1101,38 @@ def rebuilt_observation_fields(raw, witness, pcb_bytes, reading):
 
 
 def rebuilt_number_delta(key, unit, value, native, raw_unit, target, native_extents):
+    """Compare each available reading without inferring a missing raw unit."""
+    if not raw_unit:
+        native = None  # The caller has already checked any raw number's syntax.
     # Cover the entire span of two bounded decimal literals plus the unit
     # factor. The default context can erase a raw digit past the G01 limit.
     with localcontext(prec=2 * OBSERVED_DECIMAL_MAX_CHARS + 8):
-        delta = abs(value - target)
-        if key in native_extents:
-            # Round the original displayed path coordinate, not the CSV's
-            # mm reading, to the native precision used by this observation profile.
-            exact = Decimal(str(native_extents[key]))
-            agrees = (native in (exact, round(exact, 8)) and delta <= FILL_DISPLAY_HALF_STEP_MM
-                      and abs(value - native * NATIVE_FILL_SCALE_MM) <= FILL_DISPLAY_HALF_STEP_MM)
-        elif key.startswith("BOARD_"):
-            agrees = (native == round(target / LENGTH_TO_MM["mil"], 4)
-                      and delta <= FILL_DISPLAY_HALF_STEP_MM
-                      and abs(value - native * LENGTH_TO_MM["mil"]) <= FILL_DISPLAY_HALF_STEP_MM)
+        delta = None if value is None else abs(value - target)
+        if key in native_extents or key.startswith("BOARD_"):
+            if key in native_extents:
+                # This observation profile can display path coordinates at
+                # eight native decimal places without rounding the mm reading.
+                exact = Decimal(str(native_extents[key]))
+                expected_native = (exact, round(exact, 8))
+                scale = NATIVE_FILL_SCALE_MM
+            else:
+                scale = LENGTH_TO_MM["mil"]
+                expected_native = (round(target / scale, 4),)
+            agrees = ((delta is None or delta <= FILL_DISPLAY_HALF_STEP_MM)
+                      and (native is None or native in expected_native)
+                      and (value is None or native is None
+                           or abs(value - native * scale) <= FILL_DISPLAY_HALF_STEP_MM))
         else:
-            converted = native * LENGTH_TO_MM[raw_unit] if unit == "mm" else native
+            converted = native * LENGTH_TO_MM[raw_unit] if native is not None and unit == "mm" else native
             if key.startswith(("P_TX_", "P_RX_", "N_TX_", "N_RX_")) or key in ("PAD_X", "PAD_Y"):
                 # The fixed A projection exposes only a 0.1 mil grid for pads.
                 step = LENGTH_TO_MM["mil"]
-                agrees = (round(value / step, 1) == target / step
-                          and round(converted / step, 1) == target / step)
+                agrees = all(v is None or round(v / step, 1) == target / step for v in (value, converted))
             else:
-                agrees = value == converted and delta <= MAX_ERROR_MM.get(key, Decimal(0))
+                tolerance = MAX_ERROR_MM.get(key, Decimal(0))
+                agrees = ((delta is None or delta <= tolerance)
+                          and (converted is None or abs(converted - target) <= tolerance)
+                          and (value is None or converted is None or value == converted))
     return delta, agrees
 
 
@@ -1144,13 +1153,18 @@ def compare_rebuilt_form(text, fields, pads, native_extents):
                         "Invalid rebuilt observation decimal")
         return Decimal(value)
 
+    def reading_or_none(value):
+        value = value.strip()
+        return None if value.lower() in UNKNOWN_OBSERVATION else value
+
     for row in rows:
         key = row["id"]
         rebuilt_require(key in expected and key not in seen and None not in row and None not in row.values()
                         and row["unit"] == units.get(key, "mm") and not row["design_nominal"].strip(),
                         "Invalid rebuilt observation CSV row")
         seen.add(key)
-        observed, original, raw_unit = (row[k].strip() for k in ("editor_observed", "raw_value", "raw_unit"))
+        observed, original = (reading_or_none(row[k]) for k in ("editor_observed", "raw_value"))
+        raw_unit = row["raw_unit"].strip()
         unit = row["unit"]
         if key in pads:
             raw_units = {"primitive_id"}
@@ -1163,21 +1177,19 @@ def compare_rebuilt_form(text, fields, pads, native_extents):
         else:
             raw_units = set(LENGTH_TO_MM) if unit == "mm" else {unit}
         rebuilt_require(not raw_unit or raw_unit in raw_units, "Unsupported rebuilt observation raw unit")
-        if (observed.lower() in UNKNOWN_OBSERVATION or original.lower() in UNKNOWN_OBSERVATION
-                or not raw_unit or not row["read_from"].strip()):
+        if observed is None or original is None or not raw_unit or not row["read_from"].strip():
             missing.add(key)
-            continue
         target = expected[key]
         if key in pads:
-            rebuilt_require(observed == target and original == pads[key],
+            rebuilt_require(observed in (None, target) and original in (None, pads[key]),
                             "Rebuilt observation CSV pad identity mismatch")
         elif isinstance(target, str):
-            if observed != target or original != target:
+            if observed not in (None, target) or original not in (None, target):
                 mismatch.add(key)
         else:
-            value, native = number(observed), number(original)
+            value, native = (None if item is None else number(item) for item in (observed, original))
             delta, agrees = rebuilt_number_delta(key, unit, value, native, raw_unit, target, native_extents)
-            if key not in scope:
+            if delta is not None and key not in scope:
                 deltas[key] = str(delta)
             if not agrees:
                 mismatch.add(key)

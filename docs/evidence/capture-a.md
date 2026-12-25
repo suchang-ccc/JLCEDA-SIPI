@@ -79,7 +79,7 @@ uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.p
 
 原表不改写，`design_nominal` 须留空。焊盘栏以 `editor_observed` 的端点和 `raw_value` 的完整 `primitive_id` 分别校验，并核对同一观察会话的选中记录、父组件、P/N、层和 TX→RX；不接受面板短 ID，走线若同时记录成对坐标和分量，两者必须一致，板框坐标不得用布尔值。核对同版 PCB UUID、L2/GND 父覆铜及所有有序原生区域的 ID、类型、描边和完整路径（含 ARC、数值类型与小数精度）。该原表的覆铜范围只接受 `editor_internal_px_10mil`：固定 A 比较假设为右正 X、上正 Y、`0.254 mm/原生单位`，与旧 `px(10mil)` SVG 的向下 Y 分开，不作轴向或极性标定。焊盘读取只在该版已知的 0.1 mil 显示网格上比较；外缘显示舍入与 G01 长度、线宽、边距门槛分开，后者不把十进制超限尾数舍入为相符。回流矩形是指定范围，连续性是观察者填写项，不由本程序证实。
 
-不传新选项时，`--verify-rebuilt` 原输出不变。传入后，`rebuilt_observation_comparison` 无程序可见冲突也仅为 `REVIEW_REQUIRED`（退出 0）；读数缺项 `INCOMPLETE` 或读数冲突 `MISMATCH` 时退出 2。坏结构、摘要或身份不符退出 1，无 stdout、无回退。只输出固定状态、字段标识和差值，不回显原始表、绝对路径或会话。`manual_comparison=NOT_PROVIDED`、`manual_status=PENDING`、`plane_coverage=UNKNOWN`，比例／轴向／极性／新鲜度仍为 `UNVERIFIED`。这是同版编辑器辅助观察，不是独立人工读数、有效实铜证据或签核；不生成快照，不改变 D04/K04/K05 或 K02 v1 契约。项目测试只使用具名合成观察替身，实际回件保留在本机。
+不传新选项时，`--verify-rebuilt` 原输出不变。传入后，完整且无程序可见冲突也仅为 `REVIEW_REQUIRED`（退出 0）；读数缺项 `INCOMPLETE` 或读数冲突 `MISMATCH` 时退出 2。逐项校验已填值，不因同一行缺原读数、单位或来源而忽略已知冲突，也不补值或猜单位。若同时有冲突和缺项（包括同一字段），返回 `MISMATCH` 并保留两份列表。已填写的非法数字、错误焊盘身份或其他坏结构，以及摘要错误，仍退出 1，无 stdout、无回退。只输出固定状态、字段标识和确有显示读数的差值，不回显原始表、绝对路径或会话。`manual_comparison=NOT_PROVIDED`、`manual_status=PENDING`、`plane_coverage=UNKNOWN`，比例／轴向／极性／新鲜度仍为 `UNVERIFIED`。这是同版编辑器辅助观察，不是独立人工读数、有效实铜证据或签核；不生成快照，不改变 D04/K04/K05 或 K02 v1 契约。项目测试只使用具名合成观察替身，实际回件保留在本机。
 
 ## 实采结果
 
