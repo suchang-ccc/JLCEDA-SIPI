@@ -666,6 +666,58 @@ def test_capture_warning_native_key_without_its_own_row_still_blocks_stripline_w
         assert warning in result.items
 
 
+@pytest.mark.parametrize("alias", ["no-alias", "ordinary-parent", "native-child"])
+@needs_geometry
+def test_capture_warning_unlinked_region_blocks_both_references_with_complete_warning_set(alias):
+    raw = _stripline()
+    key = '["LAYER_FILL",12]'
+    unlinked = "conflicting-region"
+    ordinary_parent = unlinked if alias == "ordinary-parent" else "ordinary-parent"
+    linked = unlinked if alias == "native-child" else "linked-region"
+    remote = (
+        _pour("remote-ordinary", parent=ordinary_parent, layer="12", net="PWR", status="unknown", fills=()),
+        _pour(linked, parent=key, layer="12", net="PWR", status="unknown", fills=()),
+    )
+    # Match D01's collection warnings when a native region on layer 13
+    # cannot be projected under the layer 12 parent. The warning survives
+    # even if its unprojected region ID happens to match a projected ID.
+    warnings = tuple(Diagnostic(Stage.CAPTURE, code, "/pours", "Synthetic collection warning", False, (id_,))
+                     for code, id_ in (("UNKNOWN_FRESHNESS", "remote-ordinary"), ("UNKNOWN_PLANE", key),
+                                       ("UNVERIFIED_FILL_GEOMETRY", linked), ("AMBIGUOUS_FILL", unlinked)))
+    raw = loads(RawBoard, dumps(replace(raw, pours=(*raw.pours, *remote), diagnostics=Diagnostics(warnings))))
+    result = _run(raw)
+    _issue(result, "UNKNOWN_PLANE", ids=("upper", unlinked))
+    _issue(result, "UNKNOWN_PLANE", ids=("lower", unlinked))
+    assert all(warning in result.items for warning in warnings)
+
+
+@pytest.mark.parametrize(("code", "id_", "remote_change"), [
+    pytest.param("AMBIGUOUS_FILL", "remote", {}, id="unbound-region-same-as-row"),
+    pytest.param("UNVERIFIED_FILL_GEOMETRY", "pour-remote", {}, id="geometry-same-as-ordinary-parent"),
+    pytest.param("UNVERIFIED_FILL_GEOMETRY", "remote", {"parent_id": '["LAYER_FILL","top"]'},
+                 id="geometry-same-as-native-child"),
+    pytest.param("UNKNOWN_FRESHNESS", "pour-remote", {}, id="freshness-needs-ordinary-row-id"),
+    pytest.param("UNKNOWN_FRESHNESS", "remote", {"parent_id": '["LAYER_FILL","top"]'},
+                 id="freshness-is-not-native-child-evidence"),
+    pytest.param("UNKNOWN_PLANE", "remote", {}, id="unknown-plane-needs-native-parent"),
+    pytest.param("PLANE_GAP", "remote", {}, id="gap-needs-row-scope"),
+])
+@pytest.mark.parametrize("candidate", [False, True])
+@needs_geometry
+def test_capture_warning_collection_requires_a_projected_identity_of_the_right_kind(
+    code, id_, remote_change, candidate,
+):
+    raw = _board_with_capture_warning("/pours", (id_,), code=code, candidate=candidate)
+    local, remote = raw.pours
+    raw = loads(RawBoard, dumps(replace(raw, pours=(local, replace(remote, **remote_change)))))
+    options = {"confirmed_planes": _attest(raw)} if candidate else {}
+    result = _run(raw, **options)
+    _issue(result, "UNKNOWN_PLANE", ids=("copper", id_))
+    assert raw.diagnostics.items[0] in result.items
+    if candidate:
+        _issue(result, "INVALID_PLANE_CONFIRMATION")
+
+
 @needs_geometry
 def test_capture_warning_can_use_another_layer_id_without_any_pour_on_that_layer():
     raw = _board_with_capture_warning("/layers/0/id", ("top",))
@@ -745,7 +797,7 @@ def test_capture_warning_stripline_checks_each_plane_without_losing_contradictor
 
 @needs_geometry
 def test_capture_warning_needs_an_unambiguous_layer_even_for_a_shared_parent():
-    raw = _board_with_capture_warning("/pours", ("pour-remote",))
+    raw = _board_with_capture_warning("/pours/1", ("pour-remote",))
     extra = _pour("tile", parent="pour-remote", layer="top", net="PWR")
     _snapshot(_run(replace(raw, pours=(*raw.pours, extra))))
 
