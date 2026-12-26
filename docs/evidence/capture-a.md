@@ -81,6 +81,14 @@ uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.p
 
 不传新选项时，`--verify-rebuilt` 原输出不变。传入后，完整且无程序可见冲突也仅为 `REVIEW_REQUIRED`（退出 0）；读数缺项 `INCOMPLETE` 或读数冲突 `MISMATCH` 时退出 2。逐项校验已填值，不因同一行缺原读数、单位或来源而忽略已知冲突，也不补值或猜单位。若同时有冲突和缺项（包括同一字段），返回 `MISMATCH` 并保留两份列表。已填写的非法数字、错误焊盘身份或其他坏结构，以及摘要错误，仍退出 1，无 stdout、无回退。只输出固定状态、字段标识和确有显示读数的差值，不回显原始表、绝对路径或会话。`manual_comparison=NOT_PROVIDED`、`manual_status=PENDING`、`plane_coverage=UNKNOWN`，比例／轴向／极性／新鲜度仍为 `UNVERIFIED`。这是同版编辑器辅助观察，不是独立人工读数、有效实铜证据或签核；不生成快照，不改变 D04/K04/K05 或 K02 v1 契约。项目测试只使用具名合成观察替身，实际回件保留在本机。
 
+#### 显式预检观察记录的覆铜顺序
+
+只在上述四锁命令末尾追加 `--check-pour-sequence`。不追加时不核下面三项、不依赖时间戳，原有两种离线模式行为不变。追加后还要按同一封存清单逐份核 `review-evidence/readings/` 中的 `01-state.json`（≤256 KiB）、`06-selection-pour-before.json`、`07-poured-after-rebuild-unsaved.json`（各 ≤64 KiB），并复用已经锁定的 `08-after-save-verification.json` 和 `09-poured-after-save.json`。只读，不取得源工程或运行记录描述中的路径、脚本或图片。
+
+这五份记录必须声称同一会话，带时区的 `observed_at_local` / `recorded_at_local` 按实际时间值排列：每段记录时间不得早于其观察时间，下一段观察须晚于上一段记录，且均不得晚于封存清单唯一的 `sealed_at_local`。缺时区、混档、顺序倒置或重叠都阻断。内容核对冷态无实铺/内电层填充且图元清单对应指定 A、确有选中的 L2/GND 父边框、保存前后为同一父覆铜与同一有序的 `Poured` 记录。父边框按该版显示精度与保存件对照，不是实铜；完整记录中的原生 `strictSource` 按数字类型、十进制值及路径顺序对照 08 的身份/标志与双采附证，展示用 `source` 也不得与原生路径矛盾。展示中心和事件描述不证明物理位置、操作或时间真实性。
+
+顺序相符只额外给出 `rebuilt_pour_sequence.status=RECORDS_CONSISTENT`，仍按原表判断退出 0 或 2；顺序或结构失败退出 1、无 stdout，不降级到旧核对。程序不回显各阶段的时间、会话、路径或原始读数。这个相符状态不验证实际重铺或保存动作、记录新鲜度、观察者独立性、实铜或 G01；`PENDING` / `UNKNOWN` / `UNVERIFIED` 保持。合成用例可用 `python -I -B -m pytest -q tests/integration/test_capture_a.py -k pour_sequence` 离线复跑，不是现场验收。
+
 ## 实采结果
 
 | 检查项 | 本机观测 / 计算 | 证据与限制 |

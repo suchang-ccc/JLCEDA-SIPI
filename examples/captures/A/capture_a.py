@@ -3,6 +3,7 @@
 import argparse
 import csv
 from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal, DecimalException, InvalidOperation, localcontext
 from hashlib import sha256
 from inspect import Parameter, signature
@@ -78,6 +79,14 @@ NATIVE_FILL_SCALE_MM = Decimal("0.254")  # fixed A/4.1.128 comparison hypothesis
 OBSERVATION_FORM = "manual-observation-v1.csv"
 OBSERVATION_SEAL = "review-evidence/observation-seal.txt"
 OBSERVATION_READINGS = "review-evidence/readings"
+POUR_SEQUENCE_ROLES = (
+    "01-state", "06-selection-pour-before", "07-poured-after-rebuild-unsaved",
+    "08-after-save-verification", "09-poured-after-save",
+)
+OBSERVATION_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 SEALED_FILES_HEADER = "[SEALED FILES]"
 SEALED_SOURCES_HEADER = "[ASSOCIATED PROJECT FILES - hashes fixed at seal time; raw project not handed back]"
 SEAL_ENTRY = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*)")
@@ -949,7 +958,17 @@ def read_verified_rebuilt(directory, manifest_pin, pins):
         raise RebuiltCaptureError(f"Rebuilt A verification stopped at {phase}; no fallback") from None
 
 
-def observation_seal(directory, seal_pin, pins):
+def observation_timestamp(value):
+    error = "Invalid rebuilt pour sequence timestamp or timezone"
+    rebuilt_require(type(value) is str and OBSERVATION_TIMESTAMP.fullmatch(value)
+                    and not value.endswith("-00:00"), error)
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        raise RebuiltCaptureError(error) from None
+
+
+def observation_seal(directory, seal_pin, pins, *, check_pour_sequence=False):
     data = bounded_local_bytes(directory / OBSERVATION_SEAL, 32 * 1024, "Rebuilt observation seal")
     rebuilt_require(sha256(data).hexdigest() == seal_pin,
                     "Rebuilt observation seal does not match the independent pin")
@@ -983,7 +1002,14 @@ def observation_seal(directory, seal_pin, pins):
     rebuilt_require(sources == {f"{NAME}/{name}": value for name, value in pins.items()}
                     and not ({role.casefold() for role in files} & {role.casefold() for role in sources}),
                     "Rebuilt observation seal is not for the same saved index and PCB")
-    return files
+    sealed_at = None
+    if check_pour_sequence:
+        times = [line for line in lines[1:start]
+                 if line.partition(":")[0].strip().casefold() == "sealed_at_local"]
+        rebuilt_require(len(times) == 1 and times[0].startswith("sealed_at_local: "),
+                        "Missing or ambiguous rebuilt pour sequence seal timestamp")
+        sealed_at = observation_timestamp(times[0].removeprefix("sealed_at_local: "))
+    return files, sealed_at
 
 
 def exact_observed_native(observed, native):
@@ -997,7 +1023,91 @@ def exact_observed_native(observed, native):
     return type(observed) is type(native) and observed == native
 
 
-def rebuilt_observation_fields(raw, witness, pcb_bytes, reading):
+def same_observation_json(left, right):
+    """Exact decoded JSON values, including native number kinds and list order."""
+    kind = type(left)
+    if kind is not type(right):
+        return False
+    if kind is dict:
+        return left.keys() == right.keys() and all(same_observation_json(left[k], right[k]) for k in left)
+    if kind is list:
+        return len(left) == len(right) and all(same_observation_json(a, b) for a, b in zip(left, right))
+    if kind is Decimal:
+        return left == right and left.is_signed() == right.is_signed()
+    return left == right
+
+
+def verify_pour_sequence(reading, seal_time, session, raw, pour, board_state):
+    """Check a sealed B01 record sequence, without inferring an editor action."""
+    values = []
+    previous = None
+    for role in POUR_SEQUENCE_ROLES:
+        sample = reading(role)
+        rebuilt_require(sample["session_id"] == session, "Mixed rebuilt pour sequence sessions")
+        observed = observation_timestamp(sample.get("observed_at_local"))
+        recorded = observation_timestamp(sample.get("recorded_at_local"))
+        rebuilt_require((previous is None or previous < observed) and observed <= recorded <= seal_time,
+                        "Rebuilt pour sequence timestamps are out of order")
+        previous = recorded
+        values.append(sample["value"])
+    cold, selected, unsaved, _, after = values
+
+    def inventory(value, expected):
+        return (type(value) is list and all(type(ident) is str for ident in value)
+                and len(value) == len(expected) and set(value) == expected)
+
+    identities = {
+        "lineIds": {line.id for line in raw.lines},
+        "compIds": {key for kind, key in board_state if kind == "COMPONENT"},
+        "padIds": {pad.id for pad in raw.pads} | {key for kind, key in board_state if kind == "PAD"},
+        "pourIds": {pour.parent_id},
+    }
+    expected_counts = {"lines": 2, "components": 2, "pads": 5, "pours": 1, "fills": 0, "poured": 0}
+    rebuilt_require(same_observation_json(cold["counts"], expected_counts)
+                    and cold["poured"] == cold["fillIds"] == []
+                    and all(inventory(cold[key], ids) for key, ids in identities.items()),
+                    "Rebuilt pour sequence cold inventory differs from the fixed unfilled A")
+
+    border = board_state["POUR", pour.parent_id]
+    item, = selected["selectedParameters"]
+    polygon, = item["pathString"]
+    saved_polygon, = border["path"]
+    rebuilt_require(selected["selected"] is True and selected["selectionIds"] == [pour.parent_id]
+                    and selected["requestedId"] == item["globalIndex"] == pour.parent_id
+                    and item["pcbItemPrimitiveType"] == "Polygon" and item["type"] == "Copper Region"
+                    and type(item["layerId"]) is int and str(item["layerId"]) == pour.layer
+                    and item["net"] == pour.net and exact_observed_native(item["strokeWidth"], border["width"])
+                    and type(polygon) is list and len(polygon) == 11
+                    and all(type(v) in (int, Decimal) and v == round(v, 4) for v in polygon[:2] + polygon[3:])
+                    and rectangle(polygon) == [round(Decimal(str(v)), 4) for v in rectangle(saved_polygon)],
+                    "Rebuilt pour sequence does not show the selected saved A boundary")
+
+    rebuilt_require(same_observation_json(unsaved, after),
+                    "Rebuilt pour sequence saved and unsaved copper records differ")
+    parent, = unsaved["pours"]
+    rebuilt_require((parent["id"], parent["copperRegionId"], parent["net"], parent["name"],
+                     parent["type"], parent["fillMethod"]) ==
+                    (pour.parent_id, pour.id, pour.net, border["name"], "Pour", "solid")
+                    and type(parent["layer"]) is int and str(parent["layer"]) == pour.layer
+                    and parent["preserveSilos"] is False and type(parent["priority"]) is int
+                    and parent["priority"] == border["order"]
+                    and exact_observed_native(parent["lineWidth"], border["width"])
+                    and same_observation_json(parent["borderPath"]["polygon"], polygon)
+                    and unsaved["pouredPrimitiveIds"] == [pour.id] and unsaved["fillPrimitiveIds"] == [],
+                    "Rebuilt pour sequence parent or region inventory differs from the saved capture")
+    for fill in unsaved["poured"][0]["fills"]:
+        strict_source = fill["strictSource"]
+        # The display alias flattens single subpaths. Neither it nor the
+        # display center is a physical interpretation of the native records.
+        source = strict_source[0] if len(strict_source) == 1 else strict_source
+        center = fill.get("center")
+        rebuilt_require(same_observation_json(fill.get("source"), source)
+                        and type(center) is dict and center.keys() == {"x", "y"}
+                        and all(type(v) in (int, Decimal) for v in center.values()),
+                        "Rebuilt pour sequence has incomplete or conflicting displayed copper")
+
+
+def rebuilt_observation_fields(raw, witness, pcb_bytes, reading, *, sequence_seal_time=None):
     """Bind the sealed operator-side selections and all native regions to this capture."""
     after = reading("08-after-save-verification")
     session, saved = after["session_id"], after["value"]
@@ -1078,7 +1188,10 @@ def rebuilt_observation_fields(raw, witness, pcb_bytes, reading):
 
     states = {}
     documents(BytesIO(pcb_bytes), "Rebuilt observation PCB", state_records=states)
-    (outline_id, outline), = ((key, item) for (kind, key), item in states[UUID].items()
+    board_state = states[UUID]
+    if sequence_seal_time is not None:
+        verify_pour_sequence(reading, sequence_seal_time, session, raw, pour, board_state)
+    (outline_id, outline), = ((key, item) for (kind, key), item in board_state.items()
                               if kind == "POLY" and item.get("polyType") == "BOARD_OUTLINE")
     outline_item = selection("board-outline", outline_id, "Polygon", str(outline["layerId"]))
     observed_outline, = outline_item["pathString"]
@@ -1203,10 +1316,10 @@ def compare_rebuilt_form(text, fields, pads, native_extents):
     }
 
 
-def review_rebuilt_observation(directory, seal_pin, pins, raw, witness, pcb_bytes):
+def review_rebuilt_observation(directory, seal_pin, pins, raw, witness, pcb_bytes, *, check_pour_sequence=False):
     """Consume only bounded, hash-checked roles; no arbitrary seal-listed file is read."""
     try:
-        files = observation_seal(directory, seal_pin, pins)
+        files, sealed_at = observation_seal(directory, seal_pin, pins, check_pour_sequence=check_pour_sequence)
 
         def read(role, limit):
             rebuilt_require(role in files, "Missing sealed rebuilt observation role")
@@ -1214,11 +1327,18 @@ def review_rebuilt_observation(directory, seal_pin, pins, raw, witness, pcb_byte
             rebuilt_require(sha256(data).hexdigest() == files[role], "Rebuilt observation file digest mismatch")
             return data.decode("utf-8-sig")
 
+        readings = {}
+
         def reading(name):
-            return decode(read(f"{OBSERVATION_READINGS}/{name}.json", 64 * 1024), exact_decimals=True)
+            if name not in readings:
+                limit = (256 if name == "01-state" and check_pour_sequence else 64) * 1024
+                readings[name] = decode(read(f"{OBSERVATION_READINGS}/{name}.json", limit), exact_decimals=True)
+            return readings[name]
 
         text = read(OBSERVATION_FORM, EDITOR_OBSERVATION_MAX_BYTES)
-        fields, pads, native_extents = rebuilt_observation_fields(raw, witness, pcb_bytes, reading)
+        fields, pads, native_extents = rebuilt_observation_fields(
+            raw, witness, pcb_bytes, reading, sequence_seal_time=sealed_at,
+        )
         return compare_rebuilt_form(text, fields, pads, native_extents)
     except RebuiltCaptureError:
         raise
@@ -1227,7 +1347,9 @@ def review_rebuilt_observation(directory, seal_pin, pins, raw, witness, pcb_byte
         raise RebuiltCaptureError("Invalid rebuilt observation evidence; no fallback") from None
 
 
-def verify_rebuilt(directory, manifest_pin, pins, *, observation=None):
+def verify_rebuilt(directory, manifest_pin, pins, *, observation=None, check_pour_sequence=False):
+    rebuilt_require(not check_pour_sequence or observation is not None,
+                    "Use --check-pour-sequence with --verify-rebuilt and both observation options")
     raw, witness, pcb_bytes = read_verified_rebuilt(directory, manifest_pin, pins)
     report = {
         "status": "ARCHIVE_VERIFIED", "format": A_REBUILT_FORMAT,
@@ -1238,8 +1360,14 @@ def verify_rebuilt(directory, manifest_pin, pins, *, observation=None):
         print(json.dumps(report))
         return
     observation_dir, seal_pin = observation
-    comparison = review_rebuilt_observation(observation_dir, seal_pin, pins, raw, witness, pcb_bytes)
+    comparison = review_rebuilt_observation(
+        observation_dir, seal_pin, pins, raw, witness, pcb_bytes, check_pour_sequence=check_pour_sequence,
+    )
     report.update(manual_comparison={"status": "NOT_PROVIDED"}, rebuilt_observation_comparison=comparison)
+    if check_pour_sequence:
+        report["rebuilt_pour_sequence"] = {
+            "status": "RECORDS_CONSISTENT", "basis": "SEALED_OBSERVATIONS_AND_CAPTURE_ONLY",
+        }
     print(json.dumps(report, allow_nan=False))
     if comparison["status"] != "REVIEW_REQUIRED":
         raise SystemExit(2)
@@ -1262,11 +1390,17 @@ def main():
     parser.add_argument("--rebuilt-observation-dir", type=Path,
                         help="sealed auxiliary observation directory for --verify-rebuilt")
     parser.add_argument("--observation-seal-sha256", help="independently retained observation-seal.txt SHA-256")
+    parser.add_argument("--check-pour-sequence", action="store_true",
+                        help="also verify sealed pour-stage records; requires --verify-rebuilt and both observation options")
     try:
         args = parser.parse_args()
     except argparse.ArgumentError:
         parser.error("Invalid arguments (see --help)")
     observation = None
+    if args.check_pour_sequence:
+        rebuilt_require(args.verify_rebuilt is not None and args.rebuilt_observation_dir is not None
+                        and args.observation_seal_sha256 is not None,
+                        "Use --check-pour-sequence with --verify-rebuilt and both observation options")
     if args.rebuilt_observation_dir is not None or args.observation_seal_sha256 is not None:
         rebuilt_require(args.verify_rebuilt is not None and args.rebuilt_observation_dir is not None
                         and SHA256_HEX.fullmatch(args.observation_seal_sha256 or ""),
@@ -1279,7 +1413,8 @@ def main():
             args.rebuild_project, args.out, args.run, args.manual, args.editor_observation,
         )), "Use --verify-rebuilt with the three independent SHA-256 pins only")
         verify_rebuilt(args.verify_rebuilt, args.capture_sha256,
-                       {INDEX: args.rebuilt_index_sha256, PCB: args.rebuilt_pcb_sha256}, observation=observation)
+                       {INDEX: args.rebuilt_index_sha256, PCB: args.rebuilt_pcb_sha256}, observation=observation,
+                       check_pour_sequence=args.check_pour_sequence)
         return
     require(args.capture_sha256 is None, "--capture-sha256 requires --verify-rebuilt")
     rebuild_options = (args.rebuild_project, args.rebuilt_index_sha256, args.rebuilt_pcb_sha256)

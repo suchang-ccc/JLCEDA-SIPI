@@ -6,7 +6,7 @@ from dataclasses import replace
 from decimal import Decimal
 from hashlib import sha256
 from importlib.util import find_spec, module_from_spec, spec_from_file_location
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -1654,13 +1654,13 @@ def native_form_test_double(rows, *, without_source=()):
     return stream.getvalue().encode("utf-8-sig")
 
 
-def seal_observation_test_double(root, pins):
+def seal_observation_test_double(root, pins, *, sealed_at="2000-01-01T00:00:00+00:00"):
     manifest = root / probe.OBSERVATION_SEAL
     payloads = sorted(path for path in root.rglob("*") if path.is_file() and path != manifest)
     contents = [
         "B01 OBSERVATION SEAL",
         "observer_id: TEST_DOUBLE",
-        "sealed_at_local: 2000-01-01T00:00:00+00:00",
+        f"sealed_at_local: {sealed_at}",
         f"sealed_regular_files_count: {len(payloads)}",
         "", probe.SEALED_FILES_HEADER,
         *(f"{sha(path.read_bytes())}  {path.relative_to(root).as_posix()}" for path in payloads),
@@ -1749,6 +1749,294 @@ def native_observation_options(sample, *, seal_pin=None):
     return [*rebuilt_archive_options(sample.archive, sample.manifest_pin, sample.pins),
             "--rebuilt-observation-dir", str(sample.root),
             "--observation-seal-sha256", sample.seal_pin if seal_pin is None else seal_pin]
+
+
+def sequence_reading_test_double(sample, name, observation=None):
+    path = sample.reading_dir / (name + ".json")
+    if observation is None:
+        return json.loads(path.read_bytes())
+    path.write_text(json.dumps(observation), encoding="utf-8")
+
+
+@pytest.fixture
+def sealed_pour_sequence_test_double(sealed_native_observation_test_double, public_a):
+    """Fabricated stages derived from public A, not an observation or field sign-off."""
+    sample = sealed_native_observation_test_double
+    read = sequence_reading_test_double
+    raw, _ = public_a
+    saved, complete = (read(sample, role) for role in ("08-after-save-verification", "09-poured-after-save"))
+    pcb = (sample.archive / probe.NAME / probe.PCB).read_bytes()
+    records = {}
+    probe.documents(BytesIO(pcb), "TEST_DOUBLE", state_records=records)
+    board = records[probe.UUID]
+    poured, = complete["value"]["poured"]
+    parent_id = poured["pourPrimitiveId"]
+    border = board["POUR", parent_id]
+    polygon, = border["path"]
+    polygon = [round(v, 4) if type(v) is float else v for v in polygon]
+    # The display may enumerate the same axis-aligned border in reverse.
+    polygon = [*polygon[:3], *polygon[7:9], *polygon[5:7], *polygon[3:5], *polygon[9:]]
+    for fill in poured["fills"]:
+        paths = fill["strictSource"]
+        fill.update(source=deepcopy(paths[0] if len(paths) == 1 else paths), center={"x": 11.5, "y": 23.75})
+    complete["value"].update(
+        pours=[{"id": parent_id, "type": "Pour", "net": "GND", "layer": 2, "name": border["name"],
+                "fillMethod": "solid", "preserveSilos": False, "priority": 0, "lineWidth": border["width"],
+                "borderPath": {"polygon": polygon}, "copperRegionId": poured["id"]}],
+        pouredPrimitiveIds=[poured["id"]], fillPrimitiveIds=[],
+    )
+    stages = [
+        {"counts": {"lines": 2, "components": 2, "pads": 5, "pours": 1, "fills": 0, "poured": 0},
+         "lineIds": [line.id for line in raw.lines],
+         "compIds": [key for kind, key in board if kind == "COMPONENT"],
+         "padIds": [pad.id for pad in raw.pads] + [key for kind, key in board if kind == "PAD"],
+         "pourIds": [parent_id], "poured": [], "fillIds": []},
+        {"selected": True, "requestedId": parent_id, "selectionIds": [parent_id],
+         "selectedParameters": [{"globalIndex": parent_id, "pcbItemPrimitiveType": "Polygon",
+                                 "type": "Copper Region", "layerId": 2, "net": "GND",
+                                 "pathString": [polygon], "strokeWidth": border["width"]}]},
+        deepcopy(complete["value"]), saved["value"], complete["value"],
+    ]
+    for i, (role, value) in enumerate(zip(probe.POUR_SEQUENCE_ROLES, stages, strict=True)):
+        read(sample, role, {"session_id": saved["session_id"], "method": "TEST_DOUBLE_DESCRIPTION",
+                            "observed_at_local": f"2000-01-01T08:00:{i * 2:02d}.125+08:00",
+                            "recorded_at_local": f"2000-01-01T08:00:{i * 2 + 1:02d}.125+08:00",
+                            "value": value})
+    sample.sealed_at = "2000-01-01T00:00:10Z"  # Actual instants, not lexical timestamp order.
+
+    def reseal():
+        sample.seal_pin = seal_observation_test_double(sample.root, sample.pins, sealed_at=sample.sealed_at)
+
+    sample.reseal = reseal
+    reseal()
+    return sample
+
+
+def pour_sequence_options(sample):
+    return [*native_observation_options(sample), "--check-pour-sequence"]
+
+
+def test_rebuilt_pour_sequence_opt_in_adds_only_redacted_status(sealed_pour_sequence_test_double, monkeypatch, capsys):
+    sample = sealed_pour_sequence_test_double
+    paths = [p for root in (sample.root, sample.archive) for p in root.rglob("*") if p.is_file()]
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths}
+    old = rebuilt_archive_command(native_observation_options(sample))
+    now = rebuilt_archive_command(pour_sequence_options(sample))
+    assert old.returncode == now.returncode == 0 and not old.stderr and not now.stderr
+    for token in (b"TEST_DOUBLE", b"observed_at_local", b"recorded_at_local", b"strictSource", b"selectedParameters"):
+        assert token not in now.stdout
+    current = json.loads(now.stdout)
+    assert current.pop("rebuilt_pour_sequence") == {
+        "status": "RECORDS_CONSISTENT", "basis": "SEALED_OBSERVATIONS_AND_CAPTURE_ONLY",
+    }
+    assert current == json.loads(old.stdout)
+
+    opened = []
+    original_reader = probe.bounded_local_bytes
+    runner = run_rebuilt_archive_child
+
+    def bounded_read(path, limit, label):
+        assert path in before and path != sample.unused
+        opened.append(path)
+        return original_reader(path, limit, label)
+
+    def offline_subprocess(argv, **kwargs):
+        assert argv[:3] == ["git", "--no-lazy-fetch", "show"]
+        assert argv[3].startswith(f"{probe.B01}:examples/boards/A/")
+        return runner(argv, **kwargs)
+
+    monkeypatch.setattr(probe, "bounded_local_bytes", bounded_read)
+    monkeypatch.setattr(subprocess, "run", offline_subprocess)
+    monkeypatch.setattr(sys, "argv", ["capture_a.py", *pour_sequence_options(sample)])
+    probe.main()
+    assert json.loads(capsys.readouterr().out) == json.loads(now.stdout)
+    assert len(opened) == len(set(opened)) == len(paths) - 1
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths} == before
+
+
+@pytest.mark.parametrize("options", [
+    [],
+    ["--live"],
+    ["--verify-rebuilt", "TEST_DOUBLE_ARCHIVE"],
+    ["--verify-rebuilt", "TEST_DOUBLE_ARCHIVE", "--rebuilt-observation-dir", "TEST_DOUBLE_DIRECTORY"],
+])
+def test_rebuilt_pour_sequence_requires_both_observation_options_with_offline_mode(options):
+    assert_archive_rejection(
+        rebuilt_archive_command([*options, "--check-pour-sequence"]),
+        "Use --check-pour-sequence with --verify-rebuilt and both observation options",
+    )
+
+
+@pytest.mark.parametrize("role", probe.POUR_SEQUENCE_ROLES[:3])
+def test_rebuilt_pour_sequence_new_roles_are_required_only_when_requested(sealed_pour_sequence_test_double, role):
+    sample = sealed_pour_sequence_test_double
+    path = sample.reading_dir / (role + ".json")
+    path.write_bytes(path.read_bytes() + b"\n")
+    assert rebuilt_archive_command(native_observation_options(sample)).returncode == 0
+    assert_archive_rejection(rebuilt_archive_command(pour_sequence_options(sample)), "observation file digest mismatch")
+    path.unlink()
+    sample.reseal()
+    assert rebuilt_archive_command(native_observation_options(sample)).returncode == 0
+    assert_archive_rejection(rebuilt_archive_command(pour_sequence_options(sample)), "Missing sealed rebuilt observation role")
+
+
+@pytest.mark.parametrize("case,error", [
+    ("cold-session", "Mixed rebuilt pour sequence sessions"),
+    ("cold-already-poured", "cold inventory differs"),
+    ("cold-hidden-fill", "cold inventory differs"),
+    ("duplicate-pad", "cold inventory differs"),
+    ("cold-parent", "cold inventory differs"),
+    ("not-selected", "does not show the selected saved A boundary"),
+    ("wrong-net", "does not show the selected saved A boundary"),
+    ("wrong-layer", "does not show the selected saved A boundary"),
+    ("wrong-border-bounds", "does not show the selected saved A boundary"),
+    ("different-parent", "parent or region inventory differs"),
+    ("unexpected-fill-id", "parent or region inventory differs"),
+    ("border-order", "parent or region inventory differs"),
+    ("flag-change", "saved and unsaved copper records differ"),
+    ("strict-native-kind", "saved and unsaved copper records differ"),
+    ("strict-path-kind", "saved and unsaved copper records differ"),
+    ("strict-native-order", "saved and unsaved copper records differ"),
+    ("strict-decimal-tail", "saved and unsaved copper records differ"),
+    ("same-precision-loss", "native copper differs from the saved capture"),
+    ("conflicting-source", "incomplete or conflicting displayed copper"),
+    ("missing-center", "incomplete or conflicting displayed copper"),
+    ("bad-timezone", "timestamp or timezone"),
+    ("offset-overlap", "timestamps are out of order"),
+    ("recorded-before-observed", "timestamps are out of order"),
+    ("sealed-before-save", "timestamps are out of order"),
+    ("ambiguous-seal-time", "Missing or ambiguous rebuilt pour sequence seal timestamp"),
+])
+def test_rebuilt_pour_sequence_rejects_resealed_record_conflicts(sealed_pour_sequence_test_double, case, error):
+    sample = sealed_pour_sequence_test_double
+    cold, selection, unsaved, saved, after = probe.POUR_SEQUENCE_ROLES
+    roles = {
+        "cold-session": (cold,), "cold-already-poured": (cold,), "cold-hidden-fill": (cold,),
+        "duplicate-pad": (cold,), "cold-parent": (cold,), "not-selected": (selection,),
+        "wrong-net": (selection,), "wrong-layer": (selection,), "wrong-border-bounds": (selection,),
+        "different-parent": (unsaved, after), "unexpected-fill-id": (unsaved, after),
+        "border-order": (unsaved, after), "flag-change": (unsaved,), "strict-native-kind": (unsaved,),
+        "strict-path-kind": (unsaved,), "same-precision-loss": (unsaved, after),
+        "strict-native-order": (unsaved,), "strict-decimal-tail": (unsaved,), "bad-timezone": (cold,),
+        "offset-overlap": (saved,), "recorded-before-observed": (after,),
+        "conflicting-source": (unsaved, after), "missing-center": (unsaved, after),
+    }
+    if case == "sealed-before-save":
+        sample.sealed_at = "2000-01-01T00:00:05Z"
+    elif case == "ambiguous-seal-time":
+        sample.sealed_at += "\n SEALED_AT_LOCAL : 2000-01-01T00:00:11Z"
+    for role in roles.get(case, ()):
+        record = sequence_reading_test_double(sample, role)
+        value = record["value"]
+        if case == "cold-session":
+            record["session_id"] = "TEST_DOUBLE_OTHER_SESSION"
+        elif case == "cold-already-poured":
+            value["counts"]["poured"] = 1
+        elif case == "cold-hidden-fill":
+            value["fillIds"] = ["TEST_DOUBLE_CONFLICTING_FILL"]
+        elif case == "duplicate-pad":
+            value["padIds"][0] = value["padIds"][-1]
+        elif case == "cold-parent":
+            value["pourIds"] = ["TEST_DOUBLE_WRONG_PARENT"]
+        elif case == "not-selected":
+            value["selected"] = False
+        elif case == "wrong-net":
+            value["selectedParameters"][0]["net"] = "TEST_DOUBLE_WRONG_NET"
+        elif case == "wrong-layer":
+            value["selectedParameters"][0]["layerId"] = 3
+        elif case == "wrong-border-bounds":
+            polygon, = value["selectedParameters"][0]["pathString"]
+            # Keep a valid closed rectangle while changing one side.
+            indices = (0, 3, 5, 7, 9)
+            largest_x = max(polygon[index] for index in indices)
+            for index in indices:
+                if polygon[index] == largest_x:
+                    polygon[index] -= 1
+        elif case == "different-parent":
+            value["pours"][0]["id"] = "TEST_DOUBLE_WRONG_PARENT"
+        elif case == "unexpected-fill-id":
+            value["fillPrimitiveIds"] = ["TEST_DOUBLE_UNSUPPORTED_LAYER_FILL"]
+        elif case == "border-order":
+            polygon = value["pours"][0]["borderPath"]["polygon"]
+            value["pours"][0]["borderPath"]["polygon"] = [*polygon[:3], *polygon[7:9], *polygon[5:7],
+                                                         *polygon[3:5], *polygon[9:]]
+        elif case == "flag-change":
+            value["poured"][0]["fills"][0]["fill"] = 1
+        elif case == "strict-native-kind":
+            value["poured"][0]["fills"][0]["lineWidth"] = 0.0
+        elif case == "strict-path-kind":
+            path = value["poured"][0]["fills"][0]["strictSource"][1]
+            angle = next(index for index, token in enumerate(path)
+                         if token == "ARC" and type(path[index + 1]) is int) + 1
+            path[angle] = float(path[angle])
+        elif case == "strict-native-order":
+            value["poured"][0]["fills"].reverse()
+        elif case == "conflicting-source":
+            value["poured"][0]["fills"][0]["source"][0][0] += 1
+        elif case == "missing-center":
+            value["poured"][0]["fills"][0].pop("center")
+        elif case == "bad-timezone":
+            record["observed_at_local"] = "2000-01-01T08:00:00.125"
+        elif case == "offset-overlap":
+            record["observed_at_local"] = "2000-01-01T09:00:06.125+09:01"
+        elif case == "recorded-before-observed":
+            record["recorded_at_local"] = "2000-01-01T08:00:07.125+08:00"
+        if case in ("strict-decimal-tail", "same-precision-loss"):
+            fill = value["poured"][0]["fills"][0]["strictSource"][0][0]
+            text = json.dumps(record).replace(f'"strictSource": [[{fill},',
+                                              f'"strictSource": [[{fill}0000000000001,', 1)
+            assert text != json.dumps(record)
+            (sample.reading_dir / (role + ".json")).write_text(text, encoding="utf-8")
+        else:
+            sequence_reading_test_double(sample, role, record)
+    sample.reseal()
+    result = rebuilt_archive_command(pour_sequence_options(sample))
+    assert result.returncode == 1
+    assert_archive_rejection(result, error)
+    assert b"RECORDS_CONSISTENT" not in result.stderr
+
+
+@pytest.mark.parametrize("missing_width", [False, True])
+def test_rebuilt_pour_sequence_preserves_existing_form_decision(sealed_pour_sequence_test_double, missing_width):
+    sample = sealed_pour_sequence_test_double
+    sample.rows["P_WIDTH"][1] = "" if missing_width else "0.147"
+    (sample.root / probe.OBSERVATION_FORM).write_bytes(native_form_test_double(sample.rows))
+    sample.reseal()
+    old = rebuilt_archive_command(native_observation_options(sample))
+    new = rebuilt_archive_command(pour_sequence_options(sample))
+    assert old.returncode == new.returncode == 2 and not new.stderr
+    after = json.loads(new.stdout)
+    assert after.pop("rebuilt_pour_sequence")["status"] == "RECORDS_CONSISTENT"
+    assert after == json.loads(old.stdout)
+    assert after["rebuilt_observation_comparison"]["status"] == ("INCOMPLETE" if missing_width else "MISMATCH")
+
+    # An otherwise reportable form must not leak any values when the
+    # explicitly requested sequence is invalid.
+    role = "07-poured-after-rebuild-unsaved"
+    record = sequence_reading_test_double(sample, role)
+    record["session_id"] = "TEST_DOUBLE_WRONG_SESSION"
+    sequence_reading_test_double(sample, role, record)
+    sample.reseal()
+    assert_archive_rejection(rebuilt_archive_command(pour_sequence_options(sample)), "Mixed rebuilt pour sequence sessions")
+
+
+@pytest.mark.parametrize("role,limit,overflow", [
+    ("01-state", 256 * 1024, False),
+    ("01-state", 256 * 1024, True),
+    ("07-poured-after-rebuild-unsaved", 64 * 1024, True),
+])
+def test_rebuilt_pour_sequence_only_expands_cold_record_byte_limit(sealed_pour_sequence_test_double, role, limit, overflow):
+    sample = sealed_pour_sequence_test_double
+    path = sample.reading_dir / (role + ".json")
+    data = path.read_bytes()
+    path.write_bytes(data + b" " * (limit + int(overflow) - len(data)))
+    sample.reseal()
+    result = rebuilt_archive_command(pour_sequence_options(sample))
+    if overflow:
+        assert_archive_rejection(result, "Invalid rebuilt observation evidence")
+    else:
+        assert result.returncode == 0 and not result.stderr
+        assert json.loads(result.stdout)["rebuilt_pour_sequence"]["status"] == "RECORDS_CONSISTENT"
 
 
 def test_verify_rebuilt_native_observation_separates_observer_claims_from_capture(
