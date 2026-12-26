@@ -1066,7 +1066,12 @@ def pour_sequence_role(sample, state, value_fields):
     rebuilt_require(type(value) is dict and value.keys() <= value_fields, error)
     if "current" in value_fields:
         current = value.get("current")
-        rebuilt_require(type(current) is dict and current.keys() <= POUR_SEQUENCE_CURRENT_FIELDS, error)
+        rebuilt_require(type(current) is dict and current.keys() <= POUR_SEQUENCE_CURRENT_FIELDS
+                        and all(type(current.get(key)) is str and current[key].strip()
+                                for key in ("tabId", "parentProjectUuid"))
+                        and value.get("selection") == [], error)
+    elif "pouredPrimitiveIds" in value_fields:
+        rebuilt_require(type(value.get("poured")) is list, error)
     return value
 
 
@@ -1076,7 +1081,9 @@ def verify_cold_observation_layers(cold, stack_unit):
     layers, stack = cold.get("layers"), cold.get("stack")
     rebuilt_require(type(layers) is list and type(stack) is dict and stack.get("unit") == stack_unit == "mil"
                     and all(type(row) is dict and type(row.get("id")) is int for row in layers), error)
-    used_layers = sorted((row for row in layers if row["id"] in (1, 2)), key=lambda row: row["id"])
+    rebuilt_require(len({row["id"] for row in layers}) == len(layers), error)
+    used_layers = sorted((row for row in layers if row["id"] in (1, 2) or row.get("name") in ("L1", "L2")),
+                         key=lambda row: row["id"])
     rebuilt_require([(row["id"], row.get("name"), row.get("type")) for row in used_layers]
                     == [(1, "L1", "SIGNAL"), (2, "L2", "SIGNAL")], error)
     rows = stack.get("layers")

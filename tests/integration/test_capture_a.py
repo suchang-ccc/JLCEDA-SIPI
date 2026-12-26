@@ -2040,6 +2040,13 @@ def test_rebuilt_pour_sequence_rejects_resealed_record_conflicts(sealed_pour_seq
     ((1,), ("value",), "current", {"uuid": "TEST_DOUBLE_WRONG_BOARD"}, False),
     ((2, 4), ("value",), "current", {"uuid": "TEST_DOUBLE_WRONG_BOARD"}, False),
     ((3,), ("value", "current"), "boardUuid", "TEST_DOUBLE_WRONG_BOARD", False),
+    ((3,), ("value", "current"), "tabId", "", False),
+    ((3,), ("value", "current"), "parentProjectUuid", " ", False),
+    ((3,), ("value", "current"), "tabId", None, True),
+    ((3,), ("value", "current"), "parentProjectUuid", 0, False),
+    ((3,), ("value",), "selection", [{"uuid": "TEST_DOUBLE_WRONG_BOARD"}], False),
+    ((3,), ("value",), "selection", {}, False),
+    ((3,), ("value",), "selection", None, True),
 ])
 def test_rebuilt_pour_sequence_rejects_unrecognized_roles_without_changing_legacy(
     sealed_pour_sequence_test_double, roles, location, key, value, remove,
@@ -2065,7 +2072,8 @@ def test_rebuilt_pour_sequence_rejects_unrecognized_roles_without_changing_legac
 
 @pytest.mark.parametrize("case", [
     "missing-layer-table", "duplicate-l2", "wrong-l2-name", "wrong-l2-kind", "wrong-stack-unit",
-    "wrong-stack-l2-name", "wrong-stack-copper", "missing-substrate", "wrong-stack-order", "same-z-index",
+    "duplicate-unrelated-layer-id", "other-layer-named-l2", "wrong-stack-l2-name", "wrong-stack-copper",
+    "missing-substrate", "wrong-stack-order", "same-z-index",
 ])
 def test_rebuilt_pour_sequence_rejects_conflicting_cold_layer_inventory(sealed_pour_sequence_test_double, case):
     sample = sealed_pour_sequence_test_double
@@ -2076,6 +2084,10 @@ def test_rebuilt_pour_sequence_rejects_conflicting_cold_layer_inventory(sealed_p
         del cold["layers"]
     elif case == "duplicate-l2":
         cold["layers"].append(dict(cold["layers"][1], name="TEST_DOUBLE_WRONG_LAYER"))
+    elif case == "duplicate-unrelated-layer-id":
+        cold["layers"].extend({"id": 20, "name": "TEST_DOUBLE_LAYER", "type": "OTHER"} for _ in range(2))
+    elif case == "other-layer-named-l2":
+        cold["layers"].append({"id": 20, "name": "L2", "type": "SIGNAL"})
     elif case == "wrong-l2-name":
         cold["layers"][1]["name"] = "TEST_DOUBLE_WRONG_LAYER"
     elif case == "wrong-l2-kind":
@@ -2097,6 +2109,17 @@ def test_rebuilt_pour_sequence_rejects_conflicting_cold_layer_inventory(sealed_p
     sequence_reading_test_double(sample, role, record)
     sample.reseal()
     assert_archive_rejection(rebuilt_archive_command(pour_sequence_options(sample)), "cold layer or stack identity")
+
+
+@pytest.mark.parametrize("index", [2, 4])
+def test_rebuilt_pour_sequence_rejects_nonarray_poured_records(sealed_pour_sequence_test_double, index):
+    sample = sealed_pour_sequence_test_double
+    role = SEQUENCE_TEST_ROLES[index]
+    record = sequence_reading_test_double(sample, role)
+    record["value"]["poured"] = {"TEST_DOUBLE_POUR": record["value"]["poured"][0]}
+    sequence_reading_test_double(sample, role, record)
+    sample.reseal()
+    assert_archive_rejection(rebuilt_archive_command(pour_sequence_options(sample)), "D02 stopped:")
 
 
 @pytest.mark.parametrize("missing_width", [False, True])

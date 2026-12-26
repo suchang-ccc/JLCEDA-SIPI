@@ -85,11 +85,11 @@ uv run --locked --offline --no-sync python -I -B examples/captures/A/capture_a.p
 
 只在上述四锁命令末尾追加 `--check-pour-sequence`。不追加时不核下面三项、不依赖时间戳，原有两种离线模式行为不变。追加后还要按同一封存清单逐份核 `review-evidence/readings/` 中的 `01-state.json`（≤256 KiB）、`06-selection-pour-before.json`、`07-poured-after-rebuild-unsaved.json`（各 ≤64 KiB），并复用已经锁定的 `08-after-save-verification.json` 和 `09-poured-after-save.json`。只读，不取得源工程或运行记录描述中的路径、脚本或图片。
 
-只支持已知 A 封存模板。五份记录的外层和各角色 `value`（以及 08 的 `current`）只接收该模板认可的字段，未识别字段不得作为另一套身份或阶段声明混入；07/08/09 的 `state` 必须与该角色的固定标签一致。标签只用于识别自洽的记录角色，不证明发生了相应动作；可选 `method` 是描述文字，不授信。
+只支持已知 A 封存模板。五份记录的外层和各角色 `value`（以及 08 的 `current`）只接收该模板认可的字段，未识别字段不得作为另一套身份或阶段声明混入；07/08/09 的 `state` 必须与该角色的固定标签一致。07/09 的 `poured` 必须是数组；08 要有非空的运行时标签和空选择，但不跨会话比较运行时标签。阶段标签只用于识别自洽的记录角色，不证明发生了相应动作；可选 `method` 是描述文字，不授信。
 
 这五份记录必须声称同一会话。`observed_at_local` / `recorded_at_local` 与封存清单唯一的 `sealed_at_local` 均需显式时区，小数秒至多六位（超过六位拒绝，不截断）。按实际时间值比较：每段记录时间不得早于其观察时间，下一段观察须晚于上一段记录，且均不得晚于封存时间。缺时区、混档、顺序倒置或重叠都阻断。
 
-内容核对冷态没有实铺记录或普通填充图元（`fills=0` 不是内电层证据），图元清单、L1/L2 身份和物理叠层顺序对应指定 A。核对选中的 L2/GND 父边框、保存前后同一父覆铜与同一有序的 `Poured` 记录。父边框按该版显示精度与保存件对照，不是实铜；完整记录中的原生 `strictSource` 按数字类型、十进制值及路径顺序对照 08 的身份/标志与双采附证，展示用 `source` 也不得与原生路径矛盾。展示中心和事件描述不证明物理位置、操作或时间真实性。
+内容核对冷态没有实铺记录或普通填充图元（`fills=0` 不是内电层证据），图元清单、唯一的层 ID 与 L1/L2 名称、物理叠层顺序对应指定 A。核对选中的 L2/GND 父边框、保存前后同一父覆铜与同一有序的 `Poured` 记录。父边框按该版显示精度与保存件对照，不是实铜；完整记录中的原生 `strictSource` 按数字类型、十进制值及路径顺序对照 08 的身份/标志与双采附证，展示用 `source` 也不得与原生路径矛盾。展示中心和事件描述不证明物理位置、操作或时间真实性。
 
 顺序相符只额外给出 `rebuilt_pour_sequence.status=RECORDS_CONSISTENT`，仍按原表判断退出 0 或 2；顺序或结构失败退出 1、无 stdout，不降级到旧核对。程序不回显各阶段的时间、会话、路径或原始读数。这个相符状态不验证实际重铺或保存动作、记录新鲜度、观察者独立性、实铜或 G01；`PENDING` / `UNKNOWN` / `UNVERIFIED` 保持。合成用例可用 `python -I -B -m pytest -q tests/integration/test_capture_a.py -k pour_sequence` 离线复跑，不是现场验收。
 
