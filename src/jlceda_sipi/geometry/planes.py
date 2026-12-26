@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 
 _UNRESOLVED_CAPTURE = {
-    "AMBIGUOUS_FILL", "UNKNOWN_FRESHNESS", "UNKNOWN_PLANE", "UNVERIFIED_FILL_GEOMETRY",
+    "AMBIGUOUS_FILL", "UNKNOWN_FRESHNESS", "UNKNOWN_PLANE", "UNVERIFIED_FILL_GEOMETRY", "PLANE_GAP",
 }
 
 
@@ -43,6 +43,14 @@ class _Fill:
     @property
     def path(self):
         return f"/pours/{self.index}"
+
+
+@dataclass(slots=True)
+class _WarningIdentities:
+    owners: dict[str, str | None]
+    pour_ids: set[str]
+    freshness_ids: set[str]
+    native_parents: set[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,36 +77,98 @@ class _Plane:
         return f"{self.layer}:{self.net}"
 
 
+def _layer_fill_layer(key):
+    """Get the layer encoded by a native key, or None for an ordinary ID."""
+    text = key.lstrip()
+    if not text.startswith("["):
+        return None
+    try:
+        fields = json.loads(text)
+    except (ValueError, RecursionError):
+        # Check the tag even if a later token is broken, including a JSON-
+        # escaped spelling. If the first token cannot be read, the array-like
+        # key is also not safe to use to exclude a warning.
+        try:
+            tag, _ = json.JSONDecoder().raw_decode(text[1:].lstrip())
+        except (ValueError, RecursionError):
+            raise ValueError("Unreadable array identity") from None
+        if tag == "LAYER_FILL":
+            raise ValueError("Malformed LAYER_FILL identity") from None
+        return None
+    if not fields or fields[0] != "LAYER_FILL":
+        return None
+    if len(fields) != 2 or type(fields[1]) not in (int, str):
+        raise ValueError("Malformed LAYER_FILL identity")
+    return str(fields[1])
+
+
 def _kind(pour):
     # D01 preserves the native ["LAYER_FILL", <layer>] key as parent_id.
     # This distinguishes provenance only: the tag never proves fill polarity.
-    try:
-        parent = json.loads(pour.parent_id) if pour.parent_id.lstrip().startswith("[") else None
-    except (ValueError, RecursionError):
-        parent = None
-        if pour.parent_id.lstrip().removeprefix("[").lstrip().startswith('"LAYER_FILL"'):
-            raise ValueError("Malformed LAYER_FILL parent identity") from None
-    if isinstance(parent, list) and parent and parent[0] == "LAYER_FILL":
-        if (len(parent) != 2 or type(parent[1]) not in (int, str)
-                or str(parent[1]) != pour.layer):
-            raise ValueError("LAYER_FILL parent does not identify this physical layer")
-        return "LAYER_FILL"
-    return "POURED"
+    layer = _layer_fill_layer(pour.parent_id)
+    if layer is None:
+        return "POURED"
+    if layer != pour.layer:
+        raise ValueError("LAYER_FILL parent does not identify this physical layer")
+    return "LAYER_FILL"
 
 
-def _capture_conflicts(raw, local_ids, all_ids):
+def _other_layer_warning(raw, issue, layer, identities):
+    """Exclude a copper warning only when its IDs and location agree on the scope."""
+    ids = issue.primitive_ids
+    owners = identities.owners
+    # No ID, an unrecognized ID, or conflicting owners cannot prove scope.
+    owner = owners.get(ids[0]) if ids else None
+    if owner is None or owner == layer or any(owners.get(key) != owner for key in ids):
+        return False
+    # D01 may report a native layer key even when it produces no RawPour.
+    # A row ID (or another alias) with that spelling is not a native parent.
+    for key in ids:
+        try:
+            encoded_layer = _layer_fill_layer(key)
+        except ValueError:
+            return False
+        if encoded_layer is not None and (encoded_layer != owner or key not in identities.native_parents):
+            return False
+    if issue.path == "/pours":
+        # D01's collection pointer has no row. Freshness names the ordinary
+        # pour itself; UNKNOWN_PLANE can name a retained native parent.
+        # Geometry IDs can name unprojected regions (even if they match a
+        # projected ID); AMBIGUOUS_FILL explicitly has no established owner.
+        if issue.code == "UNKNOWN_FRESHNESS":
+            return all(key in identities.freshness_ids for key in ids)
+        if issue.code == "UNKNOWN_PLANE":
+            return all(key in identities.native_parents for key in ids)
+        return False
+
+    # Check a row-level pointer as independent evidence. Never interpret a
+    # negative, noncanonical or unbounded index as a Python array subscript.
+    parts = issue.path.split("/", 3)
+    if len(parts) < 3 or parts[1] not in ("pours", "layers"):
+        return False
+    group, token = parts[1:3]
+    rows = raw.pours if group == "pours" else raw.layers
+    if not token.isascii() or not token.isdecimal() or len(token) > len(str(len(rows))):
+        return False
+    index = int(token)
+    if str(index) != token or index >= len(rows):
+        return False
+    row = rows[index]
+    if group == "pours":
+        return row.layer == owner and all(key in (row.id, row.parent_id) for key in ids)
+    return (row.kind == "copper" and row.id == owner
+            and all(key == owner or key in identities.pour_ids for key in ids))
+
+
+def _capture_conflicts(raw, layer, identities):
     """Return IDs, or () for an unscoped warning; None means no conflict."""
     conflicts = []
     found = False
     for issue in raw.diagnostics.items:
         if (issue.stage == Stage.CAPTURE and issue.code in _UNRESOLVED_CAPTURE
-                and (issue.path == "/pours" or issue.path.startswith("/pours/"))):
-            # Native region IDs aren't always in RawPour. An unmatchable
-            # warning cannot safely be assigned to some unrelated layer.
-            ids = set(issue.primitive_ids)
-            if not ids or ids & local_ids or ids - all_ids:
-                found = True
-                conflicts.extend(issue.primitive_ids)
+                and not _other_layer_warning(raw, issue, layer, identities)):
+            found = True
+            conflicts.extend(issue.primitive_ids)
     return tuple(dict.fromkeys(conflicts)) if found else None
 
 
@@ -115,27 +185,53 @@ def _prepare_plane(raw, layer_index, net, confirmation, raw_sha256, axes, shp, i
     layer = raw.layers[layer_index].id
     rows = []
     parent_scopes = defaultdict(set)
-    all_ids = set()
+    # v1 layer IDs, primitive IDs and parent IDs need not be disjoint. Only
+    # /layers rows and valid pours can support a scope; other primitives can
+    # contradict it. None records a conflict permanently, regardless of order.
+    owners = {row.id: row.id for row in raw.layers}
+    identities = _WarningIdentities(owners, set(), set(), set())
+
+    def record_owner(key, owner):
+        if owners.setdefault(key, owner) != owner:
+            owners[key] = None
+
+    for group in (raw.lines, raw.arcs):
+        for item in group:
+            record_owner(item.id, item.layer)
+    for pad in raw.pads:
+        record_owner(pad.id, pad.layers[0] if len(pad.layers) == 1 else None)
+    for via in raw.vias:
+        record_owner(via.id, None)  # A spanning via cannot attest to a single layer.
+
     for i, pour in enumerate(raw.pours):
         parent_scopes[pour.parent_id].add((pour.layer, pour.net))
-        all_ids.update((pour.id, pour.parent_id))
-        if pour.layer != layer:
-            continue
         try:
             kind = _kind(pour)
         except ValueError as exc:
-            issues.append(_issue("INVALID_LAYER_FILL", f"/pours/{i}/parent_id", str(exc),
-                                 pour.id, pour.parent_id))
+            # Even outside the current reference, a bad native identity
+            # cannot be used to dismiss a relevant capture warning.
+            record_owner(pour.id, None)
+            record_owner(pour.parent_id, None)
+            if pour.layer == layer:
+                issues.append(_issue("INVALID_LAYER_FILL", f"/pours/{i}/parent_id", str(exc),
+                                     pour.id, pour.parent_id))
             continue
-        rows.append(_Fill(i, pour, kind))
+        for key in (pour.id, pour.parent_id):
+            record_owner(key, pour.layer)
+            identities.pour_ids.add(key)
+        if kind == "LAYER_FILL":
+            identities.native_parents.add(pour.parent_id)
+        else:
+            identities.freshness_ids.add(pour.id)
+        if pour.layer == layer:
+            rows.append(_Fill(i, pour, kind))
     for row in rows:
         if row.kind == "POURED" and len(parent_scopes[row.pour.parent_id]) != 1:
             issues.append(_issue("AMBIGUOUS_FILL_PARENT", row.path + "/parent_id",
                                  "The same POURED parent is associated with different layers or nets",
                                  row.pour.id, row.pour.parent_id))
 
-    local_ids = {id_ for row in rows for id_ in (row.pour.id, row.pour.parent_id)}
-    capture_ids = _capture_conflicts(raw, local_ids, all_ids)
+    capture_ids = _capture_conflicts(raw, layer, identities)
     observed = tuple(row for row in rows if row.pour.net == net and row.pour.fill_status == "known")
     unresolved = tuple(row for row in rows if row.pour.fill_status == "unknown" or not row.pour.fills)
     confirmed = None
@@ -461,7 +557,7 @@ def _check_band(label, legs, path, plane, band, shp, issues):
         issues.append(_issue(
             "UNKNOWN_PLANE", issue_path,
             f"{label}: {kinds} polarity, effective copper or cache freshness remains unresolved",
-            *legs, *(row.pour.id for row in unresolved), *(plane.capture_ids or ()),
+            *legs, *(row.pour.id for row in unresolved or plane.observed), *(plane.capture_ids or ()),
         ))
         return None
     if open_cuts:

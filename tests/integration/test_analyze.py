@@ -1491,6 +1491,56 @@ def test_inspect_pads_requires_lowercase_independent_manifest_digest(monkeypatch
 
 
 @needs_geometry
+@pytest.mark.parametrize("use_parent_alias", [
+    pytest.param(False, id="projected-other-layer-pour"),
+    pytest.param(True, id="unscoped-parent-alias"),
+])
+def test_analyze_raw_requires_projected_identity_for_board_wide_freshness_warning(
+    tmp_path, capsys, monkeypatch, use_parent_alias,
+):
+    raw = _raw_board_test_fixture()
+    reference, = raw.pours
+    remote = replace(reference, id="K04-OTHER-POUR-TEST-DOUBLE",
+                     parent_id="K04-OTHER-PARENT-TEST-DOUBLE", layer=raw.lines[0].layer,
+                     net="K04-OTHER-NET", fill_status="unknown", fills=())
+    warning_id = remote.parent_id if use_parent_alias else remote.id
+    warning = Diagnostic(Stage.CAPTURE, "UNKNOWN_FRESHNESS", "/pours",
+                         "Synthetic test double: unknown copper cache age", False, (warning_id,))
+    raw = replace(raw, pours=(reference, remote), diagnostics=Diagnostics((warning,)))
+    source = dumps(raw).encode("utf-8")
+    raw_path = _input_file(tmp_path / "synthetic-raw.json", source)
+    overrides = _input_file(tmp_path / "overrides.json", OPTIONS)
+    out = tmp_path / "analysis"
+    monkeypatch.setattr(subprocess, "run", _unexpected)
+    if use_parent_alias:
+        monkeypatch.setattr(analysis, "solve", _unexpected)
+        monkeypatch.setattr(analysis.channel, "evaluate", _unexpected)
+
+    code, summary = _analysis(capsys, out, "--raw", raw_path, "--overrides", overrides)
+    assert raw_path.read_bytes() == source
+    if not use_parent_alias:
+        assert code == 0 and summary["status"] == "COMPLETE"
+        result = load_run(out)
+        snapshot = loads(Snapshot, result.read_bytes("snapshot.json"))
+        assert snapshot.pair == raw.selection.pair
+        segment, = snapshot.segments
+        assert segment.plane == "verified"
+        return
+
+    assert code == 2 and summary["status"] == "PARTIAL"
+    result = load_run(out, allow_incomplete=True)
+    assert warning in result.run.diagnostics.items
+    blocker, = (item for item in result.run.diagnostics.items if item.blocking)
+    assert (blocker.code, blocker.path) == ("UNKNOWN_PLANE", warning.path)
+    assert {reference.id, warning_id} <= set(blocker.primitive_ids)
+    assert result.read_bytes("raw.json") == result.read_bytes("inputs/raw.json") == source
+    assert not any(path.startswith("sections/") for path in _paths(result))
+    assert not {"snapshot.json", "section-index.json", "response.json", "conditions.json",
+                "sdd.csv", "tdr.csv", "eye.csv"} & _paths(result)
+    assert result.run.worst_point is None and result.run.comparison_key is None
+
+
+@needs_geometry
 def test_missing_raw_dk_keeps_only_source_evidence_and_d04_diagnostics(tmp_path, capsys, monkeypatch):
     good = _raw_board_test_fixture()
     bad = replace(good, layers=(good.layers[0], replace(good.layers[1], er=None), good.layers[2]))
