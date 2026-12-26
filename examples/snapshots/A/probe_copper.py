@@ -29,7 +29,7 @@ def main():
     raw = loads(RawBoard, raw_bytes)
     witness = verify_copper_source(
         pcb_bytes, raw, pcb_uuid=archive["pcb_uuid"], pcb_sha256=archive["source_sha256"]["stable"][pcb_path],
-        raw_sha256=copper.raw_sha256(raw),
+        raw_sha256=copper.raw_sha256(raw), require_exact_numbers=True,
     )
     encoded = copper.dumps(witness)
 
@@ -38,14 +38,32 @@ def main():
         raw_path.write_bytes(raw_bytes)
         cmd = [sys.executable, "-I", "-B", "-X", "utf8", str(HERE / "check_capture.py")]
 
-        def run(label, marker, *, args=(), stdin=b"", status=0):
-            result = subprocess.run(cmd + list(args), input=stdin, capture_output=True, timeout=30)
+        def run(label, marker, *, args=(), stdin=b"", status=0, verifier=None):
+            command = cmd
+            if verifier is not None:
+                # Inject a named test double in a separate interpreter.
+                bootstrap = (
+                    "import runpy, sys\n"
+                    "from jlceda_sipi.adapters import jlceda\n"
+                    "strict = jlceda.verify_copper_source\n"
+                    f"{verifier}\n"
+                    "jlceda.verify_copper_source = substitute\n"
+                    "sys.argv = sys.argv[1:]\n"
+                    "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+                )
+                command = [*cmd[:-1], "-c", bootstrap, cmd[-1]]
+            result = subprocess.run(command + list(args), input=stdin, capture_output=True, timeout=30)
             output = (result.stdout + result.stderr).decode("utf-8")
+            if any(hidden in output for hidden in ("Traceback", directory, "D04-private-probe-marker")):
+                raise SystemExit(f"{label}: error exposed a path, input or traceback")
             if result.returncode != status or marker not in output or (status != 0 and result.stdout):
                 raise SystemExit(f"{label}: expected exit {status} and {marker!r}; got {result.returncode}\n{output}")
-            if status != 0 and ("Traceback" in output or directory in output):
-                raise SystemExit(f"{label}: error exposed a path or traceback")
             print(f"{label}: exit {status}, {marker}")
+
+        def replace_token(original, replacement):
+            if original not in encoded:
+                raise SystemExit("Published A fixture no longer has the targeted witness token.")
+            sidecar_path.write_bytes(encoded.replace(original, replacement, 1).encode("utf-8"))
 
         legacy_marker = "A: D03 candidate s1; D04 UNKNOWN_PLANE at /pours/0/fill_status. No Snapshot or G01 sign-off."
         witness_marker = "coverage UNKNOWN; two frozen D04 blockers unchanged."
@@ -79,6 +97,61 @@ def main():
         run("D02-only witness is not migrated", "Copper witness rejected:", args=attached, stdin=pcb_bytes, status=1)
         sidecar_path.write_bytes(encoded.encode("utf-8") + b" " * (64 * 1024))
         run("oversize witness", "exceeds the 64 KiB limit", args=attached, stdin=pcb_bytes, status=1)
+
+        precision_marker = "COPPER_WITNESS_PRECISION_LOSS"
+        replace_token("273.37204724", "273.372047240000000001")
+        run("lossy coordinate", precision_marker, args=attached, stdin=pcb_bytes, status=1)
+        replace_token("89.99999999999994", "89.999999999999940000001")
+        run("lossy ARC angle", precision_marker, args=attached, stdin=pcb_bytes, status=1)
+        replace_token("273.37204724", "2733720472400e-10")
+        run("coordinate with equivalent exponent", witness_marker, args=attached, stdin=pcb_bytes)
+        replace_token("89.99999999999994", "89.999999999999940000")
+        run("ARC angle with equivalent trailing zeros", witness_marker, args=attached, stdin=pcb_bytes)
+        replace_token('"strokeWidth": 0', '"strokeWidth": -0.0')
+        run("integer replaced with signed float zero", "COPPER_WITNESS_MISMATCH", args=attached, stdin=pcb_bytes, status=1)
+        replace_token("273.37204724", "NaN")
+        run("nonfinite coordinate", "NON_FINITE", args=attached, stdin=pcb_bytes, status=1)
+        replace_token('"format":', '"format": "D04-private-probe-marker", "format":')
+        run("duplicate JSON key", "DUPLICATE_KEY", args=attached, stdin=pcb_bytes, status=1)
+        sidecar_path.write_bytes(b"\xff" + encoded.encode("utf-8"))
+        run("malformed UTF-8", "INVALID_JSON", args=attached, stdin=pcb_bytes, status=1)
+
+        strict_verifier = """
+def substitute(*args, require_exact_numbers, **kwargs):
+    if require_exact_numbers is not True:
+        raise AssertionError("strict source verification was not requested")
+    return strict(*args, require_exact_numbers=require_exact_numbers, **kwargs)
+"""
+        old_verifier = """
+def substitute(pcb_bytes, raw, *, pcb_uuid, pcb_sha256, raw_sha256, expected=None):
+    raise AssertionError("old verifier must not be called")
+"""
+        kwargs_verifier = """
+from functools import wraps
+@wraps(strict)
+def substitute(*args, **require_exact_numbers):
+    raise AssertionError("a wrapper with only **kwargs must not be called")
+"""
+        incomplete_verifier = """
+def substitute(pcb_bytes, raw, *, pcb_uuid, pcb_sha256, expected=None, require_exact_numbers=False):
+    raise AssertionError("a verifier missing raw_sha256 must not be called")
+"""
+        positional_verifier = """
+def substitute(pcb_bytes, raw, require_exact_numbers=False, *, pcb_uuid, pcb_sha256, raw_sha256, expected=None):
+    raise AssertionError("a verifier with a positional precision option must not be called")
+"""
+        sidecar_path.write_bytes(encoded.encode("utf-8"))
+        run("strict D01 source derivation", witness_marker, args=args, stdin=pcb_bytes, verifier=strict_verifier)
+        run("strict D01 source and attachment", witness_marker, args=attached, stdin=pcb_bytes, verifier=strict_verifier)
+        capability_marker = "requires explicit D01 require_exact_numbers support"
+        run("legacy does not need strict D01", legacy_marker, verifier=old_verifier)
+        run("old D01 verifier", capability_marker, args=args, stdin=pcb_bytes, status=1, verifier=old_verifier)
+        run("kwargs-only D01 verifier", capability_marker, args=attached, stdin=pcb_bytes, status=1,
+            verifier=kwargs_verifier)
+        run("incomplete D01 binding", capability_marker, args=attached, stdin=pcb_bytes, status=1,
+            verifier=incomplete_verifier)
+        run("positional D01 precision option", capability_marker, args=attached, stdin=pcb_bytes, status=1,
+            verifier=positional_verifier)
 
 
 if __name__ == "__main__":
