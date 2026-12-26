@@ -79,9 +79,27 @@ NATIVE_FILL_SCALE_MM = Decimal("0.254")  # fixed A/4.1.128 comparison hypothesis
 OBSERVATION_FORM = "manual-observation-v1.csv"
 OBSERVATION_SEAL = "review-evidence/observation-seal.txt"
 OBSERVATION_READINGS = "review-evidence/readings"
-POUR_SEQUENCE_ROLES = (
-    "01-state", "06-selection-pour-before", "07-poured-after-rebuild-unsaved",
-    "08-after-save-verification", "09-poured-after-save",
+POUR_SEQUENCE_FIELDS = {"observed_at_local", "recorded_at_local", "session_id", "value"}
+POUR_SEQUENCE_COPPER_FIELDS = {"pours", "pouredPrimitiveIds", "poured", "fillPrimitiveIds"}
+# The order here is the claimed chronological order in the supported A receipt.
+POUR_SEQUENCE_PROFILE = {
+    "01-state": (None, {"layers", "stack", "counts", "lineIds", "pourIds", "poured",
+                        "fillIds", "compIds", "padIds"}),
+    "06-selection-pour-before": (None, {"requestedId", "selected", "selectionIds", "selectedParameters"}),
+    "07-poured-after-rebuild-unsaved": ("after UI rebuild button; before save", POUR_SEQUENCE_COPPER_FIELDS),
+    "08-after-save-verification": (
+        "after explicit save, read-only verification; no repour, no resave",
+        {"pouredCount", "pouredId", "pourId", "layer", "fillCount", "borderNet",
+         "fillRecordFlags", "getCopperRegionId", "selection", "current"},
+    ),
+    "09-poured-after-save": ("after explicit save; read-only verification; no repour no resave",
+                             POUR_SEQUENCE_COPPER_FIELDS),
+}
+POUR_SEQUENCE_CURRENT_FIELDS = {"documentType", "uuid", "tabId", "parentProjectUuid"}
+POUR_SEQUENCE_STACK = (
+    (3, "other", "TOP_SILK"), (7, "other", "TOP_PASTE_MASK"), (5, "other", "TOP_SOLDER_MASK"),
+    (1, "copper", "TOP"), (361, "dielectric", "SUBSTRATE"), (2, "copper", "BOTTOM"),
+    (6, "other", "BOT_SOLDER_MASK"), (8, "other", "BOT_PASTE_MASK"), (4, "other", "BOT_SILK"),
 )
 OBSERVATION_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
@@ -1037,19 +1055,53 @@ def same_observation_json(left, right):
     return left == right
 
 
+def pour_sequence_role(sample, state, value_fields):
+    """Check role labels and reject unexpected identity-bearing fields."""
+    error = "Invalid rebuilt pour sequence role"
+    required = POUR_SEQUENCE_FIELDS | ({"state"} if state is not None else set())
+    rebuilt_require(type(sample) is dict and required <= sample.keys() <= required | {"method"}
+                    and type(sample.get("method", "")) is str and sample.get("state") == state,
+                    error)
+    value = sample["value"]
+    rebuilt_require(type(value) is dict and value.keys() <= value_fields, error)
+    if "current" in value_fields:
+        current = value.get("current")
+        rebuilt_require(type(current) is dict and current.keys() <= POUR_SEQUENCE_CURRENT_FIELDS, error)
+    return value
+
+
+def verify_cold_observation_layers(cold, stack_unit):
+    """Bind recorded layer identity and order, not material or thickness readings."""
+    error = "Rebuilt pour sequence cold layer or stack identity differs from fixed A"
+    layers, stack = cold.get("layers"), cold.get("stack")
+    rebuilt_require(type(layers) is list and type(stack) is dict and stack.get("unit") == stack_unit == "mil"
+                    and all(type(row) is dict and type(row.get("id")) is int for row in layers), error)
+    used_layers = sorted((row for row in layers if row["id"] in (1, 2)), key=lambda row: row["id"])
+    rebuilt_require([(row["id"], row.get("name"), row.get("type")) for row in used_layers]
+                    == [(1, "L1", "SIGNAL"), (2, "L2", "SIGNAL")], error)
+    rows = stack.get("layers")
+    rebuilt_require(type(rows) is list and len(rows) == len(POUR_SEQUENCE_STACK)
+                    and all(type(row) is dict and type(row.get("layerId")) is int
+                            and type(row.get("zIndex")) is int for row in rows)
+                    and tuple((row["layerId"], row.get("kind"), row.get("layerType")) for row in rows) == POUR_SEQUENCE_STACK
+                    and all(row.get("layerName") == f"L{row['layerId']}" for row in rows if row["layerId"] in (1, 2))
+                    and all(before["zIndex"] < after["zIndex"] for before, after in zip(rows, rows[1:])), error)
+
+
 def verify_pour_sequence(reading, seal_time, session, raw, pour, board_state):
     """Check a sealed B01 record sequence, without inferring an editor action."""
     values = []
     previous = None
-    for role in POUR_SEQUENCE_ROLES:
+    for role, (state, value_fields) in POUR_SEQUENCE_PROFILE.items():
         sample = reading(role)
+        value = pour_sequence_role(sample, state, value_fields)
         rebuilt_require(sample["session_id"] == session, "Mixed rebuilt pour sequence sessions")
         observed = observation_timestamp(sample.get("observed_at_local"))
         recorded = observation_timestamp(sample.get("recorded_at_local"))
         rebuilt_require((previous is None or previous < observed) and observed <= recorded <= seal_time,
                         "Rebuilt pour sequence timestamps are out of order")
         previous = recorded
-        values.append(sample["value"])
+        values.append(value)
     cold, selected, unsaved, _, after = values
 
     def inventory(value, expected):
@@ -1067,6 +1119,7 @@ def verify_pour_sequence(reading, seal_time, session, raw, pour, board_state):
                     and cold["poured"] == cold["fillIds"] == []
                     and all(inventory(cold[key], ids) for key, ids in identities.items()),
                     "Rebuilt pour sequence cold inventory differs from the fixed unfilled A")
+    verify_cold_observation_layers(cold, raw.stack_unit)
 
     border = board_state["POUR", pour.parent_id]
     item, = selected["selectedParameters"]

@@ -1758,6 +1758,22 @@ def sequence_reading_test_double(sample, name, observation=None):
     path.write_text(json.dumps(observation), encoding="utf-8")
 
 
+SEQUENCE_TEST_ROLES = (
+    "01-state", "06-selection-pour-before", "07-poured-after-rebuild-unsaved",
+    "08-after-save-verification", "09-poured-after-save",
+)
+SEQUENCE_TEST_SAVED_STATES = (
+    "after UI rebuild button; before save",
+    "after explicit save, read-only verification; no repour, no resave",
+    "after explicit save; read-only verification; no repour no resave",
+)
+SEQUENCE_TEST_STACK = (
+    (3, "other", "TOP_SILK"), (7, "other", "TOP_PASTE_MASK"), (5, "other", "TOP_SOLDER_MASK"),
+    (1, "copper", "TOP"), (361, "dielectric", "SUBSTRATE"), (2, "copper", "BOTTOM"),
+    (6, "other", "BOT_SOLDER_MASK"), (8, "other", "BOT_PASTE_MASK"), (4, "other", "BOT_SILK"),
+)
+
+
 @pytest.fixture
 def sealed_pour_sequence_test_double(sealed_native_observation_test_double, public_a):
     """Fabricated stages derived from public A, not an observation or field sign-off."""
@@ -1785,23 +1801,35 @@ def sealed_pour_sequence_test_double(sealed_native_observation_test_double, publ
                 "borderPath": {"polygon": polygon}, "copperRegionId": poured["id"]}],
         pouredPrimitiveIds=[poured["id"]], fillPrimitiveIds=[],
     )
+    saved["value"]["current"].update(tabId="TEST_DOUBLE_TAB", parentProjectUuid="TEST_DOUBLE_PROJECT")
+    saved["value"]["selection"] = []
     stages = [
         {"counts": {"lines": 2, "components": 2, "pads": 5, "pours": 1, "fills": 0, "poured": 0},
          "lineIds": [line.id for line in raw.lines],
          "compIds": [key for kind, key in board if kind == "COMPONENT"],
          "padIds": [pad.id for pad in raw.pads] + [key for kind, key in board if kind == "PAD"],
-         "pourIds": [parent_id], "poured": [], "fillIds": []},
+         "pourIds": [parent_id], "poured": [], "fillIds": [],
+         "layers": [{"id": 1, "type": "SIGNAL", "name": "L1"}, {"id": 2, "type": "SIGNAL", "name": "L2"}],
+         "stack": {"unit": "mil", "totalThickness": 7,
+                   "layers": [{"layerId": ident, "layerName": ("L1" if ident == 1 else "L2" if ident == 2 else kind),
+                               "kind": kind, "layerType": layer_type, "zIndex": index, "thickness": 1}
+                              for index, (ident, kind, layer_type) in enumerate(SEQUENCE_TEST_STACK)]}},
         {"selected": True, "requestedId": parent_id, "selectionIds": [parent_id],
          "selectedParameters": [{"globalIndex": parent_id, "pcbItemPrimitiveType": "Polygon",
                                  "type": "Copper Region", "layerId": 2, "net": "GND",
                                  "pathString": [polygon], "strokeWidth": border["width"]}]},
         deepcopy(complete["value"]), saved["value"], complete["value"],
     ]
-    for i, (role, value) in enumerate(zip(probe.POUR_SEQUENCE_ROLES, stages, strict=True)):
-        read(sample, role, {"session_id": saved["session_id"], "method": "TEST_DOUBLE_DESCRIPTION",
-                            "observed_at_local": f"2000-01-01T08:00:{i * 2:02d}.125+08:00",
-                            "recorded_at_local": f"2000-01-01T08:00:{i * 2 + 1:02d}.125+08:00",
-                            "value": value})
+    for i, (role, value) in enumerate(zip(SEQUENCE_TEST_ROLES, stages, strict=True)):
+        observation = {"session_id": saved["session_id"], "method": "TEST_DOUBLE_DESCRIPTION",
+                       "observed_at_local": f"2000-01-01T08:00:{i * 2:02d}.125+08:00",
+                       "recorded_at_local": f"2000-01-01T08:00:{i * 2 + 1:02d}.125+08:00",
+                       "value": value}
+        if i >= 2:
+            observation["state"] = SEQUENCE_TEST_SAVED_STATES[i - 2]
+        if i == 0:
+            del observation["method"]  # Free description is optional, not part of identity.
+        read(sample, role, observation)
     sample.sealed_at = "2000-01-01T00:00:10Z"  # Actual instants, not lexical timestamp order.
 
     def reseal():
@@ -1867,7 +1895,7 @@ def test_rebuilt_pour_sequence_requires_both_observation_options_with_offline_mo
     )
 
 
-@pytest.mark.parametrize("role", probe.POUR_SEQUENCE_ROLES[:3])
+@pytest.mark.parametrize("role", SEQUENCE_TEST_ROLES[:3])
 def test_rebuilt_pour_sequence_new_roles_are_required_only_when_requested(sealed_pour_sequence_test_double, role):
     sample = sealed_pour_sequence_test_double
     path = sample.reading_dir / (role + ".json")
@@ -1904,12 +1932,13 @@ def test_rebuilt_pour_sequence_new_roles_are_required_only_when_requested(sealed
     ("bad-timezone", "timestamp or timezone"),
     ("offset-overlap", "timestamps are out of order"),
     ("recorded-before-observed", "timestamps are out of order"),
+    ("seventh-fractional-digit", "timestamp or timezone"),
     ("sealed-before-save", "timestamps are out of order"),
     ("ambiguous-seal-time", "Missing or ambiguous rebuilt pour sequence seal timestamp"),
 ])
 def test_rebuilt_pour_sequence_rejects_resealed_record_conflicts(sealed_pour_sequence_test_double, case, error):
     sample = sealed_pour_sequence_test_double
-    cold, selection, unsaved, saved, after = probe.POUR_SEQUENCE_ROLES
+    cold, selection, unsaved, saved, after = SEQUENCE_TEST_ROLES
     roles = {
         "cold-session": (cold,), "cold-already-poured": (cold,), "cold-hidden-fill": (cold,),
         "duplicate-pad": (cold,), "cold-parent": (cold,), "not-selected": (selection,),
@@ -1920,6 +1949,7 @@ def test_rebuilt_pour_sequence_rejects_resealed_record_conflicts(sealed_pour_seq
         "strict-native-order": (unsaved,), "strict-decimal-tail": (unsaved,), "bad-timezone": (cold,),
         "offset-overlap": (saved,), "recorded-before-observed": (after,),
         "conflicting-source": (unsaved, after), "missing-center": (unsaved, after),
+        "seventh-fractional-digit": (cold,),
     }
     if case == "sealed-before-save":
         sample.sealed_at = "2000-01-01T00:00:05Z"
@@ -1981,6 +2011,8 @@ def test_rebuilt_pour_sequence_rejects_resealed_record_conflicts(sealed_pour_seq
             record["observed_at_local"] = "2000-01-01T09:00:06.125+09:01"
         elif case == "recorded-before-observed":
             record["recorded_at_local"] = "2000-01-01T08:00:07.125+08:00"
+        elif case == "seventh-fractional-digit":
+            record["observed_at_local"] = "2000-01-01T08:00:00.1250001+08:00"
         if case in ("strict-decimal-tail", "same-precision-loss"):
             fill = value["poured"][0]["fills"][0]["strictSource"][0][0]
             text = json.dumps(record).replace(f'"strictSource": [[{fill},',
@@ -1994,6 +2026,77 @@ def test_rebuilt_pour_sequence_rejects_resealed_record_conflicts(sealed_pour_seq
     assert result.returncode == 1
     assert_archive_rejection(result, error)
     assert b"RECORDS_CONSISTENT" not in result.stderr
+
+
+@pytest.mark.parametrize("roles,location,key,value,remove", [
+    ((2,), (), "state", "saved", False),
+    ((3,), (), "state", "unsaved", False),
+    ((4,), (), "state", "unsaved", False),
+    ((3,), (), "state", {"phase": "TEST_DOUBLE"}, False),
+    ((4,), (), "state", None, True),
+    ((0,), (), "method", {"description": "TEST_DOUBLE"}, False),
+    ((1,), (), "project", {"uuid": "TEST_DOUBLE_WRONG_BOARD"}, False),
+    ((0,), ("value",), "current", {"uuid": "TEST_DOUBLE_WRONG_BOARD"}, False),
+    ((1,), ("value",), "current", {"uuid": "TEST_DOUBLE_WRONG_BOARD"}, False),
+    ((2, 4), ("value",), "current", {"uuid": "TEST_DOUBLE_WRONG_BOARD"}, False),
+    ((3,), ("value", "current"), "boardUuid", "TEST_DOUBLE_WRONG_BOARD", False),
+])
+def test_rebuilt_pour_sequence_rejects_unrecognized_roles_without_changing_legacy(
+    sealed_pour_sequence_test_double, roles, location, key, value, remove,
+):
+    sample = sealed_pour_sequence_test_double
+    for index in roles:
+        role = SEQUENCE_TEST_ROLES[index]
+        record = sequence_reading_test_double(sample, role)
+        target = record
+        for part in location:
+            target = target[part]
+        if remove:
+            del target[key]
+        else:
+            target[key] = value
+        sequence_reading_test_double(sample, role, record)
+    sample.reseal()
+    before = rebuilt_archive_command(native_observation_options(sample))
+    assert before.returncode == 0 and not before.stderr
+    assert json.loads(before.stdout)["rebuilt_observation_comparison"]["status"] == "REVIEW_REQUIRED"
+    assert_archive_rejection(rebuilt_archive_command(pour_sequence_options(sample)), "Invalid rebuilt pour sequence role")
+
+
+@pytest.mark.parametrize("case", [
+    "missing-layer-table", "duplicate-l2", "wrong-l2-name", "wrong-l2-kind", "wrong-stack-unit",
+    "wrong-stack-l2-name", "wrong-stack-copper", "missing-substrate", "wrong-stack-order", "same-z-index",
+])
+def test_rebuilt_pour_sequence_rejects_conflicting_cold_layer_inventory(sealed_pour_sequence_test_double, case):
+    sample = sealed_pour_sequence_test_double
+    role = "01-state"
+    record = sequence_reading_test_double(sample, role)
+    cold = record["value"]
+    if case == "missing-layer-table":
+        del cold["layers"]
+    elif case == "duplicate-l2":
+        cold["layers"].append(dict(cold["layers"][1], name="TEST_DOUBLE_WRONG_LAYER"))
+    elif case == "wrong-l2-name":
+        cold["layers"][1]["name"] = "TEST_DOUBLE_WRONG_LAYER"
+    elif case == "wrong-l2-kind":
+        cold["layers"][1]["type"] = "TEST_DOUBLE_WRONG_TYPE"
+    elif case == "wrong-stack-unit":
+        cold["stack"]["unit"] = "mm"
+    elif case == "wrong-stack-l2-name":
+        cold["stack"]["layers"][5]["layerName"] = "TEST_DOUBLE_WRONG_LAYER"
+    elif case == "wrong-stack-copper":
+        cold["stack"]["layers"][5]["kind"] = "dielectric"
+    elif case == "missing-substrate":
+        del cold["stack"]["layers"][4]
+    elif case == "wrong-stack-order":
+        rows = cold["stack"]["layers"]
+        rows[3], rows[5] = rows[5], rows[3]
+    elif case == "same-z-index":
+        rows = cold["stack"]["layers"]
+        rows[4]["zIndex"] = rows[3]["zIndex"]
+    sequence_reading_test_double(sample, role, record)
+    sample.reseal()
+    assert_archive_rejection(rebuilt_archive_command(pour_sequence_options(sample)), "cold layer or stack identity")
 
 
 @pytest.mark.parametrize("missing_width", [False, True])
