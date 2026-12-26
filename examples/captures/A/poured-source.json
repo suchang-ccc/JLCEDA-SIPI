@@ -1,0 +1,58 @@
+{
+  "format": "D02-A-POURED-WITNESS-1",
+  "source": {
+    "fixture_commit": "571cc3f2c61559a70a8125651961ddcf625d3c10",
+    "relative_pcb": "pcb/SIPI_A_Uniform.epcb2",
+    "pcb_uuid": "8549831a35e597f3",
+    "board_uuid": "ac4e732af9aeab36",
+    "source_pcb_sha256": "7050016bff60bb08b6f359a6f0662d7b4e560a39bc9e5191611bca82b74d7937",
+    "revision": "42b61c54b2b6760892add3cbd0a8673b6acfdcd4bd449ae3c24a741c58cbc7de"
+  },
+  "units": {
+    "coordinates": "mil",
+    "stack": "mil",
+    "poured_paths": "native",
+    "poured_stroke_width": "native",
+    "candidate_mm_per_native_path_unit": 0.254
+  },
+  "native_atoms": [
+    ["LAYER","[\"LAYER\",2]",{"layerId":2,"layerType":"BOTTOM","layerName":"L2","use":true,"show":true,"locked":false,"activeColor":"#3070FF","activateTransparency":1,"inactiveColor":"#3070FF","inactiveTransparency":1}],
+    ["META","META",{"title":"SIPI_A_Uniform","parent":"","source":"","board":"ac4e732af9aeab36","zIndex":null}],
+    ["PAD","3e1cedc7569546e9",{"groupId":0,"layerId":2,"locked":false,"zIndex":-1,"netName":"GND","num":"GND","centerX":78.7401575,"centerY":78.7401575,"padAngle":0,"hole":null,"defaultPad":{"padType":"RECT","width":19.6850394,"height":19.6850394,"radius":0},"specialPad":[],"padOffsetX":0,"padOffsetY":0,"relativeAngle":0,"plated":false,"padType":"TEST","topSolderExpansion":null,"bottomSolderExpansion":null,"topPasteExpansion":null,"bottomPasteExpansion":null,"connectMode":null,"spokeSpace":null,"spokeWidth":null,"spokeAngle":null,"padLen":0,"propagationDelay":0}],
+    ["POLY","a2258925a361fcac",{"groupId":0,"layerId":11,"locked":false,"zIndex":-1,"netName":"","width":5,"path":[0.0,0.0,"L",2755.9055118,0.0,2755.9055118,393.7007874,0.0,393.7007874,0.0,0.0],"polyType":"BOARD_OUTLINE"}],
+    ["POUR","8ae04fdd0c579834",{"groupId":0,"layerId":2,"locked":false,"zIndex":-1,"netName":"GND","width":0.2,"name":"A_L2_GND","order":0,"path":[[19.6850394,19.6850394,"L",2736.2204724,19.6850394,2736.2204724,374.015748,19.6850394,374.015748,19.6850394,19.6850394]],"pourType":{"pourType":"SOLID","fineness":5},"keepIsland":false}],
+    ["POURED","[\"POURED\",\"8ae04fdd0c579834\"]",{"pourFill":[{"strokeWidth":0,"fill":true,"path":[[273.37204724,37.1515748,"L",273.37204724,2.218503939999998,2.218503940000005,2.21850394,2.21850394,37.151574800000006,273.37204724,37.1515748],[5.629763779999999,8.85826772,"L",5.62976378,6.88976378,"ARC",89.99999999999994,6.88976378,5.629763779999999,"L",8.85826772,5.62976378,"ARC",90,10.11826772,6.88976378,"L",10.11826772,8.85826772,"ARC",90,8.85826772,10.11826772,"L",6.88976378,10.11826772,"ARC",90,5.62976378,8.85826772]],"id":"9afffe357a1bea4b"},{"strokeWidth":1,"fill":false,"path":[[7.87401575,7.87401575,"L",5.879763779999999,7.87401575]],"id":"cc03dd9589d9956a"},{"strokeWidth":1,"fill":false,"path":[[7.87401575,7.87401575,"L",9.86826772,7.87401575]],"id":"8ff683d36c74a9dd"},{"strokeWidth":1,"fill":false,"path":[[7.87401575,7.87401575,"L",7.87401575,9.86826772]],"id":"57e476facb5ab630"},{"strokeWidth":1,"fill":false,"path":[[7.87401575,7.87401575,"L",7.87401575,5.879763779999999]],"id":"01ed5bc02b3f6cc7"}]}]
+  ],
+  "other_pcb_atom_hashes": [
+    ["ACTIVE_LAYER","ACTIVE_LAYER","7d586c7541ec1671ed8dfa9a277cf95ccd3e69ac65bae46a208a9719aecb0688"],
+    ["ATTR","67204d8b80ee1e295d522b1c9e1b77c5","9a1d746651769657bc33ed4251aeecb3ba1787bab467494039a6a2ef97a0fcb3"],
+    ["ATTR","67204d8b80ee1e297b3e9e1290e4d42b","e89a8dcecdd9c57b560f44d672db9fcebb41ecdcf4f864a652d4597c531f77db"],
+    ["ATTR","67204d8b80ee1e29d08e4e4abcd0c63a","d03007ed7fea900a4fb37bcbedb8aab2503662e4b2b5600ee32082c20ce55b5b"],
+    ["ATTR","adde17e6d6c14e1e5d522b1c9e1b77c5","e3b74aed3fe85b3fb2ef09710144261cc4244699c33db7320dca829a89a62cef"],
+    ["ATTR","adde17e6d6c14e1e7b3e9e1290e4d42b","fada0d8f1c51d0ad44d14feb18541df4ea12a9a4d3d32cf182e5a9fe42ca0a10"],
+    ["ATTR","adde17e6d6c14e1ed08e4e4abcd0c63a","1d9b2f4fe42e265040a32b75bc17faee53febfaae4d2269a8e956ca7f8af740f"],
+    ["CANVAS","CANVAS","8113a87808e35c3189b535e348bae4d2007d86d16fa11d4d73ef9c4f987fa969"],
+    ["COMPONENT","67204d8b80ee1e29","455a3e328fff6c8649948205484207d9d18408d68942c04aab0d8a984fc58340"],
+    ["COMPONENT","adde17e6d6c14e1e","1c052691a248537778a557e4ce6aa1e57946453e94b9d1083c25f0d9ab89f242"],
+    ["LAYER","[\"LAYER\",11]","832c77ce32b911b9f73c0c1a9ecb28f3e30b3fbffadb0015af77b028a453acfe"],
+    ["LAYER","[\"LAYER\",1]","eb9c71108216ee961a63a777db9f966fd436f3555587c2a926fef48ba6ea5bd5"],
+    ["LAYER","[\"LAYER\",361]","394e034fb863d3441ac14600574847b67c352bf470d9709a17a9b7e394d1b069"],
+    ["LAYER","[\"LAYER\",3]","42b08add21dc7a9bdcd093c6849d70fc61e19c0152c6121d04df78d87ce17408"],
+    ["LAYER","[\"LAYER\",5]","fd70f8d4793bf88e6ac5dac9abf8e20aaf7e199a52e6dbbcee1de63b56373852"],
+    ["LAYER","[\"LAYER\",6]","2a4c1dcdd40b7a72a5427639e16ed03a6e93d96ffd0e548cafbbd429914f5f29"],
+    ["LAYER_PHYS","[\"LAYER_PHYS\",1]","d3017e075f6dd8aaf3bad32736a7451bee133794c2b484355a7d9d653bdd59bf"],
+    ["LAYER_PHYS","[\"LAYER_PHYS\",2]","1cc5d41109f41a3f2a4b988c3563a9ee9b6b7e6900b12b3e8b5f6b61c363fa16"],
+    ["LAYER_PHYS","[\"LAYER_PHYS\",361]","05aaa8fe3b122ae3655f972649e90bf54bb6d8ce8036bbe458f99a67b6251ade"],
+    ["LAYER_PHYS","[\"LAYER_PHYS\",5]","ed500227759ff42ae39edb9fe153d453e9e9e1fd92cdc57bbb084731363e47e4"],
+    ["LAYER_PHYS","[\"LAYER_PHYS\",6]","debff9bc28b3097031feab6aa033b14ea0d229dde53f255a1ffca4b0dd355fbc"],
+    ["LINE","aaddcabf4ddb2e20","688efdb74f398e756e558121eac67d98dbc71fe8a5b898dbd66c6bd75ed82cd7"],
+    ["LINE","b47df379c1f5d6b7","ebe1f041709d9d42c0a7f920c5a39c34694063b27e887d102250d34e739fa202"],
+    ["NET","[\"NET\",\"GND\"]","21b3c89227319938e10fed2631c178300ecabfeac5c2f74da9c1a658a387f132"],
+    ["NET","[\"NET\",\"TX_N\"]","21b3c89227319938e10fed2631c178300ecabfeac5c2f74da9c1a658a387f132"],
+    ["NET","[\"NET\",\"TX_P\"]","21b3c89227319938e10fed2631c178300ecabfeac5c2f74da9c1a658a387f132"],
+    ["PAD_NET","[\"PAD_NET\",\"67204d8b80ee1e29\",\"1\",\"311e8ffedef6a912\"]","5003960f88fb99b6de3a5551279bf6e8cbeef0e0d2cfbc27f08fa51b1ccc291c"],
+    ["PAD_NET","[\"PAD_NET\",\"67204d8b80ee1e29\",\"2\",\"21de2cf833c6a51f\"]","97872d391fb3698288eae83c0cfa9f2a56f6609be9bc3eae0b06cb79145dd1f9"],
+    ["PAD_NET","[\"PAD_NET\",\"adde17e6d6c14e1e\",\"1\",\"311e8ffedef6a912\"]","5003960f88fb99b6de3a5551279bf6e8cbeef0e0d2cfbc27f08fa51b1ccc291c"],
+    ["PAD_NET","[\"PAD_NET\",\"adde17e6d6c14e1e\",\"2\",\"21de2cf833c6a51f\"]","97872d391fb3698288eae83c0cfa9f2a56f6609be9bc3eae0b06cb79145dd1f9"]
+  ]
+}

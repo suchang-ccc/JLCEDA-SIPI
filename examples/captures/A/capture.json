@@ -1,0 +1,53 @@
+{
+  "fixture_commit": "571cc3f2c61559a70a8125651961ddcf625d3c10",
+  "pcb_uuid": "8549831a35e597f3",
+  "relative_pcb": "pcb/SIPI_A_Uniform.epcb2",
+  "editor_version": "4.1.128",
+  "source_sha256": {
+    "unopened": {
+      "SIPI_A_Uniform.eprj3": "8ed0ddafc647147b628c3b82e8b13821015c1e1b4fc43ce278a090562c404709",
+      "pcb/SIPI_A_Uniform.epcb2": "7050016bff60bb08b6f359a6f0662d7b4e560a39bc9e5191611bca82b74d7937"
+    },
+    "stable": {
+      "SIPI_A_Uniform.eprj3": "81f914256ae694eeac206933ab9cdd03e177174ae78dd6dc7e2daf2bc4b8ab6e",
+      "pcb/SIPI_A_Uniform.epcb2": "7050016bff60bb08b6f359a6f0662d7b4e560a39bc9e5191611bca82b74d7937"
+    },
+    "after_first": {
+      "SIPI_A_Uniform.eprj3": "81f914256ae694eeac206933ab9cdd03e177174ae78dd6dc7e2daf2bc4b8ab6e",
+      "pcb/SIPI_A_Uniform.epcb2": "7050016bff60bb08b6f359a6f0662d7b4e560a39bc9e5191611bca82b74d7937"
+    },
+    "after_second": {
+      "SIPI_A_Uniform.eprj3": "81f914256ae694eeac206933ab9cdd03e177174ae78dd6dc7e2daf2bc4b8ab6e",
+      "pcb/SIPI_A_Uniform.epcb2": "7050016bff60bb08b6f359a6f0662d7b4e560a39bc9e5191611bca82b74d7937"
+    },
+    "closed": {
+      "SIPI_A_Uniform.eprj3": "81f914256ae694eeac206933ab9cdd03e177174ae78dd6dc7e2daf2bc4b8ab6e",
+      "pcb/SIPI_A_Uniform.epcb2": "7050016bff60bb08b6f359a6f0662d7b4e560a39bc9e5191611bca82b74d7937"
+    }
+  },
+  "selection_sha256": "8c79e4b553cff424b7411f8666870109b0077674b8d3055e80fdb4a85acb2999",
+  "equal_reads": 2,
+  "revision": "42b61c54b2b6760892add3cbd0a8673b6acfdcd4bd449ae3c24a741c58cbc7de",
+  "input_sha256": "60dee34a4320612e4d8ba5d0e286db2867720c9e09cfd137ebb9726336929256",
+  "raw_file_sha256": "b27aba4d79a3ee83056a1f2cf493f435e27368b7bfa8eaf8b5ee1bc317178aba",
+  "saved_source": {
+    "board_outline_mil": [
+      0.0,
+      0.0,
+      2755.9055118,
+      393.7007874
+    ],
+    "pour_parent_id": "8ae04fdd0c579834",
+    "cache_exterior_native": [
+      2.21850394,
+      2.218503939999998,
+      273.37204724,
+      37.151574800000006
+    ],
+    "candidate_mm_per_cache_unit": 0.254,
+    "openings": 1,
+    "excluded_strokes": 4
+  },
+  "manual_status": "PENDING",
+  "plane_coverage": "UNKNOWN"
+}

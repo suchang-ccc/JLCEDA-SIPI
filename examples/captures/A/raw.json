@@ -1,0 +1,328 @@
+{
+  "version": "1.0",
+  "kind": "jlceda-cli",
+  "board_id": "6509f22420d87bdc454056bb297f6600d691cf13cf5ade9e226460a3a926f2fb",
+  "revision": "42b61c54b2b6760892add3cbd0a8673b6acfdcd4bd449ae3c24a741c58cbc7de",
+  "coordinates_unit": "mil",
+  "stack_unit": "mil",
+  "x_positive": "right",
+  "y_positive": "up",
+  "selection": {
+    "version": "1.0",
+    "pair": {
+      "p": {
+        "net": "TX_P",
+        "from_pad": "J1.1",
+        "to_pad": "J2.1"
+      },
+      "n": {
+        "net": "TX_N",
+        "from_pad": "J1.2",
+        "to_pad": "J2.2"
+      }
+    }
+  },
+  "layers": [
+    {
+      "id": "5",
+      "kind": "dielectric",
+      "thickness": 0.8,
+      "material": "SIPI equivalent coating",
+      "er": 3.4,
+      "df": 0.0
+    },
+    {
+      "id": "1",
+      "kind": "copper",
+      "thickness": 1.4,
+      "material": "Copper",
+      "er": 0.0,
+      "df": 0.0
+    },
+    {
+      "id": "361",
+      "kind": "dielectric",
+      "thickness": 4.0,
+      "material": "SIPI model dielectric",
+      "er": 3.4,
+      "df": 0.0
+    },
+    {
+      "id": "2",
+      "kind": "copper",
+      "thickness": 1.4,
+      "material": "Copper",
+      "er": 0.0,
+      "df": 0.0
+    }
+  ],
+  "pads": [
+    {
+      "id": "67204d8b80ee1e2921de2cf833c6a51f",
+      "endpoint": "J2.2",
+      "net": "TX_N",
+      "layers": [
+        "1"
+      ],
+      "center": [
+        2559.1,
+        191.9
+      ],
+      "copper": [
+        {
+          "outline": [
+            [
+              2549.25,
+              188.95000000000002
+            ],
+            [
+              2568.95,
+              188.95000000000002
+            ],
+            [
+              2568.95,
+              194.85
+            ],
+            [
+              2549.25,
+              194.85
+            ]
+          ],
+          "holes": []
+        }
+      ]
+    },
+    {
+      "id": "67204d8b80ee1e29311e8ffedef6a912",
+      "endpoint": "J2.1",
+      "net": "TX_P",
+      "layers": [
+        "1"
+      ],
+      "center": [
+        2559.1,
+        201.9
+      ],
+      "copper": [
+        {
+          "outline": [
+            [
+              2549.25,
+              198.95000000000002
+            ],
+            [
+              2568.95,
+              198.95000000000002
+            ],
+            [
+              2568.95,
+              204.85
+            ],
+            [
+              2549.25,
+              204.85
+            ]
+          ],
+          "holes": []
+        }
+      ]
+    },
+    {
+      "id": "adde17e6d6c14e1e21de2cf833c6a51f",
+      "endpoint": "J1.2",
+      "net": "TX_N",
+      "layers": [
+        "1"
+      ],
+      "center": [
+        196.9,
+        191.9
+      ],
+      "copper": [
+        {
+          "outline": [
+            [
+              187.05,
+              188.95000000000002
+            ],
+            [
+              206.75,
+              188.95000000000002
+            ],
+            [
+              206.75,
+              194.85
+            ],
+            [
+              187.05,
+              194.85
+            ]
+          ],
+          "holes": []
+        }
+      ]
+    },
+    {
+      "id": "adde17e6d6c14e1e311e8ffedef6a912",
+      "endpoint": "J1.1",
+      "net": "TX_P",
+      "layers": [
+        "1"
+      ],
+      "center": [
+        196.9,
+        201.9
+      ],
+      "copper": [
+        {
+          "outline": [
+            [
+              187.05,
+              198.95000000000002
+            ],
+            [
+              206.75,
+              198.95000000000002
+            ],
+            [
+              206.75,
+              204.85
+            ],
+            [
+              187.05,
+              204.85
+            ]
+          ],
+          "holes": []
+        }
+      ]
+    }
+  ],
+  "lines": [
+    {
+      "id": "aaddcabf4ddb2e20",
+      "net": "TX_P",
+      "layer": "1",
+      "start": [
+        196.8503937,
+        201.8503937
+      ],
+      "end": [
+        2559.0551181,
+        201.8503937
+      ],
+      "width": 5.0,
+      "locked": false
+    },
+    {
+      "id": "b47df379c1f5d6b7",
+      "net": "TX_N",
+      "layer": "1",
+      "start": [
+        196.8503937,
+        191.8503937
+      ],
+      "end": [
+        2559.0551181,
+        191.8503937
+      ],
+      "width": 5.0,
+      "locked": false
+    }
+  ],
+  "arcs": [],
+  "vias": [],
+  "pours": [
+    {
+      "id": "8ae04fdd0c579834",
+      "parent_id": "8ae04fdd0c579834",
+      "layer": "2",
+      "net": "GND",
+      "fill_status": "unknown",
+      "fills": [],
+      "outline": []
+    }
+  ],
+  "editor_version": "4.1.128",
+  "input_sha256": "60dee34a4320612e4d8ba5d0e286db2867720c9e09cfd137ebb9726336929256",
+  "diagnostics": {
+    "version": "1.0",
+    "items": [
+      {
+        "stage": "capture",
+        "code": "UNVERIFIED_FILL_GEOMETRY",
+        "path": "/pours",
+        "message": "Native fill coordinates or polarity unverified",
+        "blocking": false,
+        "primitive_ids": [
+          "01ed5bc02b3f6cc7"
+        ],
+        "hint": null
+      },
+      {
+        "stage": "capture",
+        "code": "UNVERIFIED_FILL_GEOMETRY",
+        "path": "/pours",
+        "message": "Native fill coordinates or polarity unverified",
+        "blocking": false,
+        "primitive_ids": [
+          "57e476facb5ab630"
+        ],
+        "hint": null
+      },
+      {
+        "stage": "capture",
+        "code": "UNVERIFIED_FILL_GEOMETRY",
+        "path": "/pours",
+        "message": "Native fill coordinates or polarity unverified",
+        "blocking": false,
+        "primitive_ids": [
+          "8ff683d36c74a9dd"
+        ],
+        "hint": null
+      },
+      {
+        "stage": "capture",
+        "code": "UNVERIFIED_FILL_GEOMETRY",
+        "path": "/pours",
+        "message": "Native fill coordinates or polarity unverified",
+        "blocking": false,
+        "primitive_ids": [
+          "9afffe357a1bea4b"
+        ],
+        "hint": null
+      },
+      {
+        "stage": "capture",
+        "code": "UNVERIFIED_FILL_GEOMETRY",
+        "path": "/pours",
+        "message": "Native fill coordinates or polarity unverified",
+        "blocking": false,
+        "primitive_ids": [
+          "cc03dd9589d9956a"
+        ],
+        "hint": null
+      },
+      {
+        "stage": "capture",
+        "code": "UNKNOWN_FRESHNESS",
+        "path": "/pours",
+        "message": "Poured cache freshness unverified",
+        "blocking": false,
+        "primitive_ids": [
+          "8ae04fdd0c579834"
+        ],
+        "hint": null
+      },
+      {
+        "stage": "capture",
+        "code": "UNKNOWN_PLANE",
+        "path": "/pours",
+        "message": "No live LAYER_FILL evidence",
+        "blocking": false,
+        "primitive_ids": [],
+        "hint": null
+      }
+    ]
+  }
+}
