@@ -47,3 +47,19 @@ python -I -B -X utf8 examples/snapshots/A/probe_copper.py
 ```
 
 旧入口、从原件生成附证和复核已有附证都应得到与冻结 `diagnostics.json` 字节相同的诊断，不写任何结果文件；附证模式另外确认 `coverage=UNKNOWN`，两项 `UNKNOWN_PLANE` 仍阻断。探针验证两个会被 float64 舍入掩盖的坐标/ARC 差异、等值数字写法、数值类型、K02 JSON 拒收和旧 D01 能力，以及缺参数、不可读或超限输入、错原件、错 raw、附件错绑和旧附证格式。D02 的 `D02-A-POURED-WITNESS-1` 没有自动迁移；重建新附证要从原始 PCB 和已校验的 `RawBoard` 开始。旧 v1 消费者（包括 K04/K05）不传附证就不需要迁移。`copper-witness/1` 仅支持 D01 已知序列化器的普通 `POURED`；既不支持 `LAYER_FILL`，也没有证明比例、轴向、极性或缓存新鲜度，不能产生 `Snapshot` 或代签 G01。
+
+## 新复建 A：承接 D02 归档，复跑两个阻断
+
+仅用于获准处理的公开 A 复建副本。先在具备 D01 严格覆铜接口的 D02 环境运行 `capture_a.py --verify-rebuilt`，确认同一目录和同一组外部锁返回 `ARCHIVE_VERIFIED`。`$capturePin` 是独立交接锁定的 `capture-rebuilt.json` **文件**摘要；`$indexPin`、`$pcbPin` 是独立复建原件索引及 PCB 字节摘要。不要从待核归档或其附件自行计算再填作外部锁；`--verify-rebuilt` 也不能证明人工读数或实铜。随后在装有 D04 `geometry` 依赖及 D01/K02 接口的 Python 3.13 环境运行：
+
+```powershell
+python -I -B -X utf8 examples/snapshots/A/check_rebuilt_capture.py `
+  --archive $verifiedD02Archive --capture-sha256 $capturePin `
+  --rebuilt-index-sha256 $indexPin --rebuilt-pcb-sha256 $pcbPin
+```
+
+入口先核清单文件摘要，再读取固定的 `raw.json`、`copper-witness.json`、`SIPI_A_Uniform/SIPI_A_Uniform.eprj3` 和 `SIPI_A_Uniform/pcb/SIPI_A_Uniform.epcb2`。归档中的索引是**关闭后副本**，可以与复建原件索引字节不同；关闭时的索引摘要来自已锁定清单，PCB 始终须符合外部锁。清单锁住同次 v1 对象、采集投影摘要和附件文件字节；D01/K02 独立核所选 PCB 的逻辑修订、覆铜归属及原生数字和全部路径。此入口不替代 D02 的固定布局、原始投影和观察记录验证，也不接受旧公开 PCB、未复建的材料包或旧的 `capture.json`。
+
+退出码 **2** 及 JSON `BLOCKED_UNKNOWN_PLANE` 表示已复跑两项独立阻断：完整 P/N 铜包络和 X 4–66、Y 4–6 mm 整带，各自的诊断都关联**本次**两根线、覆铜及全部五个缓存区域。脱敏输出仅含候选中心线轨迹（有向、按 P/N）、几何尺寸和声明带范围，单位 mm；不输出源路径、图元 ID、摘要或原始诊断。缺件、错锁、无法绑定、非预期阻断或无严格接口均退出 **1**，只向 stderr 输出固定状态码。该检查不写盘、不联网、不打开编辑器，且没有可用快照或 G01 通过的退出状态。
+
+最终成像、参考网实铜、孔槽及极性、坐标方向及比例、缓存新鲜度均未核实。候选轨迹和回流带不是原生覆铜路径的量测结果。`python -I -B -m pytest -q examples/snapshots/A/test_rebuilt_capture.py` 使用具名合成归档检查交接，不是实际复建、现场标定或实板验收。
