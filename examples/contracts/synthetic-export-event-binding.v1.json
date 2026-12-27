@@ -1,0 +1,47 @@
+{
+  "format": "export-event-binding/1",
+  "source": {
+    "kind": "synthetic",
+    "board_id": "synthetic-witness-覆铜",
+    "revision": "synthetic-open-replay-01",
+    "editor_version": "synthetic-1",
+    "input_sha256": "137f97390633d95ec479e6137ea3f23f76858af1dc7934af9b5b9153d7c5fe5d",
+    "raw_sha256": "a8588982bd296ae517c8c04449c09d58fdafd70714e1917a314042db519819cb"
+  },
+  "capture_id": "TEST_DOUBLE-capture-1",
+  "capture_state": {
+    "session_id": "TEST_DOUBLE-session-1",
+    "pcb_uuid": "TEST_DOUBLE-pcb-doc",
+    "active_state_sha256": "f9684c24d7e6753d198d625a11d7d27b063125312d7ed3733ecfc129cc0b8c51",
+    "index_sha256": "98345dc724d0fdfba1a30aa7fe49be92995d918d3377a856e6480285181a2a83",
+    "pcb_sha256": "f0e48b3d1dcab45bf34f810abd5472e20d04f7ae8a3be4536a8505f7121d9a9b"
+  },
+  "export_id": "TEST_DOUBLE-export-1",
+  "before": {
+    "session_id": "TEST_DOUBLE-session-1",
+    "pcb_uuid": "TEST_DOUBLE-pcb-doc",
+    "active_state_sha256": "f9684c24d7e6753d198d625a11d7d27b063125312d7ed3733ecfc129cc0b8c51",
+    "index_sha256": "98345dc724d0fdfba1a30aa7fe49be92995d918d3377a856e6480285181a2a83",
+    "pcb_sha256": "f0e48b3d1dcab45bf34f810abd5472e20d04f7ae8a3be4536a8505f7121d9a9b"
+  },
+  "after": {
+    "session_id": "TEST_DOUBLE-session-1",
+    "pcb_uuid": "TEST_DOUBLE-pcb-doc",
+    "active_state_sha256": "f9684c24d7e6753d198d625a11d7d27b063125312d7ed3733ecfc129cc0b8c51",
+    "index_sha256": "98345dc724d0fdfba1a30aa7fe49be92995d918d3377a856e6480285181a2a83",
+    "pcb_sha256": "f0e48b3d1dcab45bf34f810abd5472e20d04f7ae8a3be4536a8505f7121d9a9b"
+  },
+  "repour": "NONE_ATTESTED",
+  "save": "NONE_ATTESTED",
+  "settings_sha256": "e018942717f7ed7fac082551d3c92d1686455172e2eb87051137980a87062c9a",
+  "archive_sha256": "959ce76b56e79734108177ecee5fb8b4d70f620e7f9cd14836fc0dbfbfbc541b",
+  "reference": {
+    "signal_layer": "L1",
+    "layer": "L2",
+    "net": "GND",
+    "pour_id": "poured-a",
+    "parent_id": "boundary-a",
+    "member": "TEST_DOUBLE_reference.GBL",
+    "member_sha256": "a5ee37d74aea8ee9acde1bac76d7f8113e74406a1c4f104f7172cd04a97ef009"
+  }
+}

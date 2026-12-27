@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "export-event-binding/1: detached fabrication export source receipt",
+  "description": "Structure only. This record cannot attest its own origin, material polarity or effective copper.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format", "source", "capture_id", "capture_state", "export_id", "before", "after",
+    "repour", "save", "settings_sha256", "archive_sha256", "reference"
+  ],
+  "properties": {
+    "format": {"const": "export-event-binding/1"},
+    "source": {"$ref": "#/$defs/raw_source"},
+    "capture_id": {"$ref": "#/$defs/id"},
+    "capture_state": {"$ref": "#/$defs/state"},
+    "export_id": {"$ref": "#/$defs/id"},
+    "before": {"$ref": "#/$defs/state"},
+    "after": {"$ref": "#/$defs/state"},
+    "repour": {"$ref": "#/$defs/activity"},
+    "save": {"$ref": "#/$defs/activity"},
+    "settings_sha256": {"$ref": "#/$defs/sha256"},
+    "archive_sha256": {"$ref": "#/$defs/sha256"},
+    "reference": {"$ref": "#/$defs/reference"}
+  },
+  "$defs": {
+    "id": {"type": "string", "maxLength": 512, "pattern": "\\S"},
+    "sha256": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$"},
+    "activity": {"enum": ["NONE_ATTESTED", "OBSERVED", "UNKNOWN"]},
+    "raw_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "board_id", "revision", "editor_version", "input_sha256", "raw_sha256"],
+      "properties": {
+        "kind": {"enum": ["synthetic", "jlceda-cli"]},
+        "board_id": {"$ref": "#/$defs/id"},
+        "revision": {"$ref": "#/$defs/id"},
+        "editor_version": {"$ref": "#/$defs/id"},
+        "input_sha256": {"$ref": "#/$defs/sha256"},
+        "raw_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id", "pcb_uuid", "active_state_sha256", "index_sha256", "pcb_sha256"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/id"},
+        "pcb_uuid": {"$ref": "#/$defs/id"},
+        "active_state_sha256": {"$ref": "#/$defs/sha256"},
+        "index_sha256": {"$ref": "#/$defs/sha256"},
+        "pcb_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["signal_layer", "layer", "net", "pour_id", "parent_id", "member", "member_sha256"],
+      "properties": {
+        "signal_layer": {"$ref": "#/$defs/id"},
+        "layer": {"$ref": "#/$defs/id"},
+        "net": {"$ref": "#/$defs/id"},
+        "pour_id": {"$ref": "#/$defs/id"},
+        "parent_id": {"$ref": "#/$defs/id"},
+        "member": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,126}[A-Za-z0-9_-](?![\\s\\S])"
+        },
+        "member_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    }
+  }
+}

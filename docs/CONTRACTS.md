@@ -99,6 +99,24 @@ D01 可显式交付附证；D02 的 A 专用脱敏见证不是此格式，也不
 
 影响 D01 的显式生成/重验接口，以及 D02、B02 对来源的核对；D03/D04、K04/K05、V03 及旧调用者无需迁移。此格式不会替换 v1 API 观测、焊盘铜轮廓、参考面或诊断，不影响 `UNKNOWN_PLANE` 或 B02 的 1 µm 预检门槛，不承担实板验收。
 
+## 独立的导出来源绑定草案：`export-event-binding/1`
+
+K02 #2 的显式来源边界，用于 D01 接口开发。使用[独立 Schema](../schemas/export-event-binding-v1.schema.json)和 `from jlceda_sipi.contracts import export_event`。不注册到 v1 读写器，不修改 `RawBoard`、`Snapshot`、`copper-witness/1`、`pad-center-witness/1` 或现有告警。**一致性不是认证，也不是有效铜。** 本草案不发布可信事件、不采集、不生成快照，没有生产消费者。
+
+| 输入 | 绑定及责任 |
+|---|---|
+| `receipt_bytes` 与 `expected_receipt_sha256` | 调用方从独立信任来源选定**本次**导出回执的原始 UTF-8 字节摘要。该来源须担保这一份回执中的采集、活动板状态和生成产物属于同一绑定关系，而非仅锁住收到的 ZIP。先核摘要、后解析，换版、重排字段和换行都不能沿用既有外锁。不能从待验附件或 `sha256(receipt_bytes)` 自行建立信任。K02 不能认证外锁的持有者。 |
+| `raw` 与 `capture: CaptureInput` | 保留并核对 `kind`、板 ID、逻辑修订、编辑器版本、`input_sha256` 和按 `copper.raw_sha256` 重算的 v1 内容摘要。另由独立采集入参提供事件 ID、会话 ID、PCB 文档 UUID 和可重算的完整活动状态记录字节。活动记录应覆盖未保存的几何与铺铜状态；保存字节、逻辑修订、可见地标或 v1 投影不能代替它。K02 拒与索引、PCB、v1 投影或规范内容摘要相同的直接替代，不能识别另作包装的保存件；D01 负责从独立来源验证活动记录。 |
+| `index_bytes`、`pcb_bytes`、`settings_bytes`、`archive_bytes` | 重算各自 SHA-256。已采活动状态和导出前/后会话、文档、活动、索引、PCB 均须精确对应。仅支持同状态且整个导出窗口经独立观察陈述 `repour=save=NONE_ATTESTED`；相等前后值不能替代过程观察，`OBSERVED` 或 `UNKNOWN` 均不通过。设置字节的记录与解释归 D01，K02 不启动生成器。 |
+| `target: ReferenceTarget` | 独立指定信号层、相邻参考层、参考网、`RawPour.id`，核四个有向端点均位于单一外层、层与参考网/父图元匹配；不以 ZIP 文件名推层。此草案只关联外层单参考与普通 `POURED`，不接 `LAYER_FILL`、内层双参考或全层铜归属。 |
+| `reference.member` 与 `member_sha256` | 按原始 ZIP 中的唯一、大小写精确叶名读取指定成员，重算完整展开字节摘要。拒绝重名、大小写或 Unicode 规范化别名；核全部本地头与中央目录相符、无未索引或重叠成员。窄输入为 8 MiB 以内平面单卷 ZIP32，最多 128 项，FAT/Unix 常规文件，Stored/Deflate，允许 UTF-8 标志，无附加字段、注释、数据描述符、加密或 ZIP64；每项最多 16 MiB、总声明展开不超过 32 MiB。只展开所选成员，检查完整流、精确长度和 CRC；不释放文件，不验证其他层数据或它们的 CRC，不解析制造指令。 |
+
+`loads(text: str | bytes) -> ExportEventBinding`、`from_document`、`dumps` 只做严格结构检查和不可变记录往返；JSON 不接受重复成员或未知字段。`validate_binding(receipt_bytes, *, expected_receipt_sha256, raw, capture, target, index_bytes, pcb_bytes, settings_bytes, archive_bytes) -> None` 检查关联，失败抛 `ContractError`；`/raw/...` 指旧档自身的诊断，`/expected_receipt_sha256` 指外锁。`None` 只代表项目间已一致，**不是**下游可消费的通过凭证。独立事件生成、状态记录粒度、外部身份、权威材料极性、严格图形解析或显式支持的兼容规则仍待单独验证；不得用状态字符串、候选 JSON、重算自报摘要、正铜猜测或截图补齐。
+
+下游：D01 #6 应先定义可审计的独立来源与信任策略，实证不足不产生入库凭证；D02 #7 的采集及普通覆铜核对不因本草案改变；D04 #11 不作为 `confirmed_planes` 或 `RawPour.fills` 的替代，仍须按适用参考网和配准核完整 P/N 包络及声明回流带；K04 #17、K05 #24、R01 #22、V03 #25 不自动迁移旧档或把来源一致性当求解成功。没有可信同次观察的现有候选继续拒作生产输入。
+
+[具名合成样本](../examples/contracts/synthetic-export-event-binding.v1.json)复用既有合成 v1 数据。测试用 `TEST_DOUBLE` 字节制造并锁定活动记录、设置和 ZIP，选中成员故意不是可成像 Gerber。正例只展示绑定，反例包含改包后重算自报摘要、活动与保存冲突、错版/层/网、带重复成员的 ZIP 及旧版往返。使用下节相同的契约测试入口。
+
 ## 样本及复跑
 
 [examples/contracts](../examples/contracts/) 是合成的接口夹具，数值及哈希占位符不是物理解、硬件数据或独立参考。`snapshot.missing-dk.invalid.v1.json` 是**应当拒绝**的输入；`section-result.not-converged`、`decision.insufficient`、`diff.incomparable` 和 `run.failed` 是**可读取的失败记录**。原[缩颈样本](../examples/design/neck.snapshot.json) 保持不变。
