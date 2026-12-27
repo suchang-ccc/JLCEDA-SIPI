@@ -30,6 +30,7 @@ published = writer.finish(Run(
 - CSV 的 `None` 写为空单元格，JSON 则保留 `null`。CSV 拒绝非有限实数及任一分量非有限的复数（包括 NumPy 标量）；文本仍按文本保存。SDD 按 TDD 将有限复数拆为实、虚两列。
 - 输入无效或计算中断时按 K02 设置 `FAILED` / `PARTIAL` 和阻断诊断，只归档本次有效证据。未经 `finish` 发布的目录不能加载。发布失败后保留现场，在新目录重试。
 - 目录已存在抛 `FileExistsError`。无效的 K02 写入记录抛 `ContractError`；清单缺失、证据变更和错误父引用抛 `StorageError`。底层写入失败仍抛 `OSError`。
+- `Artifact.path` 只接受运行内的可移植 POSIX 相对名称。驱动器前缀（包括同盘和嵌套）、带冒号的 NTFS 流、UNC 等不会被改写成可接受的路径；读写产物都拒绝。合法嵌套相对名称及既有可移植清单不变。该限制不限制调用者显式指定的运行根目录或原始输入文件路径。
 
 ## H01 / R01 读取
 

@@ -29,7 +29,9 @@ class StorageError(ValueError):
 
 def _path(root: Path, name: str) -> Path:
     parts = name.split("/")
-    if "\\" in name or any(not p.strip() or p in (".", "..") or isreserved(p) for p in parts):
+    # isreserved() treats an initial drive prefix as path syntax, not a
+    # filename component. Reject it before joining even on the same drive.
+    if "\\" in name or ":" in name or any(not p.strip() or p in (".", "..") or isreserved(p) for p in parts):
         raise StorageError(f"Invalid run-relative path: {name!r}")
     path = root
     for part in parts:
