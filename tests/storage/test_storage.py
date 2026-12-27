@@ -6,12 +6,12 @@ from decimal import Decimal
 from fractions import Fraction
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import numpy as np
 import pytest
 
-from jlceda_sipi.contracts import ContractError, Run, RunRef, RunStatus, Setup, dumps, loads, to_document
+from jlceda_sipi.contracts import Artifact, ContractError, Run, RunRef, RunStatus, Setup, dumps, loads, to_document
 from jlceda_sipi.storage import (
     RunWriter, StorageError, cache_key, comparison_key, file_sha256, load_run,
 )
@@ -142,6 +142,87 @@ def test_invalid_paths(tmp_path, name):
     with pytest.raises(StorageError):
         writer.write_bytes(name, b"")
     assert not list(writer.directory.iterdir())
+
+
+@pytest.mark.parametrize("name", [
+    "D:", "D:file.txt", "d:/file.txt", "nested/D:file.txt", "nested/D:/file.txt",
+    "E:file.txt", "E:/file.txt", "dir/report.txt:stream", "//server/share/file.txt",
+    r"\\server\share\file.txt", r"\\?\D:\file.txt",
+])
+def test_foreign_path_syntax_rejected_before_any_filesystem_work(tmp_path, monkeypatch, name):
+    writer = RunWriter(tmp_path / "run")
+
+    def unexpected_io(*_args, **_kwargs):
+        pytest.fail("nonportable artifact reached a filesystem path operation")
+
+    # Do not actually probe or write to a drive, UNC device or external path.
+    with monkeypatch.context() as patch:
+        for check in ("is_symlink", "is_junction", "resolve", "mkdir", "open"):
+            patch.setattr(Path, check, unexpected_io)
+        with pytest.raises(StorageError, match="Invalid run-relative path"):
+            writer.write_bytes(name, b"")
+    assert list(writer.directory.iterdir()) == []
+
+
+def _drive(tmp_path):
+    # On Windows this is the drive of the test directory, not an assumed C: or D:.
+    return PureWindowsPath(tmp_path).drive or "D:"
+
+
+@pytest.mark.parametrize("form", ["{drive}/response.json", "{drive}response.json",
+                                  "curves/{drive}result.csv", "curves/{drive}/result.csv"])
+def test_real_same_drive_paths_do_not_alias_run_files(tmp_path, form):
+    writer = RunWriter(tmp_path / "run")
+    name = form.format(drive=_drive(tmp_path))
+    with pytest.raises(StorageError, match="Invalid run-relative path"):
+        writer.write_bytes(name, b"should not be created")
+    assert list(writer.directory.iterdir()) == []
+
+
+def test_read_rejects_same_drive_alias_even_with_correct_artifact_hash(tmp_path):
+    saved = _publish(tmp_path / "run")
+    item = next(a for a in saved.run.artifacts if a.path == "response.json")
+    drive_path = _drive(tmp_path) + "/response.json"
+    improper = replace(saved, run=replace(saved.run, artifacts=tuple(
+        replace(a, path=drive_path) if a == item else a for a in saved.run.artifacts
+    )))
+    with pytest.raises(StorageError, match="Invalid run-relative path"):
+        improper.read_bytes(drive_path)
+    assert saved.read_bytes("response.json") == b'{\n  "return_loss_db": null\n}\n'
+
+
+def test_loading_checks_path_syntax_even_if_manifest_and_hash_match(tmp_path):
+    saved = _publish(tmp_path / "run")
+    directory = saved.directory
+    drive_path = _drive(tmp_path) + "/response.json"
+    run = replace(saved.run, artifacts=tuple(
+        Artifact(drive_path, a.sha256) if a.path == "response.json" else a
+        for a in saved.run.artifacts
+    ))
+    data = dumps(run).encode()
+    manifest = json.loads((directory / "manifest.json").read_bytes())
+    manifest["artifacts"]["run.json"] = hashlib.sha256(data).hexdigest()
+    manifest["artifacts"] = {
+        drive_path if k == "response.json" else k: v for k, v in manifest["artifacts"].items()
+    }
+    (directory / "run.json").write_bytes(data)
+    (directory / "manifest.json").write_bytes((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
+    with pytest.raises(StorageError, match="Invalid run-relative path|Invalid run.json"):
+        load_run(directory)
+    assert (directory / "response.json").read_bytes() == b'{\n  "return_loss_db": null\n}\n'
+
+
+def test_nested_unicode_relative_paths_round_trip(tmp_path):
+    writer = RunWriter(tmp_path / "run")
+    writer.copy_input("source/校准.json", SAMPLES / "setup.v1.json")
+    name = "曲线 01/SDD21_v1.0.csv"
+    writer.write_csv(name, ["frequency_hz", "s21_db"], [(1, 0)])
+    saved = writer.finish(_run())
+    opened = load_run(writer.directory, expected=saved.ref)
+    assert opened.read_bytes(name) == b"frequency_hz,s21_db\n1,0\n"
+    assert json.loads((writer.directory / "manifest.json").read_bytes())["artifacts"][name] == file_sha256(
+        writer.directory / name
+    )
 
 
 def test_distinct_key_domains_and_explicit_nulls():
