@@ -105,11 +105,11 @@ K02 #2 的显式来源边界，用于 D01 接口开发。使用[独立 Schema](.
 
 | 输入 | 绑定及责任 |
 |---|---|
-| `receipt_bytes` 与 `expected_receipt_sha256` | 调用方从独立信任来源选定**本次**导出回执的原始 UTF-8 字节摘要。先核摘要、后解析，重排字段和换行也要重新获得授权锁。不能从待验附件、收到 ZIP 时的摘要或 `sha256(receipt_bytes)` 自行建立信任。换成另一次完整回执也不能沿用既有外锁。K02 不能认证外锁的持有者。 |
-| `raw` 与 `capture: CaptureInput` | 保留并核对 `kind`、板 ID、逻辑修订、编辑器版本、`input_sha256` 和按 `copper.raw_sha256` 重算的 v1 内容摘要。另由独立采集入参提供事件 ID、会话 ID、PCB 文档 UUID 和可重算的完整活动状态记录字节。活动记录应覆盖未保存的几何与铺铜状态；保存字节、逻辑修订、可见地标或 v1 投影不能代替它。K02 比对字节，不判断记录者是否确实观测了活动状态、UUID 或版本。 |
+| `receipt_bytes` 与 `expected_receipt_sha256` | 调用方从独立信任来源选定**本次**导出回执的原始 UTF-8 字节摘要。该来源须担保这一份回执中的采集、活动板状态和生成产物属于同一绑定关系，而非仅锁住收到的 ZIP。先核摘要、后解析，换版、重排字段和换行都不能沿用既有外锁。不能从待验附件或 `sha256(receipt_bytes)` 自行建立信任。K02 不能认证外锁的持有者。 |
+| `raw` 与 `capture: CaptureInput` | 保留并核对 `kind`、板 ID、逻辑修订、编辑器版本、`input_sha256` 和按 `copper.raw_sha256` 重算的 v1 内容摘要。另由独立采集入参提供事件 ID、会话 ID、PCB 文档 UUID 和可重算的完整活动状态记录字节。活动记录应覆盖未保存的几何与铺铜状态；保存字节、逻辑修订、可见地标或 v1 投影不能代替它。K02 拒与索引、PCB、v1 投影或规范内容摘要相同的直接替代，不能识别另作包装的保存件；D01 负责从独立来源验证活动记录。 |
 | `index_bytes`、`pcb_bytes`、`settings_bytes`、`archive_bytes` | 重算各自 SHA-256。已采活动状态和导出前/后会话、文档、活动、索引、PCB 均须精确对应。仅支持同状态且整个导出窗口经独立观察陈述 `repour=save=NONE_ATTESTED`；相等前后值不能替代过程观察，`OBSERVED` 或 `UNKNOWN` 均不通过。设置字节的记录与解释归 D01，K02 不启动生成器。 |
 | `target: ReferenceTarget` | 独立指定信号层、相邻参考层、参考网、`RawPour.id`，核四个有向端点均位于单一外层、层与参考网/父图元匹配；不以 ZIP 文件名推层。此草案只关联外层单参考与普通 `POURED`，不接 `LAYER_FILL`、内层双参考或全层铜归属。 |
-| `reference.member` 与 `member_sha256` | 按原始 ZIP 中的唯一、大小写精确叶名读取指定成员，重算解压后原始字节摘要。拒绝重名、大小写或 Unicode 规范化别名。不释放文件，不用成员摘要替代 ZIP 外层锁。窄输入为 8 MiB 以内的平面 ZIP，最多 128 项，Stored/Deflate，每项最多 16 MiB、总声明展开不超过 32 MiB；K02 只读所选成员，不验证其他层内容或它们的 CRC，也不解析制造指令。 |
+| `reference.member` 与 `member_sha256` | 按原始 ZIP 中的唯一、大小写精确叶名读取指定成员，重算完整展开字节摘要。拒绝重名、大小写或 Unicode 规范化别名；核全部本地头与中央目录相符、无未索引或重叠成员。窄输入为 8 MiB 以内平面单卷 ZIP32，最多 128 项，FAT/Unix 常规文件，Stored/Deflate，允许 UTF-8 标志，无附加字段、注释、数据描述符、加密或 ZIP64；每项最多 16 MiB、总声明展开不超过 32 MiB。只展开所选成员，检查完整流、精确长度和 CRC；不释放文件，不验证其他层数据或它们的 CRC，不解析制造指令。 |
 
 `loads(text: str | bytes) -> ExportEventBinding`、`from_document`、`dumps` 只做严格结构检查和不可变记录往返；JSON 不接受重复成员或未知字段。`validate_binding(receipt_bytes, *, expected_receipt_sha256, raw, capture, target, index_bytes, pcb_bytes, settings_bytes, archive_bytes) -> None` 检查关联，失败抛 `ContractError`；`/raw/...` 指旧档自身的诊断，`/expected_receipt_sha256` 指外锁。`None` 只代表项目间已一致，**不是**下游可消费的通过凭证。独立事件生成、状态记录粒度、外部身份、权威材料极性、严格图形解析或显式支持的兼容规则仍待单独验证；不得用状态字符串、候选 JSON、重算自报摘要、正铜猜测或截图补齐。
 

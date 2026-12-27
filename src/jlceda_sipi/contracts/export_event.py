@@ -9,10 +9,11 @@ import json
 from pathlib import Path
 import re
 import stat
+from struct import Struct, error as StructError
 from typing import Literal, NoReturn
 import unicodedata
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
-from zlib import error as DeflateError
+from zlib import crc32, decompressobj, error as DeflateError
 
 from jsonschema import Draft202012Validator
 
@@ -29,6 +30,12 @@ _RECEIPT_LIMIT = 64 * 1024
 _ZIP_LIMIT = 8 * _MIB
 _MEMBER_LIMIT = 16 * _MIB
 _TOTAL_LIMIT = 32 * _MIB
+# PKWARE APPNOTE §§4.3.7, 4.3.12 and 4.3.16. This is not a general ZIP reader.
+_LOCAL_HEADER = Struct("<4s5H3I2H")
+_CENTRAL_HEADER = Struct("<4s6H3I5H2I")
+_ZIP_END = Struct("<4s4H2IH")
+_ZIP_UTF8 = 1 << 11
+_DOS_NON_FILE = 0x18  # Volume label or directory.
 
 Activity = Literal["NONE_ATTESTED", "OBSERVED", "UNKNOWN"]
 
@@ -213,6 +220,12 @@ def _bind_event(receipt, capture, index_bytes, pcb_bytes):
         "index_sha256": _digest(index_bytes, ("capture_state", "index_sha256")),
         "pcb_sha256": _digest(pcb_bytes, ("capture_state", "pcb_sha256")),
     }
+    if observed["active_state_sha256"] in {
+        observed["index_sha256"], observed["pcb_sha256"], receipt.source.raw_sha256,
+        receipt.source.input_sha256,
+    }:
+        _fail("ACTIVE_STATE_SUBSTITUTION", ("capture_state", "active_state_sha256"),
+              "Active state cannot be substituted with saved source or a v1 capture digest")
     for field, actual in observed.items():
         _same(getattr(receipt.capture_state, field), actual, "CAPTURE_STATE_MISMATCH",
               ("capture_state", field), "Does not match independently observed capture input")
@@ -264,40 +277,106 @@ def _bind_reference(ref: ReferenceMember, raw: RawBoard, target: ReferenceTarget
         _fail("AMBIGUOUS_POUR_IDENTITY", ("reference", "parent_id"), "Pour identity collides with another primitive")
 
 
+def _archive_issue(message) -> NoReturn:
+    _fail("INVALID_EXPORT_ARCHIVE", ("archive_sha256",), message)
+
+
 def _member_digest(data: bytes, name: str) -> str:
+    """Verify a narrow contiguous ZIP32 container, then decode one exact member.
+
+    ZipFile supplies the central entries; do not rely on ZipExtFile.read() for
+    exact member size or stream consumption. No file is extracted.
+    """
     if not data.startswith(b"PK\x03\x04"):
-        _fail("INVALID_EXPORT_ARCHIVE", ("archive_sha256",), "Expected a nonempty standalone ZIP")
+        _archive_issue("Expected a nonempty standalone ZIP")
     try:
         with ZipFile(BytesIO(data)) as archive:
             infos = archive.infolist()
             if not 1 <= len(infos) <= 128 or sum(i.file_size for i in infos) > _TOTAL_LIMIT:
-                _fail("INVALID_EXPORT_ARCHIVE", ("archive_sha256",), "ZIP member count or size exceeds limit")
+                _archive_issue("ZIP member count or size exceeds limit")
+            end = len(data) - _ZIP_END.size
+            signature, disk, cd_disk, disk_count, count, cd_size, cd_offset, note = _ZIP_END.unpack_from(data, end)
+            if (signature != b"PK\x05\x06" or (disk, cd_disk, note) != (0, 0, 0)
+                    or disk_count != count or count != len(infos) or cd_offset + cd_size != end):
+                _archive_issue("Expected a single-disk ZIP32 without archive comments or trailing data")
+
             seen = set()
+            spans = []
+            chosen = None
+            cursor = cd_offset
             for info in infos:
                 n = info.filename
-                alias = unicodedata.normalize("NFC", n.casefold())
+                alias = unicodedata.normalize("NFC", unicodedata.normalize("NFC", n).casefold())
                 if (n != info.orig_filename or not n or n.endswith((".", " "))
                         or any(ord(c) < 32 or c in '/\\:<>"|?*' for c in n)
-                        or len(n) > 255 or info.is_dir() or info.flag_bits & 1
+                        or len(n) > 255 or info.is_dir() or info.flag_bits & ~_ZIP_UTF8
                         or info.compress_type not in (ZIP_STORED, ZIP_DEFLATED)
+                        or info.extra or info.comment or info.external_attr & _DOS_NON_FILE
+                        or info.create_system not in (0, 3)  # MS-DOS/FAT or Unix
                         or not 0 <= info.file_size <= _MEMBER_LIMIT
+                        or info.extract_version not in (10, 20) or info.volume != 0
+                        or (info.compress_type == ZIP_STORED and info.compress_size != info.file_size)
                         or (info.create_system == 3
                             and stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG))):
-                    _fail("INVALID_EXPORT_ARCHIVE", ("archive_sha256",), "Unsupported ZIP member or encoding")
+                    _archive_issue("Unsupported ZIP member, flags, extra fields or sizes")
                 if alias in seen:
                     _fail("AMBIGUOUS_ARCHIVE_MEMBER", ("reference", "member"), "Duplicate or aliased ZIP member name")
                 seen.add(alias)
-            try:
-                info = archive.getinfo(name)
-            except KeyError:
+
+                encoding = "utf-8" if info.flag_bits & _ZIP_UTF8 else "cp437"
+                filename = n.encode(encoding)
+                central = _CENTRAL_HEADER.unpack_from(data, cursor)
+                if (central[0] != b"PK\x01\x02" or central[10:14] != (len(filename), 0, 0, 0)
+                        or central[-1] != info.header_offset):
+                    _archive_issue("Unexpected central header or offset")
+                cursor += _CENTRAL_HEADER.size
+                if data[cursor:cursor + len(filename)] != filename:
+                    _archive_issue("Central directory name is inconsistent")
+                cursor += len(filename)
+
+                offset = info.header_offset
+                if not 0 <= offset <= cd_offset - _LOCAL_HEADER.size:
+                    _archive_issue("Local member offset lies outside data")
+                local = _LOCAL_HEADER.unpack_from(data, offset)
+                # Needed version, flags, compression, DOS time/date, CRC, and both sizes.
+                start = offset + _LOCAL_HEADER.size
+                if (local[0] != b"PK\x03\x04" or local[1:9] != central[2:10]
+                        or local[9:] != (len(filename), 0)
+                        or data[start:start + len(filename)] != filename):
+                    _archive_issue("Local ZIP header does not agree with the central member")
+                start += len(filename)
+                stop = start + info.compress_size
+                if stop > cd_offset:
+                    _archive_issue("Member data extends past the central directory")
+                spans.append((offset, stop))
+                if n == name:
+                    chosen = (info, start, stop)
+
+            span_end = 0
+            for offset, stop in sorted(spans):
+                if span_end != offset:
+                    _archive_issue("Unindexed, overlapping or noncontiguous local members")
+                span_end = stop
+            if span_end != cd_offset or cursor != end:
+                _archive_issue("ZIP local members or central entries do not cover the declared archive")
+            if chosen is None:
                 _fail("MISSING_ARCHIVE_MEMBER", ("reference", "member"), "Exact locked member name is absent")
-            with archive.open(info, "r") as member:
-                value = member.read(info.file_size + 1)
+            info, start, stop = chosen
+            stored = data[start:stop]
+            if info.compress_type == ZIP_STORED:
+                value = stored
+            else:
+                stream = decompressobj(-15)  # ZIP's raw Deflate payload
+                value = stream.decompress(stored, info.file_size + 1)
+                if not stream.eof or stream.unconsumed_tail or stream.unused_data:
+                    _archive_issue("Selected Deflate stream is unfinished, oversized or has trailing bytes")
             if len(value) != info.file_size or not value:
                 _fail("INVALID_EXPORT_ARCHIVE", ("reference", "member"), "Selected member is empty or inconsistent")
+            if crc32(value) != info.CRC:
+                _archive_issue("Selected member CRC does not match the full decoded payload")
             return sha256(value).hexdigest()
-    except (BadZipFile, UnicodeError, OSError, EOFError, RuntimeError, NotImplementedError, DeflateError):
-        _fail("INVALID_EXPORT_ARCHIVE", ("archive_sha256",), "Could not read the selected ZIP member")
+    except (BadZipFile, UnicodeError, OSError, EOFError, RuntimeError, DeflateError, StructError):
+        _archive_issue("Could not read the selected ZIP member")
 
 
 def validate_binding(

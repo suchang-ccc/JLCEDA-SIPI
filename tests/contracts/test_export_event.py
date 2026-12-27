@@ -6,8 +6,10 @@ from io import BytesIO
 import json
 from pathlib import Path
 import stat
+from struct import pack_into, unpack_from
 import warnings
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zlib import crc32
 
 from jsonschema import Draft202012Validator
 import pytest
@@ -192,11 +194,14 @@ def test_raw_provenance_does_not_substitute_digest_or_source_kind(fixture, field
             "RAW_BINDING_MISMATCH", f"/source/{field}")
 
 
-def test_same_metadata_with_reversed_pn_has_different_raw_digest(fixture):
+@pytest.mark.parametrize("change", ["swap_pn", "reverse_p"])
+def test_same_metadata_with_changed_ordered_ports_has_different_raw_digest(fixture, change):
     pinned, args = fixture
     raw = args["raw"]
     pair = raw.selection.pair
-    other = replace(raw, selection=replace(raw.selection, pair=replace(pair, p=pair.n, n=pair.p)))
+    new_pair = (replace(pair, p=pair.n, n=pair.p) if change == "swap_pn" else
+                replace(pair, p=replace(pair.p, from_pad=pair.p.to_pad, to_pad=pair.p.from_pad)))
+    other = replace(raw, selection=replace(raw.selection, pair=new_pair))
     assert other.revision == raw.revision and other.input_sha256 == raw.input_sha256
     rejects(lambda: event.validate_binding(pinned, **(args | {"raw": other})),
             "RAW_BINDING_MISMATCH", "/source/raw_sha256")
@@ -346,6 +351,121 @@ def test_selected_bytes_not_just_header_or_digest(fixture, kind):
     data, negative = repin_test_double(doc, args | {"archive_bytes": raw})
     path = "/reference/member" if kind == "empty-member" else "/archive_sha256"
     rejects(lambda: event.validate_binding(data, **negative), "INVALID_EXPORT_ARCHIVE", path)
+
+
+@pytest.mark.parametrize("source", ["index_bytes", "pcb_bytes", "canonical_raw", "projection"])
+def test_pinned_saved_bytes_and_v1_payload_cannot_be_the_live_observation(fixture, source):
+    pinned, args = fixture
+    if source == "canonical_raw":
+        saved = contracts.dumps(args["raw"], indent=None).encode("utf-8")
+    elif source == "projection":
+        saved = b"synthetic RawBoard projection\n"
+    else:
+        saved = args[source]
+    doc = json.loads(pinned)
+    for key in ("capture_state", "before", "after"):
+        doc[key]["active_state_sha256"] = digest(saved)
+    data, negative = repin_test_double(doc, args | {"capture": replace(args["capture"], active_state_bytes=saved)})
+    rejects(lambda: event.validate_binding(data, **negative),
+            "ACTIVE_STATE_SUBSTITUTION", "/capture_state/active_state_sha256")
+
+
+def _assert_bad_layout(fixture, bad):
+    pinned, args = fixture
+    doc = json.loads(pinned) | {"archive_sha256": digest(bad)}
+    data, negative = repin_test_double(doc, args | {"archive_bytes": bad})
+    rejects(lambda: event.validate_binding(data, **negative), "INVALID_EXPORT_ARCHIVE", "/archive_sha256")
+
+
+def test_unselected_local_header_cannot_alias_the_locked_member(fixture):
+    raw = archive(((MEMBER, LAYER), ("X"+MEMBER[1:], b"TEST_DOUBLE different film")))
+    buf = bytearray(raw)
+    second = raw.index(b"PK\x03\x04", 4)
+    offset = second + 30  # fixed local ZIP header size
+    buf[offset:offset+len(MEMBER)] = MEMBER.encode("ascii")
+    _assert_bad_layout(fixture, bytes(buf))
+
+
+@pytest.mark.parametrize("compression", [0, ZIP_DEFLATED])
+def test_pinned_member_must_not_hash_only_a_prefix(fixture, compression):
+    raw = archive(((MEMBER, LAYER+b"TEST_DOUBLE hidden suffix\n"),), compression=compression)
+    buf = bytearray(raw)
+    central = raw.index(b"PK\x01\x02")
+    for offset in (14, central+16):
+        pack_into("<I", buf, offset, crc32(LAYER))
+    for offset in (22, central+24):
+        pack_into("<I", buf, offset, len(LAYER))
+    _assert_bad_layout(fixture, bytes(buf))
+
+
+def test_deflate_stream_must_consume_declared_input_without_suffix(fixture):
+    buf = bytearray(archive(compression=ZIP_DEFLATED))
+    central = buf.index(b"PK\x01\x02")
+    tail = b"TEST_DOUBLE ignored after first deflate stream"
+    buf[central:central] = tail
+    central += len(tail)
+    end = buf.index(b"PK\x05\x06", central)
+    size, = unpack_from("<I", buf, 18)
+    pack_into("<I", buf, 18, size + len(tail))
+    pack_into("<I", buf, central+20, size + len(tail))
+    pack_into("<I", buf, end+16, central)
+    _assert_bad_layout(fixture, bytes(buf))
+
+
+def test_orphan_local_record_is_not_ignored(fixture):
+    buf = bytearray(archive())
+    other = archive(((MEMBER, b"TEST_DOUBLE extra local record"),))
+    local_only = other[:other.index(b"PK\x01\x02")]
+    central = buf.index(b"PK\x01\x02")
+    buf[central:central] = local_only
+    central += len(local_only)
+    end = buf.index(b"PK\x05\x06", central)
+    pack_into("<I", buf, end+16, central)
+    _assert_bad_layout(fixture, bytes(buf))
+
+
+@pytest.mark.parametrize(
+    ("local_offset", "value"),
+    [(4, 10), (6, 0x800), (8, ZIP_DEFLATED), (10, 1), (12, 0), (14, 0), (18, 0), (22, 0), (28, 1)],
+)
+def test_all_header_metadata_must_agree_even_for_unselected_file(fixture, local_offset, value):
+    buf = bytearray(archive(((MEMBER, LAYER), ("TEST_DOUBLE_other.GTL", b"other"))))
+    second = buf.index(b"PK\x03\x04", 4)
+    # One low word is enough to disagree on any little-endian metadata field.
+    pack_into("<H", buf, second+local_offset, value)
+    _assert_bad_layout(fixture, bytes(buf))
+
+
+def test_unsupported_extra_fields_and_comments_do_not_get_interpreted(fixture):
+    def framed(*, extra=b"", comment=b""):
+        buf = BytesIO()
+        with ZipFile(buf, "w") as z:
+            info = ZipInfo(MEMBER)
+            info.extra = extra
+            z.comment = comment
+            z.writestr(info, LAYER)
+        return buf.getvalue()
+    _assert_bad_layout(fixture, framed(extra=b"\x75\x70\x00\x00"))
+    _assert_bad_layout(fixture, framed(comment=b"TEST_DOUBLE archive comment"))
+
+
+@pytest.mark.parametrize("attributes", [0x10, 0x08])
+def test_dos_directory_or_volume_is_not_an_ordinary_member(fixture, attributes):
+    buf = bytearray(archive())
+    central = buf.index(b"PK\x01\x02")
+    buf[central+5] = 0  # OS identifier in "version made by": MS-DOS/FAT
+    pack_into("<I", buf, central+38, attributes)
+    _assert_bad_layout(fixture, bytes(buf))
+
+
+def test_unselected_data_is_not_certified_by_one_member_binding(fixture):
+    pinned, args = fixture
+    extra = b"TEST_DOUBLE unselected drill contents\n"
+    changed = archive(((MEMBER, LAYER), ("TEST_DOUBLE_unused.drl", extra)))
+    changed = changed.replace(extra, b"X"+extra[1:], 1)  # stale CRC in the unselected member
+    doc = json.loads(pinned) | {"archive_sha256": digest(changed)}
+    data, consistent = repin_test_double(doc, args | {"archive_bytes": changed})
+    assert event.validate_binding(data, **consistent) is None  # not whole-archive validation
 
 
 def test_no_candidate_status_or_active_state_inferred_from_r42_shape(fixture):
