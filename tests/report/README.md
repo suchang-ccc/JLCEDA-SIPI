@@ -40,6 +40,21 @@ uv run --offline --locked --no-sync python tests/fixtures/report/build_synthetic
 
 两条合成命令均使用新目录，生成的 `report.html` 在其各自 `run/` 旁边。将文件复制到离线机器可单独浏览；点击最坏点的 `neck · 定位区段` 检查两腿，再点击 P、N 各图元确认只选中对应中心线。合成文本含刻意构造的 HTML 片段；应显示为普通文字。
 
+### 可重复的离线浏览器探针
+
+自动探针需要固定 Node 24 和系统 Chromium/Edge，不新增产品依赖。先用上面两条命令生成正常与失败报告，再让探针写入一个全新目录；`--browser` 可省略，自动查找常见安装位置，也可以用 `H01_BROWSER` 指定可执行文件。
+
+```powershell
+node tests/report/probe_offline_report.mjs `
+  --normal out/h01-preview/report.html `
+  --failed out/h01-failed/report.html `
+  --out out/h01-browser-probe
+```
+
+探针直接在离线 headless 浏览器中打开本地 `file:` 页面，并通过真实鼠标事件点击 `neck · 定位区段`、P 与 N 图元。它核对 CSS 目标高亮、无外部请求或可执行资源、长中文和注入文本按文字显示、零反射/闭眼/失败状态、关键数字及其字段路径；同时生成正常/失败整页截图，以及点击后的 1280×720 视口截图。结果写入 `probe.json`，列出逐项断言、报告与截图摘要、浏览器协议版本及实际请求数，不复写报告或输入。
+
+可用环境变量 `H01_BROWSER` 仅用于选择本机 Chromium/Edge。探针不需要编辑器、网络服务、真实 A/B/C、私板或留出答案；失败时非零退出，不把上一张成功截图当作本次结果。它只复现公开合成报告的显示与交互，仍不代替人工物理断网、桌面人工复核或正式 G01–G06 签核。
+
 ### 数字回溯示例（合成）
 
 | 页面显示 | 本次运行相对路径与字段 | 单位／判据 | 应如何复核 |
